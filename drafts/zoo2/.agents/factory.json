@@ -1,0 +1,93 @@
+{
+  "version": 1,
+  "agents": {
+    "review": true,
+    "sweep": true,
+    "triage": false,
+    "plan": false,
+    "build": false
+  },
+  "workers": {
+    "allowed_owners": [],
+    "allowed_agents": [],
+    "allowed_tiers": []
+  },
+  "protected_paths": [
+    ".github/**",
+    ".agents/**",
+    "AGENTS.md",
+    "CLAUDE.md",
+    "docs/code-review-policy.md",
+    "docs/query-design.md",
+    "docs/request-design.md",
+    "docs/android-design.md",
+    "infra/**",
+    ".sops.yaml",
+    "flake.nix",
+    "flake.lock",
+    "rust-toolchain.toml",
+    "dev-tools.nix",
+    "shell.nix",
+    "backend/src/auth.rs",
+    "backend/src/auth/**",
+    "backend/src/apns.rs",
+    "backend/src/apns/**",
+    "backend/src/apps/e2ee.rs",
+    "backend/src/integrations/**",
+    "backend/src/routes/apns.rs",
+    "backend/src/routes/e2ee*.rs",
+    "backend/src/routes/e2ee/**",
+    "backend/src/routes/phone_sessions.rs",
+    "backend/src/slack/**",
+    "backend/domains/core/**",
+    "backend/domains/apps/**",
+    "backend/domains/notify/**",
+    "backend/domains/slack/**",
+    "backend/sql/**",
+    "crates/zoo-crypto/**",
+    "crates/zoo-crypto-ffi/**",
+    "crates/zoo-crypto-wasm/**",
+    "client-core/src/auth/**",
+    "client-core/src/api/e2ee.rs",
+    "frontend/src/lib/auth.ts",
+    "frontend/src/lib/auth.test.ts",
+    "frontend/src/lib/api/encryptChannel.ts",
+    "frontend/src/lib/api/encryptChannel.test.ts",
+    "frontend/src/lib/e2ee/**",
+    "frontend/src/lib/e2ee.ts",
+    "frontend/src/**/auth/**",
+    "frontend/src/**/e2ee/**",
+    "frontend/public/auth/**",
+    "frontend-compose/src/androidMain/kotlin/zoo/crypto/**",
+    "frontend-compose/src/commonMain/kotlin/zoo/MessageEncryption.kt",
+    "frontend-compose/src/commonMain/kotlin/zoo/Encrypted*.kt",
+    "frontend-compose/src/commonMain/kotlin/zoo/Session.kt",
+    "ios/Sources/Data/Authentication/**",
+    "ios/Sources/Data/Crypto/**",
+    "ios/Shared/NotificationE2ee.swift",
+    "ios/Shared/StorageKeyStore.swift",
+    "ios/Scripts/build-crypto-xcframework.sh",
+    "sdk/src/e2ee.ts",
+    "sdk/src/e2ee.test.ts",
+    "tui/src/e2ee/**",
+    "tui/tests/e2ee_*.rs",
+    "apps/zoobot/src/crypto.rs"
+  ],
+  "auto_merge": {
+    "enabled": false,
+    "allow_paths": [],
+    "required_checks": []
+  },
+  "limits": {
+    "task_timeout_minutes": 60,
+    "max_attempts": 2,
+    "max_fix_rounds": 2,
+    "max_tasks_per_worker_per_day": 5,
+    "max_concurrent_tasks_per_worker": 1
+  },
+  "checks": {
+    "review": {
+      "require_strong_tier": true
+    }
+  }
+}

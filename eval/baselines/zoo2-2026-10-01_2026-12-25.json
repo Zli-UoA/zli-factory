@@ -1,0 +1,110 @@
+{
+  "tool_version": 1,
+  "repo": "Zli-UoA/zoo2",
+  "since": "2026-10-01",
+  "until": "2026-12-25",
+  "sample": "latest",
+  "limit": 100,
+  "include_pr": [
+    125
+  ],
+  "body_limit": 4000,
+  "total_merged_in_range": 803,
+  "generated_at": "2026-12-25T06:37:56Z",
+  "pr_count": 101,
+  "reviewers": {
+    "Kai-Z-JP": {
+      "is_bot": false,
+      "reviews": 0,
+      "review_comments": 0,
+      "issue_comments": 12,
+      "prs": 6
+    },
+    "achapi": {
+      "is_bot": false,
+      "reviews": 344,
+      "review_comments": 0,
+      "issue_comments": 416,
+      "prs": 76
+    },
+    "amesyu": {
+      "is_bot": false,
+      "reviews": 0,
+      "review_comments": 0,
+      "issue_comments": 3,
+      "prs": 2
+    },
+    "chatgpt-codex-connector[bot]": {
+      "is_bot": true,
+      "reviews": 0,
+      "review_comments": 0,
+      "issue_comments": 2,
+      "prs": 1
+    },
+    "coderabbitai[bot]": {
+      "is_bot": true,
+      "reviews": 121,
+      "review_comments": 254,
+      "issue_comments": 153,
+      "prs": 100
+    },
+    "github-actions[bot]": {
+      "is_bot": true,
+      "reviews": 0,
+      "review_comments": 0,
+      "issue_comments": 30,
+      "prs": 30
+    },
+    "kashu-02": {
+      "is_bot": false,
+      "reviews": 202,
+      "review_comments": 25,
+      "issue_comments": 294,
+      "prs": 87
+    },
+    "yonu33": {
+      "is_bot": false,
+      "reviews": 1,
+      "review_comments": 0,
+      "issue_comments": 0,
+      "prs": 1
+    },
+    "zoo-flux-infra-status[bot]": {
+      "is_bot": true,
+      "reviews": 0,
+      "review_comments": 0,
+      "issue_comments": 24,
+      "prs": 23
+    }
+  },
+  "review_states": {
+    "human": {
+      "APPROVED": 132,
+      "CHANGES_REQUESTED": 262,
+      "COMMENTED": 22,
+      "DISMISSED": 131
+    },
+    "bot": {
+      "APPROVED": 31,
+      "CHANGES_REQUESTED": 29,
+      "COMMENTED": 18,
+      "DISMISSED": 43
+    }
+  },
+  "coverage": {
+    "prs_with_human_review": 93,
+    "prs_with_bot_review": 57,
+    "prs_with_human_inline_comment": 13,
+    "prs_with_bot_inline_comment": 28,
+    "prs_without_human_review": 8
+  },
+  "reverted_prs": [
+    {
+      "number": 125,
+      "title": "Revert \"feat: PR ごとの Preview Environment を作成・回収する\"",
+      "revert_of": [
+        117
+      ]
+    }
+  ]
+}

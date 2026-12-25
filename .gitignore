@@ -1,0 +1,17 @@
+node_modules/
+dist/
+build/
+target/
+.bun/
+.env
+.env.*
+!.env.example
+*.local
+.DS_Store
+tmp/
+.worktrees/
+coverage/
+eval/data/
+eval/.cache/
+__pycache__/
+*.pyc
