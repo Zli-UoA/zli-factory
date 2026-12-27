@@ -1,7 +1,7 @@
 # zli-factory ロードマップ
 
-日付: 2026-12-26
-状態: Phase 0 の残りと Phase 1 初期スライスを進行中（2026-12-26）
+日付: 2026-12-28
+状態: zli-factory 自身の自律開発に向けて Phase 2 の自律レーンを先行実装中（2026-12-28）
 
 何を作るかは [product.md](product.md)、評価の考え方は [eval/README.md](../eval/README.md) を参照。
 
@@ -15,6 +15,7 @@
 - 決定的 sweep（red main、止まった PR / CI、更新のない PR、古い未割り当て issue の検出、issue の作成・更新のみ、重複抑止、日次上限、人間のコメント・クローズの尊重、状態の永続化）を実装し、FakeForge と GitHub アダプターの mock HTTP でテストした。制御盤サーバーの定期実行と `POST /api/admin/sweep` から起動できる。実リポジトリでの定期実行はこれから
 - review スナップショットに CI 状態を含め、新しい head の投入時と submit 時に古い head のタスクを破棄するよう修正した。制御盤は review 結果・ハーネス / モデル自己申告・タスクのハッシュを保存し、`GET /api/admin/results` で取得できる
 - 実 GitHub App で `Zli-UoA/zli-factory` の PR #2 を zli-factory の review タスクに投入し、OpenCode でレビュー、指摘の修正、再レビューまで dogfooding した。2 種類目ハーネスは #1 で他メンバーに依頼する
+- **2026-12-28 の決定**: zli-factory 自身の自律開発を優先するため、Phase 1 の shadow 評価・2 人目メンバー確認と並行して Phase 2 の build / fix・独立レビュー・auto-merge を前倒しする。理由は、オーナーが zli-factory リポジトリでの自動マージを許可し、zli-factory で zli-factory の開発を進める方針にしたため。影響として、Phase 1 の zoo2 shadow と評価の exit criteria は引き続き残るが、zli-factory 自身の自律レーン実装をブロックしない。ポリシー・ゲート・保護パスの変更は引き続き自動マージせず人間の領域に残す
 - 2 種類以上のハーネス確認、テスト用リポジトリでの本格 shadow 運用、評価ラベル付けはこれから
 
 ## フェーズ計画
@@ -95,11 +96,11 @@ exit criteria:
 
 目的: 人間がすべての PR をレビュー・マージする運用から離れ、承認済みタスクの低リスク変更を自動検証・自動マージする。
 
-- 人間は base ポリシーと方向・計画を承認する。Phase 2 のタスク投入は Issue や `plan: approved` などの最小経路でよい（本格的なボードは Phase 3）
+- 人間は base ポリシーと方向・計画を承認する。Phase 2 のタスク投入は Issue（`plan: approved`）や運用者 API などの最小経路でよい（本格的なボードは Phase 3）
 - 承認済みタスクを対象に、ハーネスがタスク作業ツリーで実装し、差分を CLI で提出する。制御盤が検証し、GitHub App が draft PR を作成する
-- 事前ゲート（範囲・保護パス・スキーマ・Secret 検査・対象検査）を通った候補だけを draft PR にする。失敗試行では PR を作らない。1 タスク 1 PR、fix round は同じ PR の head ブランチを更新する
-- CI と独立レビュー（build と別 owner。必要に応じて別ハーネス / モデルも条件にできる）を実行する
-- コアが auto-merge 適格性を判定し、適格なら `automerge-gate` / merge queue が per-PR 人間承認なしでマージする。条件は [product.md](product.md) の「自律性と人間の関与」に従う
+- 事前ゲート（範囲・保護パス・スキーマ・Secret 検査・対象検査・上限）を通った候補だけを draft PR にする。失敗試行では PR を作らない。1 タスク 1 PR、fix round は同じ PR の head ブランチを更新する
+- CI と独立レビュー（build と別 worker owner。必要に応じて別ハーネス / モデルも条件にできる）を実行する
+- コアが auto-merge 適格性を判定し、適格なら draft を ready にして squash merge する。条件は [product.md](product.md) の「自律性と人間の関与」と base ポリシーに従う
 - 不適格、`needs_human`、`abstain`、`changes_required`、CI 失敗、許可外パス、保護パス、高リスク変更は人間へエスカレーションする
 - 最初の auto-merge 対象は docs・生成物・テストのみの追加・修正から始め、問題がなければ依存更新などへ広げる
 - ゲートの変更は人間がレビューし、bot の承認を人間の承認と数えないテスト、事前承認も条件充足もない PR が auto-merge されないテストを置く

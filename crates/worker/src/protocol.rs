@@ -41,6 +41,45 @@ pub struct SubmitRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileChange {
+    pub path: String,
+    /// "A" | "M" | "D"
+    pub status: String,
+    #[serde(default)]
+    pub content_base64: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubmitBuildRequest {
+    pub task_id: String,
+    pub fencing_token: u64,
+    pub result_json: String,
+    pub changes: Vec<FileChange>,
+    #[serde(default)]
+    pub harness: Option<String>,
+    #[serde(default)]
+    pub harness_version: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+/// 別名（呼び出し側との互換用）。
+pub type BuildSubmitRequest = SubmitBuildRequest;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildSubmitResponse {
+    pub task_id: String,
+    /// 例: "pr_created", "rejected"
+    pub status: String,
+    pub pull_request: Option<u64>,
+    pub branch: String,
+    pub head_sha: Option<String>,
+    #[serde(default)]
+    pub review_task_id: Option<String>,
+    pub reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PostedSummary {
     pub check_name: String,
     pub check_title: String,

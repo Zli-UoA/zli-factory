@@ -1,0 +1,55 @@
+{
+  "version": 1,
+  "agents": {
+    "review": true,
+    "sweep": true,
+    "triage": false,
+    "plan": false,
+    "build": true,
+    "fix": true
+  },
+  "workers": {
+    "allowed_owners": [
+      "shota-opencode",
+      "shota-reviewer"
+    ],
+    "allowed_agents": [
+      "opencode"
+    ],
+    "allowed_tiers": []
+  },
+  "protected_paths": [],
+  "auto_merge": {
+    "enabled": true,
+    "allow_paths": [
+      "crates/**",
+      "docs/**",
+      "eval/**",
+      "README.md",
+      "Cargo.toml",
+      "Cargo.lock"
+    ],
+    "allowed_task_types": [
+      "code",
+      "docs",
+      "tests"
+    ],
+    "required_checks": [
+      "ci",
+      "zli-factory/review"
+    ]
+  },
+  "limits": {
+    "task_timeout_minutes": 60,
+    "max_attempts": 2,
+    "max_fix_rounds": 2,
+    "max_tasks_per_worker_per_day": 10,
+    "max_concurrent_tasks_per_worker": 1,
+    "max_changed_files": 30
+  },
+  "checks": {
+    "review": {
+      "require_strong_tier": false
+    }
+  }
+}

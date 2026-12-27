@@ -3,15 +3,32 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use zli_factory_worker::fs_safe::read_regular_file;
+use zli_factory_worker::fs_safe::{read_regular_file, SafeReadError};
 use zli_factory_worker::{
-    create_temp_task_dir, unpack_task_files, Result, SubmitRequest, TaskEnvelope, TaskFile,
-    WorkerError,
+    collect_worktree_changes, create_temp_task_dir, unpack_task_files, validate_build_result,
+    FileChange, Result, SubmitBuildRequest, SubmitRequest, TaskEnvelope, TaskFile, WorkerError,
 };
 
 pub const LEASE_FILE_NAME: &str = ".zli-factory-lease.json";
 const MAX_LEASE_BYTES: usize = 16 * 1024;
+const MAX_TASK_METADATA_BYTES: usize = 512 * 1024;
 pub const MAX_RESULT_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Clone)]
+pub enum TaskSubmitRequest {
+    Review(SubmitRequest),
+    Build(SubmitBuildRequest),
+}
+
+fn default_review_kind() -> String {
+    "review".to_string()
+}
+
+#[derive(Debug, Deserialize)]
+struct TaskKindMetadata {
+    #[serde(default = "default_review_kind")]
+    task_kind: String,
+}
 
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -184,13 +201,153 @@ pub fn build_submit_request(
     })
 }
 
+/// `task.json` の `task_kind` を返す。古い task.json や review タスクは "review" として扱う。
+pub fn read_task_kind(task_dir: &Path) -> Result<String> {
+    match fs::symlink_metadata(task_dir) {
+        Ok(metadata) if !metadata.file_type().is_symlink() && metadata.is_dir() => {}
+        Ok(_) => {
+            return Err(WorkerError::input(
+                "task directory must be a directory and not a symlink",
+            ))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(WorkerError::input("task directory does not exist"))
+        }
+        Err(err) => {
+            return Err(WorkerError::input(format!(
+                "cannot inspect task directory: {err}"
+            )))
+        }
+    }
+    let bytes = match read_regular_file(&task_dir.join("task.json"), MAX_TASK_METADATA_BYTES) {
+        Ok(bytes) => bytes,
+        Err(SafeReadError::Open(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok("review".to_string())
+        }
+        Err(err) => {
+            return Err(WorkerError::input(format!(
+                "cannot read task metadata: {err}"
+            )))
+        }
+    };
+    let metadata: TaskKindMetadata = serde_json::from_slice(&bytes)
+        .map_err(|_| WorkerError::input("task metadata is not valid JSON"))?;
+    Ok(metadata.task_kind)
+}
+
+pub fn build_submit_request_for_build(
+    task_dir: &Path,
+    result_path: Option<&Path>,
+    harness: Option<String>,
+    harness_version: Option<String>,
+    model: Option<String>,
+) -> Result<SubmitBuildRequest> {
+    let lease = read_lease(task_dir)?;
+    let result_path = result_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| task_dir.join("result.json"));
+    let bytes = read_regular_file(&result_path, MAX_RESULT_BYTES)
+        .map_err(|err| WorkerError::input(format!("cannot read build result: {err}")))?;
+    let build_result = validate_build_result(&bytes)?;
+    let result_json = serde_json::to_string(&build_result)
+        .map_err(|_| WorkerError::internal("cannot encode build result"))?;
+    let changes = collect_worktree_changes(task_dir)?
+        .into_iter()
+        .map(|change| FileChange {
+            path: change.path,
+            status: change.status,
+            content_base64: change
+                .content
+                .map(|content| base64::engine::general_purpose::STANDARD.encode(content)),
+        })
+        .collect();
+    Ok(SubmitBuildRequest {
+        task_id: lease.task_id,
+        fencing_token: lease.fencing_token,
+        result_json,
+        changes,
+        harness,
+        harness_version,
+        model,
+    })
+}
+
+/// `task.json` の `task_kind` を見て review / build の提出リクエストを作る。
+pub fn build_submit_request_for_task(
+    task_dir: &Path,
+    result_path: Option<&Path>,
+    harness: Option<String>,
+    harness_version: Option<String>,
+    model: Option<String>,
+) -> Result<TaskSubmitRequest> {
+    match read_task_kind(task_dir)?.as_str() {
+        "review" => Ok(TaskSubmitRequest::Review(build_submit_request(
+            task_dir,
+            result_path,
+            harness,
+            harness_version,
+            model,
+        )?)),
+        "build" => Ok(TaskSubmitRequest::Build(build_submit_request_for_build(
+            task_dir,
+            result_path,
+            harness,
+            harness_version,
+            model,
+        )?)),
+        _ => Err(WorkerError::input("unsupported task kind in task metadata")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zli_factory_worker::{ErrorKind, TaskPackageFile};
+    use zli_factory_worker::{
+        build_task_package, BuildTaskInput, BuildTaskSpec, ErrorKind, TaskPackageFile,
+    };
 
     fn encoded(bytes: &[u8]) -> String {
         base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    fn build_task_dir(root: &Path) -> PathBuf {
+        let task_dir = root.join("build-task");
+        let input = BuildTaskInput {
+            spec: BuildTaskSpec {
+                repo: "fixture".to_string(),
+                base_sha: "a".repeat(40),
+                base_branch: "main".to_string(),
+                title: "Add a file".to_string(),
+                body: "Implement the change.".to_string(),
+                issue_number: Some(1),
+                task_type: "code".to_string(),
+            },
+            policy_files: vec![TaskFile {
+                path: ".agents/factory.json".to_string(),
+                content: br#"{"version":1,"agents":{"review":true,"build":true}}"#.to_vec(),
+            }],
+            repo_files: vec![
+                TaskFile {
+                    path: "src/app.js".to_string(),
+                    content: b"old\n".to_vec(),
+                },
+                TaskFile {
+                    path: "README.md".to_string(),
+                    content: b"readme\n".to_vec(),
+                },
+            ],
+        };
+        let (_, files) = build_task_package(input).unwrap();
+        unpack_task_files(&files, &task_dir).unwrap();
+        write_lease(
+            &task_dir,
+            &Lease {
+                task_id: "task-build-1".to_string(),
+                fencing_token: 9,
+            },
+        )
+        .unwrap();
+        task_dir
     }
 
     fn envelope() -> TaskEnvelope {
@@ -342,5 +499,113 @@ mod tests {
                 .kind(),
             ErrorKind::Input
         );
+    }
+
+    #[test]
+    fn builds_build_submit_request_with_base64_changes_and_canonical_result() {
+        let temp = tempfile::tempdir().unwrap();
+        let task_dir = build_task_dir(temp.path());
+
+        fs::write(task_dir.join("repo/src/app.js"), b"new\n").unwrap();
+        fs::create_dir_all(task_dir.join("repo/docs")).unwrap();
+        fs::write(task_dir.join("repo/docs/new.md"), b"added\n").unwrap();
+        fs::remove_file(task_dir.join("repo/README.md")).unwrap();
+        fs::write(
+            task_dir.join("result.json"),
+            b"{ \"summary\" : \"\xe5\xae\x9f\xe8\xa3\x85\xe3\x81\x97\xe3\x81\xbe\xe3\x81\x97\xe3\x81\x9f\" }",
+        )
+        .unwrap();
+
+        let request = build_submit_request_for_task(
+            &task_dir,
+            None,
+            Some("opencode".to_string()),
+            Some("2.2.7".to_string()),
+            Some("deepseek".to_string()),
+        )
+        .unwrap();
+        let TaskSubmitRequest::Build(request) = request else {
+            panic!("expected build request");
+        };
+        assert_eq!(request.task_id, "task-build-1");
+        assert_eq!(request.fencing_token, 9);
+        assert_eq!(request.result_json, "{\"summary\":\"実装しました\"}");
+        assert_eq!(request.harness.as_deref(), Some("opencode"));
+        assert_eq!(request.harness_version.as_deref(), Some("2.2.7"));
+        assert_eq!(request.model.as_deref(), Some("deepseek"));
+
+        let changes: Vec<(String, String, Option<String>)> = request
+            .changes
+            .iter()
+            .map(|change| {
+                (
+                    change.path.clone(),
+                    change.status.clone(),
+                    change.content_base64.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            changes,
+            vec![
+                ("README.md".to_string(), "D".to_string(), None),
+                (
+                    "docs/new.md".to_string(),
+                    "A".to_string(),
+                    Some(encoded(b"added\n"))
+                ),
+                (
+                    "src/app.js".to_string(),
+                    "M".to_string(),
+                    Some(encoded(b"new\n"))
+                ),
+            ]
+        );
+
+        let custom = temp.path().join("custom-result.json");
+        fs::write(&custom, b"{\"summary\":\"custom\"}").unwrap();
+        let request =
+            build_submit_request_for_build(&task_dir, Some(&custom), None, None, None).unwrap();
+        assert_eq!(request.result_json, "{\"summary\":\"custom\"}");
+    }
+
+    #[test]
+    fn dispatches_by_task_kind_and_rejects_secret_or_unknown_kind() {
+        let temp = tempfile::tempdir().unwrap();
+        let task_dir = build_task_dir(temp.path());
+        let token = format!("ghp_{}", "A".repeat(36));
+        fs::write(
+            task_dir.join("result.json"),
+            serde_json::json!({"summary": format!("leaked {token}")}).to_string(),
+        )
+        .unwrap();
+        let err = build_submit_request_for_task(&task_dir, None, None, None, None).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Input);
+        assert!(err.to_string().contains("secret detected"));
+        assert!(!err.to_string().contains(&token));
+
+        let mut metadata: serde_json::Value =
+            serde_json::from_slice(&fs::read(task_dir.join("task.json")).unwrap()).unwrap();
+        metadata["task_kind"] = serde_json::json!("unknown");
+        fs::write(
+            task_dir.join("task.json"),
+            serde_json::to_vec(&metadata).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(read_task_kind(&task_dir).unwrap(), "unknown");
+        assert_eq!(
+            build_submit_request_for_task(&task_dir, None, None, None, None)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Input
+        );
+    }
+
+    #[test]
+    fn read_task_kind_defaults_to_review_for_missing_task_json() {
+        let temp = tempfile::tempdir().unwrap();
+        let task_dir = temp.path().join("task");
+        fs::create_dir(&task_dir).unwrap();
+        assert_eq!(read_task_kind(&task_dir).unwrap(), "review");
     }
 }

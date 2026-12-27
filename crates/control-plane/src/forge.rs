@@ -101,6 +101,72 @@ pub struct CreatedSweepComment {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForgeFileChange {
+    pub path: String,
+    /// "A" (追加), "M" (変更), "D" (削除)
+    pub status: String,
+    /// A/M は Some(ファイル内容)、D は None
+    pub content: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BuildBase {
+    pub repo: String,
+    pub base_branch: String,
+    pub base_sha: String,
+    pub policy_files: Vec<TaskFile>,
+    pub repo_files: Vec<TaskFile>,
+}
+
+impl PartialEq for BuildBase {
+    fn eq(&self, other: &Self) -> bool {
+        self.repo == other.repo
+            && self.base_branch == other.base_branch
+            && self.base_sha == other.base_sha
+            && task_files_equal(&self.policy_files, &other.policy_files)
+            && task_files_equal(&self.repo_files, &other.repo_files)
+    }
+}
+
+impl Eq for BuildBase {}
+
+fn task_files_equal(left: &[TaskFile], right: &[TaskFile]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right.iter())
+            .all(|(left, right)| left.path == right.path && left.content == right.content)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewPullRequest {
+    pub repo: String,
+    pub base_sha: String,
+    pub base_branch: String,
+    pub branch: String,
+    /// 変更ファイル（A/M/D）
+    pub changes: Vec<ForgeFileChange>,
+    pub title: String,
+    pub body: String,
+    pub commit_message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatedPullRequest {
+    pub number: u64,
+    pub node_id: String,
+    pub head_sha: String,
+    pub branch: String,
+    pub html_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeOutcome {
+    pub merged: bool,
+    pub sha: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForgeError(pub String);
 
 impl fmt::Display for ForgeError {
@@ -139,4 +205,36 @@ pub trait Forge: Send + Sync {
         issue_number: u64,
         body: &str,
     ) -> Result<CreatedSweepComment, ForgeError>;
+
+    /// build の起点になる base ブランチとそのスナップショットを取得する。
+    fn fetch_build_base(&self, repo: &str, base_branch: &str) -> Result<BuildBase, ForgeError> {
+        let _ = (repo, base_branch);
+        Err(ForgeError(
+            "fetch_build_base はこの Forge では利用できません".to_string(),
+        ))
+    }
+
+    /// 変更を積んだ draft PR を作成する。
+    fn create_draft_pull_request(
+        &self,
+        request: &NewPullRequest,
+    ) -> Result<CreatedPullRequest, ForgeError> {
+        let _ = request;
+        Err(ForgeError(
+            "create_draft_pull_request はこの Forge では利用できません".to_string(),
+        ))
+    }
+
+    /// 指定した head SHA の PR を squash merge する。
+    fn merge_pull_request(
+        &self,
+        repo: &str,
+        pull_request: u64,
+        head_sha: &str,
+    ) -> Result<MergeOutcome, ForgeError> {
+        let _ = (repo, pull_request, head_sha);
+        Err(ForgeError(
+            "merge_pull_request はこの Forge では利用できません".to_string(),
+        ))
+    }
 }

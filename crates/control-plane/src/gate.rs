@@ -1,0 +1,475 @@
+use crate::forge::ForgeReview;
+use zli_factory_core::{is_allowed_path, is_protected_path, scan_text, FactoryConfig};
+use zli_factory_worker::BuildResult;
+
+pub(crate) const MAX_BUILD_FILE_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const REVIEW_CHECK_NAME: &str = "zli-factory/review";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CandidateFile {
+    pub path: String,
+    pub status: String,
+    pub content: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ReviewEvidence<'a> {
+    pub worker_id: &'a str,
+    pub verdict: &'a str,
+}
+
+/// build 提出時の事前ゲート。空なら通過。
+pub(crate) fn validate_candidate(
+    config: &FactoryConfig,
+    task_type: &str,
+    result: &BuildResult,
+    files: &[CandidateFile],
+) -> Vec<String> {
+    let mut reasons = Vec::new();
+    if result.summary.trim().is_empty() {
+        reasons.push("build result summary is empty".to_string());
+    }
+    if result.summary.chars().count() > 4000 {
+        reasons.push("build result summary is too long".to_string());
+    }
+    if files.is_empty() {
+        reasons.push("no file changes".to_string());
+    }
+    if config.auto_merge.allow_paths.is_empty() {
+        reasons.push("base policy has no allowed paths".to_string());
+    }
+    if !config
+        .auto_merge
+        .allowed_task_types
+        .iter()
+        .any(|allowed| allowed == task_type)
+    {
+        reasons.push(format!(
+            "task type {task_type:?} is not allowed by base policy"
+        ));
+    }
+    let max_files = config.limits.max_changed_files;
+    if files.len() as u64 > max_files {
+        reasons.push(format!(
+            "too many changed files: {} > {max_files}",
+            files.len()
+        ));
+    }
+
+    let mut seen = std::collections::BTreeSet::new();
+    let mut total_bytes = 0usize;
+    for file in files {
+        if !seen.insert(file.path.clone()) {
+            reasons.push(format!("duplicate changed path: {}", file.path));
+            continue;
+        }
+        if !is_safe_repo_path(&file.path) {
+            reasons.push(format!("unsafe changed path: {}", file.path));
+            continue;
+        }
+        match file.status.as_str() {
+            "A" | "M" => {
+                if file.content.is_none() {
+                    reasons.push(format!("missing content for changed path: {}", file.path));
+                }
+            }
+            "D" => {
+                if file.content.is_some() {
+                    reasons.push(format!(
+                        "unexpected content for deleted path: {}",
+                        file.path
+                    ));
+                }
+            }
+            other => {
+                reasons.push(format!("invalid change status for {}: {other}", file.path));
+                continue;
+            }
+        }
+        if is_protected_path(&file.path, &config.protected_paths) {
+            reasons.push(format!("protected path: {}", file.path));
+        }
+        if !is_allowed_path(&file.path, &config.auto_merge.allow_paths) {
+            reasons.push(format!("path is outside allowed paths: {}", file.path));
+        }
+        if let Some(content) = &file.content {
+            total_bytes = total_bytes.saturating_add(content.len());
+            if content.len() > MAX_BUILD_FILE_BYTES {
+                reasons.push(format!("file is too large: {}", file.path));
+                continue;
+            }
+            if let Ok(text) = std::str::from_utf8(content) {
+                let hits = scan_text(text, &[]);
+                if !hits.is_empty() {
+                    reasons.push(format!(
+                        "secret detected in {}: {}",
+                        file.path,
+                        hits.join(",")
+                    ));
+                }
+            } else {
+                reasons.push(format!("file is not valid UTF-8: {}", file.path));
+            }
+        }
+    }
+    // 合計サイズは補助的な上限。個別上限とファイル数で極端な入力を防ぐ。
+    let max_total = MAX_BUILD_FILE_BYTES.saturating_mul(max_files.max(1) as usize);
+    if total_bytes > max_total {
+        reasons.push(format!("total change size exceeds limit: {total_bytes}"));
+    }
+    reasons
+}
+
+/// auto-merge 適格性の判定。空の理由リストなら適格。
+pub(crate) fn evaluate_auto_merge(
+    config: &FactoryConfig,
+    task_type: &str,
+    approved: bool,
+    builder_worker_id: &str,
+    review: Option<ReviewEvidence<'_>>,
+    snapshot: &ForgeReview,
+) -> Vec<String> {
+    let mut reasons = Vec::new();
+    if !approved {
+        reasons.push("task is not approved".to_string());
+    }
+    if !config.auto_merge.enabled {
+        reasons.push("auto_merge is disabled by base policy".to_string());
+    }
+    if config.auto_merge.allow_paths.is_empty() {
+        reasons.push("base policy has no allowed paths".to_string());
+    }
+    if !config
+        .auto_merge
+        .allowed_task_types
+        .iter()
+        .any(|allowed| allowed == task_type)
+    {
+        reasons.push(format!(
+            "task type {task_type:?} is not allowed by base policy"
+        ));
+    }
+    if config.auto_merge.required_checks.is_empty() {
+        reasons.push("base policy has no required checks".to_string());
+    }
+
+    if snapshot.changed_files.is_empty() {
+        reasons.push("pull request has no changed files".to_string());
+    }
+    let max_files = config.limits.max_changed_files;
+    if snapshot.changed_files.len() as u64 > max_files {
+        reasons.push(format!(
+            "too many changed files: {} > {max_files}",
+            snapshot.changed_files.len()
+        ));
+    }
+
+    for file in &snapshot.changed_files {
+        for path in std::iter::once(&file.path).chain(file.old_path.iter()) {
+            if is_protected_path(path, &config.protected_paths) {
+                reasons.push(format!("protected path: {path}"));
+            }
+            if !is_allowed_path(path, &config.auto_merge.allow_paths) {
+                reasons.push(format!("path is outside allowed paths: {path}"));
+            }
+        }
+    }
+
+    let repo_file = |path: &str| {
+        snapshot
+            .repo_files
+            .iter()
+            .find(|file| file.path == path)
+            .map(|file| file.content.as_slice())
+    };
+    for file in &snapshot.changed_files {
+        if file.status == "D" {
+            continue;
+        }
+        if let Some(content) = repo_file(&file.path) {
+            if let Ok(text) = std::str::from_utf8(content) {
+                let hits = scan_text(text, &[]);
+                if !hits.is_empty() {
+                    reasons.push(format!(
+                        "secret detected in {}: {}",
+                        file.path,
+                        hits.join(",")
+                    ));
+                }
+            }
+        }
+    }
+
+    let check_success = |name: &str| {
+        snapshot.ci_status.checks.iter().any(|check| {
+            check.name == name
+                && check.status == "completed"
+                && check.conclusion.as_deref() == Some("success")
+        })
+    };
+    if !check_success(REVIEW_CHECK_NAME) {
+        reasons.push(format!(
+            "required check is not successful: {REVIEW_CHECK_NAME}"
+        ));
+    }
+    for required in &config.auto_merge.required_checks {
+        if required == REVIEW_CHECK_NAME {
+            continue;
+        }
+        if !check_success(required) {
+            reasons.push(format!("required check is not successful: {required}"));
+        }
+    }
+
+    match review {
+        None => reasons.push("independent review is not recorded".to_string()),
+        Some(evidence) => {
+            if evidence.worker_id == builder_worker_id {
+                reasons.push("reviewer must be a different worker from builder".to_string());
+            }
+            if evidence.verdict != "pass" {
+                reasons.push(format!("review verdict is {}", evidence.verdict));
+            }
+        }
+    }
+    reasons.sort();
+    reasons.dedup();
+    reasons
+}
+
+fn is_safe_repo_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path.contains('\\')
+        && !path.chars().any(char::is_control)
+        && path
+            .split('/')
+            .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::forge::ForgeReview;
+    use zli_factory_core::ChangedFile;
+    use zli_factory_worker::{CiCheck, CiState, CiStatus, TaskFile};
+
+    fn config() -> FactoryConfig {
+        FactoryConfig::from_slice(
+            br#"{
+                "version": 1,
+                "agents": {"review": true, "build": true},
+                "auto_merge": {
+                    "enabled": true,
+                    "allow_paths": ["crates/**", "docs/**", "README.md"],
+                    "allowed_task_types": ["code", "docs", "tests"],
+                    "required_checks": ["ci"]
+                },
+                "limits": {"max_changed_files": 2}
+            }"#,
+        )
+        .unwrap()
+    }
+
+    fn result() -> BuildResult {
+        BuildResult {
+            summary: "implemented".to_string(),
+        }
+    }
+
+    fn candidate(path: &str, content: &str) -> CandidateFile {
+        CandidateFile {
+            path: path.to_string(),
+            status: "M".to_string(),
+            content: Some(content.as_bytes().to_vec()),
+        }
+    }
+
+    fn snapshot() -> ForgeReview {
+        ForgeReview {
+            repo: "Zli-UoA/zli-factory".to_string(),
+            pull_request: 10,
+            base_sha: "a".repeat(40),
+            head_sha: "b".repeat(40),
+            merge_base_sha: "a".repeat(40),
+            changed_files: vec![ChangedFile {
+                status: "M".to_string(),
+                path: "crates/control-plane/src/lib.rs".to_string(),
+                old_path: None,
+            }],
+            raw_diff: Vec::new(),
+            policy_files: Vec::new(),
+            repo_files: vec![TaskFile {
+                path: "crates/control-plane/src/lib.rs".to_string(),
+                content: b"pub fn ok() {}\n".to_vec(),
+            }],
+            ci_status: CiStatus {
+                state: CiState::Success,
+                checks: vec![
+                    CiCheck {
+                        name: "ci".to_string(),
+                        status: "completed".to_string(),
+                        conclusion: Some("success".to_string()),
+                    },
+                    CiCheck {
+                        name: "zli-factory/review".to_string(),
+                        status: "completed".to_string(),
+                        conclusion: Some("success".to_string()),
+                    },
+                ],
+            },
+        }
+    }
+
+    #[test]
+    fn candidate_gate_accepts_allowed_changes_and_rejects_unsafe_ones() {
+        let ok = validate_candidate(
+            &config(),
+            "code",
+            &result(),
+            &[candidate(
+                "crates/control-plane/src/lib.rs",
+                "pub fn ok() {}\n",
+            )],
+        );
+        assert!(ok.is_empty(), "{ok:?}");
+
+        let protected = validate_candidate(
+            &config(),
+            "code",
+            &result(),
+            &[candidate("AGENTS.md", "changed\n")],
+        );
+        assert!(protected
+            .iter()
+            .any(|reason| reason.contains("protected path")));
+        assert!(protected
+            .iter()
+            .any(|reason| reason.contains("outside allowed paths")));
+
+        let outside = validate_candidate(
+            &config(),
+            "code",
+            &result(),
+            &[
+                candidate("crates/foo.rs", "pub fn x() {}\n"),
+                candidate("crates/bar.rs", "x"),
+                candidate("crates/baz.rs", "y"),
+            ],
+        );
+        assert!(outside
+            .iter()
+            .any(|reason| reason.contains("too many changed files")));
+
+        let secret = validate_candidate(
+            &config(),
+            "code",
+            &result(),
+            &[candidate(
+                "crates/foo.rs",
+                "token ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n",
+            )],
+        );
+        assert!(secret
+            .iter()
+            .any(|reason| reason.contains("secret detected")));
+        assert!(!secret.join(";").contains("ghp_"));
+
+        let task_type = validate_candidate(
+            &config(),
+            "refactor",
+            &result(),
+            &[candidate("crates/foo.rs", "x\n")],
+        );
+        assert!(task_type
+            .iter()
+            .any(|reason| reason.contains("not allowed")));
+    }
+
+    #[test]
+    fn auto_merge_gate_requires_all_conditions() {
+        let cfg = config();
+        let snap = snapshot();
+        let evidence = ReviewEvidence {
+            worker_id: "reviewer",
+            verdict: "pass",
+        };
+        let ok = evaluate_auto_merge(&cfg, "code", true, "builder", Some(evidence), &snap);
+        assert!(ok.is_empty(), "{ok:?}");
+
+        let same_owner = ReviewEvidence {
+            worker_id: "builder",
+            verdict: "pass",
+        };
+        let reasons = evaluate_auto_merge(&cfg, "code", true, "builder", Some(same_owner), &snap);
+        assert!(reasons
+            .iter()
+            .any(|reason| reason.contains("different worker")));
+
+        let failed_review = ReviewEvidence {
+            worker_id: "reviewer",
+            verdict: "changes_required",
+        };
+        let reasons =
+            evaluate_auto_merge(&cfg, "code", true, "builder", Some(failed_review), &snap);
+        assert!(reasons
+            .iter()
+            .any(|reason| reason.contains("changes_required")));
+
+        let unapproved = evaluate_auto_merge(&cfg, "code", false, "builder", Some(evidence), &snap);
+        assert!(unapproved
+            .iter()
+            .any(|reason| reason.contains("not approved")));
+
+        let mut failed_check = snapshot();
+        failed_check.ci_status.checks[0].conclusion = Some("failure".to_string());
+        let reasons = evaluate_auto_merge(
+            &cfg,
+            "code",
+            true,
+            "builder",
+            Some(ReviewEvidence {
+                worker_id: "reviewer",
+                verdict: "pass",
+            }),
+            &failed_check,
+        );
+        assert!(reasons.iter().any(|reason| reason.contains("ci")));
+
+        let mut protected = snapshot();
+        protected.changed_files.push(ChangedFile {
+            status: "M".to_string(),
+            path: ".agents/factory.json".to_string(),
+            old_path: None,
+        });
+        let reasons = evaluate_auto_merge(
+            &cfg,
+            "code",
+            true,
+            "builder",
+            Some(ReviewEvidence {
+                worker_id: "reviewer",
+                verdict: "pass",
+            }),
+            &protected,
+        );
+        assert!(reasons
+            .iter()
+            .any(|reason| reason.contains("protected path")));
+
+        let mut disabled = config();
+        disabled.auto_merge.enabled = false;
+        let reasons = evaluate_auto_merge(
+            &disabled,
+            "code",
+            true,
+            "builder",
+            Some(ReviewEvidence {
+                worker_id: "reviewer",
+                verdict: "pass",
+            }),
+            &snap,
+        );
+        assert!(reasons.iter().any(|reason| reason.contains("disabled")));
+    }
+}

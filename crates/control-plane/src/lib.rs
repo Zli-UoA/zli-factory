@@ -1,10 +1,11 @@
-//! zli-factory 制御盤のタスク API・検証・投稿・スイープ。
+//! zli-factory 制御盤のタスク API・検証・投稿・スイープ・自律 build レーン。
 
 pub mod clock;
 pub mod control_plane;
 pub mod error;
 pub mod fake;
 pub mod forge;
+mod gate;
 pub mod github;
 pub mod http;
 pub mod publication;
@@ -13,14 +14,15 @@ mod sweep;
 
 pub use clock::{Clock, SystemClock};
 pub use control_plane::{
-    AuditEvent, ControlPlane, ControlPlaneConfig, ReviewRecord, SweepConfig, SweepReport,
-    WorkerLimits,
+    AuditEvent, AutoMergeReport, BuildRecord, ControlPlane, ControlPlaneConfig, ReviewRecord,
+    SweepConfig, SweepReport, WorkerLimits,
 };
 pub use error::ControlPlaneError;
 pub use fake::{FakeCreatedIssue, FakeForge, FakeIssueComment};
 pub use forge::{
-    CreatedSweepComment, CreatedSweepIssue, Forge, ForgeError, ForgeReview, NewSweepIssue,
-    PostedReview, SweepCheck, SweepIssue, SweepIssueComment, SweepPullRequest, SweepSnapshot,
+    BuildBase, CreatedPullRequest, CreatedSweepComment, CreatedSweepIssue, Forge, ForgeError,
+    ForgeFileChange, ForgeReview, MergeOutcome, NewPullRequest, NewSweepIssue, PostedReview,
+    SweepCheck, SweepIssue, SweepIssueComment, SweepPullRequest, SweepSnapshot,
 };
 pub use github::{GitHubAppConfig, GitHubForge};
 pub use http::{router, router_with_options, serve, serve_with_options, HttpOptions};

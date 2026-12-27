@@ -4,7 +4,11 @@ pub mod policy;
 pub mod review;
 pub mod secret;
 
-pub use policy::{validate_review_config, FactoryConfig, PolicyError, PolicyStatus};
+pub use policy::{
+    is_allowed_path, is_protected_path, path_matches_glob, validate_auto_merge_config,
+    validate_build_config, validate_review_config, FactoryConfig, Limits, PolicyError,
+    PolicyStatus,
+};
 pub use review::{
     review_schema, validate_review_result, ChangedFile, Finding, ReviewResult, Severity,
     ValidationOutcome, Verdict,

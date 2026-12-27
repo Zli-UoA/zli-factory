@@ -5,9 +5,10 @@ use std::process::{Command, Output};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
+use zli_factory_control_plane::forge::BuildBase;
 use zli_factory_control_plane::{ControlPlane, ControlPlaneConfig, FakeForge, ForgeReview};
 use zli_factory_core::ChangedFile;
-use zli_factory_worker::{CiStatus, SubmitResponse, TaskFile, WorkerStatus};
+use zli_factory_worker::{BuildSubmitResponse, CiStatus, SubmitResponse, TaskFile, WorkerStatus};
 
 const TOKEN: &str = "integration-token-123";
 const REPO: &str = "Zli-UoA/zoo2";
@@ -64,6 +65,27 @@ fn start_server(prs: &[u64]) -> TestServer {
     for pr in prs {
         plane.enqueue_review(REPO, *pr).unwrap();
     }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    std_listener.set_nonblocking(true).unwrap();
+    let addr = std_listener.local_addr().unwrap();
+    let listener =
+        runtime.block_on(async { tokio::net::TcpListener::from_std(std_listener).unwrap() });
+    runtime.spawn(async move {
+        let _ = zli_factory_control_plane::serve(listener, plane).await;
+    });
+    wait_for_server(addr);
+    TestServer {
+        runtime,
+        addr,
+        forge,
+    }
+}
+
+fn start_plane_server(plane: Arc<ControlPlane>, forge: Arc<FakeForge>) -> TestServer {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -377,6 +399,134 @@ fn cli_rejects_bad_login_secret_result_wrong_fence_and_wait_timeout() {
     let wait = assert_success(&wait);
     assert!(wait["task"].is_null());
     assert!(wait_started.elapsed() >= Duration::from_millis(900));
+
+    server.runtime.shutdown_background();
+}
+
+#[test]
+fn cli_build_task_flow_creates_draft_pr() {
+    let forge = Arc::new(FakeForge::new());
+    forge.put_build_base(BuildBase {
+        repo: REPO.to_string(),
+        base_branch: "main".to_string(),
+        base_sha: "a".repeat(40),
+        policy_files: vec![TaskFile {
+            path: ".agents/factory.json".to_string(),
+            content: br#"{
+                "version": 1,
+                "agents": {"review": true, "build": true},
+                "auto_merge": {
+                    "enabled": true,
+                    "allow_paths": ["crates/**"],
+                    "allowed_task_types": ["code"],
+                    "required_checks": ["ci"]
+                },
+                "limits": {"max_changed_files": 2}
+            }"#
+            .to_vec(),
+        }],
+        repo_files: vec![TaskFile {
+            path: "crates/app/src/lib.rs".to_string(),
+            content: b"pub fn value() -> i32 { 1 }\n".to_vec(),
+        }],
+    });
+    let plane = Arc::new(ControlPlane::new(
+        forge.clone(),
+        ControlPlaneConfig::default(),
+    ));
+    plane
+        .register_worker("alice", TOKEN, Default::default())
+        .unwrap();
+    let expected_task_id = plane
+        .enqueue_build(
+            REPO,
+            "main",
+            "Implement value 2",
+            "Change value to 2",
+            Some(9),
+            Some("code"),
+        )
+        .unwrap();
+    let server = start_plane_server(plane, forge);
+    let temp = tempfile::tempdir().unwrap();
+    let config_dir = temp.path().join("config");
+    let task_dir = temp.path().join("task");
+    let server_url = format!("http://{}", server.addr);
+
+    assert_success(&run_cli(
+        &config_dir,
+        &["login", "--server", &server_url, "--token", TOKEN, "--json"],
+    ));
+    let next = run_cli(
+        &config_dir,
+        &[
+            "task",
+            "next",
+            "--task-dir",
+            task_dir.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    let next = assert_success(&next);
+    let task = &next["task"];
+    assert_eq!(task["task_id"], expected_task_id);
+    assert_eq!(task["task_kind"], "build");
+    assert_eq!(task["repo"], REPO);
+    assert!(task_dir.join("task.md").is_file());
+    assert!(task_dir.join("schema.json").is_file());
+    assert!(task_dir.join("base_manifest.json").is_file());
+    assert!(task_dir.join("policy/.agents/factory.json").is_file());
+    assert!(task_dir.join("repo/crates/app/src/lib.rs").is_file());
+
+    std::fs::write(
+        task_dir.join("repo/crates/app/src/lib.rs"),
+        "pub fn value() -> i32 { 2 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        task_dir.join("result.json"),
+        r#"{"summary":"value を 2 に変更しました"}"#,
+    )
+    .unwrap();
+    let submitted = run_cli(
+        &config_dir,
+        &[
+            "task",
+            "submit",
+            "--task-dir",
+            task_dir.to_str().unwrap(),
+            "--harness",
+            "opencode",
+            "--harness-version",
+            "2.5.1",
+            "--model",
+            "deepseek-v4.1-flash",
+            "--json",
+        ],
+    );
+    let response: BuildSubmitResponse = serde_json::from_value(assert_success(&submitted)).unwrap();
+    assert_eq!(response.task_id, expected_task_id);
+    assert_eq!(response.status, "pr_created");
+    assert_eq!(response.pull_request, Some(100));
+    assert_eq!(response.branch, format!("zli-factory/{expected_task_id}"));
+    assert!(response.head_sha.is_some());
+    assert!(response.review_task_id.is_some());
+    assert!(response.reasons.is_empty());
+
+    let created = server.forge.created_pull_requests();
+    assert_eq!(created.len(), 1);
+    assert_eq!(created[0].request.title, "Implement value 2");
+    assert_eq!(created[0].request.changes.len(), 1);
+    assert_eq!(created[0].request.changes[0].path, "crates/app/src/lib.rs");
+    assert_eq!(created[0].request.changes[0].status, "M");
+    assert_eq!(
+        created[0].request.changes[0].content.as_deref(),
+        Some(b"pub fn value() -> i32 { 2 }\n".as_slice())
+    );
+
+    // build を担当した worker には、同じ PR の review タスクは割り当てられない
+    let no_task = assert_success(&run_cli(&config_dir, &["task", "next", "--json"]));
+    assert!(no_task["task"].is_null());
 
     server.runtime.shutdown_background();
 }

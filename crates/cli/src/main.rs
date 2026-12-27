@@ -11,8 +11,8 @@ use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, Instant};
 use zli_factory_worker::{
-    create_temp_task_dir, prepare_review_task, submit_local_review, AgentInfo, PreparedTask,
-    ReviewOutcome, SubmitResponse, WorkerError, WorkerStatus,
+    create_temp_task_dir, prepare_review_task, submit_local_review, AgentInfo, BuildSubmitResponse,
+    PreparedTask, ReviewOutcome, SubmitResponse, WorkerError, WorkerStatus,
 };
 
 #[derive(Debug, Parser)]
@@ -321,6 +321,36 @@ fn print_submit(response: &SubmitResponse, json: bool) -> Result<(), WorkerError
     Ok(())
 }
 
+fn print_build_submit(response: &BuildSubmitResponse, json: bool) -> Result<(), WorkerError> {
+    if json {
+        return print_json(response);
+    }
+    println!("task_id: {}", response.task_id);
+    println!("status: {}", response.status);
+    match response.pull_request {
+        Some(pull_request) => println!("pull_request: #{pull_request}"),
+        None => println!("pull_request: none"),
+    }
+    println!("branch: {}", response.branch);
+    match &response.head_sha {
+        Some(head_sha) => println!("head_sha: {head_sha}"),
+        None => println!("head_sha: none"),
+    }
+    match &response.review_task_id {
+        Some(review_task_id) => println!("review_task_id: {review_task_id}"),
+        None => println!("review_task_id: none"),
+    }
+    if response.reasons.is_empty() {
+        println!("reasons: none");
+    } else {
+        println!("reasons:");
+        for reason in &response.reasons {
+            println!("  - {reason}");
+        }
+    }
+    Ok(())
+}
+
 fn load_client() -> Result<ApiClient, WorkerError> {
     let cfg = config::load_config()?;
     ApiClient::new(&cfg.server_url, &cfg.token)
@@ -463,7 +493,7 @@ fn run(args: Cli) -> Result<(), WorkerError> {
                     model,
                     json,
                 } = args;
-                let request = remote::build_submit_request(
+                let request = remote::build_submit_request_for_task(
                     &task_dir,
                     result.as_deref(),
                     harness,
@@ -471,8 +501,16 @@ fn run(args: Cli) -> Result<(), WorkerError> {
                     model,
                 )?;
                 let client = load_client()?;
-                let response = client.submit(&request)?;
-                print_submit(&response, json)
+                match request {
+                    remote::TaskSubmitRequest::Review(request) => {
+                        let response = client.submit(&request)?;
+                        print_submit(&response, json)
+                    }
+                    remote::TaskSubmitRequest::Build(request) => {
+                        let response = client.submit_build_task(&request)?;
+                        print_build_submit(&response, json)
+                    }
+                }
             }
         },
     }

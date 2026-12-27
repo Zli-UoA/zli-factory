@@ -10,7 +10,9 @@ use hmac::{Hmac, KeyInit, Mac};
 use serde::Deserialize;
 use sha2::Sha256;
 use std::sync::Arc;
-use zli_factory_worker::{ApiError, NextTaskResponse, SubmitRequest, WorkerStatus};
+use zli_factory_worker::{
+    ApiError, BuildSubmitRequest, NextTaskResponse, SubmitRequest, WorkerStatus,
+};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -64,6 +66,33 @@ struct AdminSweepRequest {
 struct AdminResultsQuery {
     #[serde(default)]
     repo: Option<String>,
+    #[serde(default)]
+    pull_request: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdminBuildRequest {
+    repo: String,
+    #[serde(default)]
+    base_branch: Option<String>,
+    title: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    issue_number: Option<u64>,
+    #[serde(default)]
+    task_type: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdminBuildsQuery {
+    #[serde(default)]
+    repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdminAutoMergeRequest {
+    repo: String,
     #[serde(default)]
     pull_request: Option<u64>,
 }
@@ -212,6 +241,17 @@ async fn submit_handler(
     Ok(Json(response))
 }
 
+async fn submit_build_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<BuildSubmitRequest>,
+) -> Result<Json<zli_factory_worker::BuildSubmitResponse>, ApiFailure> {
+    let token = bearer_token(&headers)?;
+    let plane = state.plane.clone();
+    let response = run_blocking(move || plane.submit_build_result(&token, request)).await?;
+    Ok(Json(response))
+}
+
 fn check_admin_token(state: &AppState, headers: &HeaderMap) -> Result<(), ApiFailure> {
     let expected =
         state.options.admin_token.as_deref().ok_or_else(|| {
@@ -286,6 +326,61 @@ async fn admin_results_handler(
     Ok(Json(records))
 }
 
+async fn admin_build_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<AdminBuildRequest>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiFailure> {
+    check_admin_token(&state, &headers)?;
+    let plane = state.plane.clone();
+    let task_id = run_blocking(move || {
+        plane.enqueue_build(
+            &request.repo,
+            request.base_branch.as_deref().unwrap_or("main"),
+            &request.title,
+            &request.body,
+            request.issue_number,
+            request.task_type.as_deref(),
+        )
+    })
+    .await?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({ "task_id": task_id })),
+    ))
+}
+
+async fn admin_builds_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<AdminBuildsQuery>,
+) -> Result<Json<Vec<crate::control_plane::BuildRecord>>, ApiFailure> {
+    check_admin_token(&state, &headers)?;
+    let plane = state.plane.clone();
+    let records = run_blocking(move || {
+        Ok::<_, ControlPlaneError>(plane.build_records(query.repo.as_deref()))
+    })
+    .await?;
+    Ok(Json(records))
+}
+
+async fn admin_automerge_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<AdminAutoMergeRequest>,
+) -> Result<Json<Vec<crate::control_plane::AutoMergeReport>>, ApiFailure> {
+    check_admin_token(&state, &headers)?;
+    let plane = state.plane.clone();
+    let reports = run_blocking(move || match request.pull_request {
+        Some(pull_request) => Ok(vec![
+            plane.auto_merge_pull_request(&request.repo, pull_request)?
+        ]),
+        None => plane.run_auto_merge(&request.repo),
+    })
+    .await?;
+    Ok(Json(reports))
+}
+
 async fn github_webhook_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -319,12 +414,6 @@ async fn github_webhook_handler(
         .get("x-github-event")
         .and_then(|value| value.to_str().ok())
         .unwrap_or("");
-    if event != "pull_request" {
-        return Ok((
-            StatusCode::ACCEPTED,
-            Json(serde_json::json!({ "ignored": true })),
-        ));
-    }
     let payload: serde_json::Value = serde_json::from_slice(&body).map_err(|_| {
         api_failure(
             StatusCode::BAD_REQUEST,
@@ -332,6 +421,106 @@ async fn github_webhook_handler(
             "invalid webhook payload",
         )
     })?;
+    if event == "issues" {
+        let action = payload
+            .get("action")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let label = payload
+            .pointer("/label/name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if action != "labeled"
+            || label != "plan: approved"
+            || payload.pointer("/issue/pull_request").is_some()
+            || payload
+                .pointer("/issue/state")
+                .and_then(serde_json::Value::as_str)
+                == Some("closed")
+        {
+            return Ok((
+                StatusCode::ACCEPTED,
+                Json(serde_json::json!({ "ignored": true })),
+            ));
+        }
+        let repo = payload
+            .pointer("/repository/full_name")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                api_failure(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "missing repository.full_name",
+                )
+            })?
+            .to_string();
+        let base_branch = payload
+            .pointer("/repository/default_branch")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("main")
+            .to_string();
+        let issue_number = payload
+            .pointer("/issue/number")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| {
+                api_failure(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "missing issue.number",
+                )
+            })?;
+        let title = payload
+            .pointer("/issue/title")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                api_failure(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "missing issue.title",
+                )
+            })?
+            .to_string();
+        let body = payload
+            .pointer("/issue/body")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let task_type = payload
+            .pointer("/issue/labels")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|labels| {
+                labels.iter().find_map(|label| {
+                    label
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(|name| name.strip_prefix("task:"))
+                        .map(str::to_string)
+                })
+            })
+            .unwrap_or_else(|| "code".to_string());
+        let plane = state.plane.clone();
+        let task_id = run_blocking(move || {
+            plane.enqueue_build(
+                &repo,
+                &base_branch,
+                &title,
+                &body,
+                Some(issue_number),
+                Some(&task_type),
+            )
+        })
+        .await?;
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({ "task_id": task_id })),
+        ));
+    }
+    if event != "pull_request" {
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({ "ignored": true })),
+        ));
+    }
     let action = payload
         .get("action")
         .and_then(serde_json::Value::as_str)
@@ -380,13 +569,19 @@ pub fn router_with_options(plane: Arc<ControlPlane>, options: HttpOptions) -> Ro
         .route("/api/pause", post(pause_handler))
         .route("/api/resume", post(resume_handler))
         .route("/api/tasks/next", post(next_handler))
-        .route("/api/tasks/submit", post(submit_handler));
+        .route("/api/tasks/submit", post(submit_handler))
+        .route("/api/tasks/submit-build", post(submit_build_handler));
     if admin_enabled {
         router = router
             .route("/api/admin/workers", post(admin_worker_handler))
             .route("/api/admin/reviews", post(admin_review_handler))
             .route("/api/admin/sweep", post(admin_sweep_handler))
-            .route("/api/admin/results", get(admin_results_handler));
+            .route("/api/admin/results", get(admin_results_handler))
+            .route(
+                "/api/admin/builds",
+                post(admin_build_handler).get(admin_builds_handler),
+            )
+            .route("/api/admin/automerge", post(admin_automerge_handler));
     }
     if webhook_enabled {
         router = router.route("/hooks/github", post(github_webhook_handler));
@@ -418,9 +613,10 @@ mod tests {
     use super::*;
     use crate::control_plane::ControlPlaneConfig;
     use crate::fake::FakeForge;
-    use crate::forge::{ForgeReview, SweepCheck, SweepSnapshot};
+    use crate::forge::{BuildBase, ForgeReview, SweepCheck, SweepSnapshot};
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
+    use base64::Engine as _;
     use tower::ServiceExt;
     use zli_factory_core::ChangedFile;
     use zli_factory_worker::{CiStatus, TaskFile};
@@ -743,6 +939,243 @@ mod tests {
         assert_eq!(report.created_issues.len(), 1);
         assert_eq!(forge.created_issues().len(), 1);
         assert!(forge.posts().is_empty());
+    }
+
+    fn build_policy_bytes() -> Vec<u8> {
+        br#"{
+            "version": 1,
+            "agents": {"review": true, "build": true},
+            "auto_merge": {
+                "enabled": true,
+                "allow_paths": ["crates/**", "docs/**"],
+                "allowed_task_types": ["code"],
+                "required_checks": ["ci", "zli-factory/review"]
+            },
+            "limits": {"max_changed_files": 2}
+        }"#
+        .to_vec()
+    }
+
+    fn build_base() -> BuildBase {
+        BuildBase {
+            repo: "Zli-UoA/zoo2".to_string(),
+            base_branch: "main".to_string(),
+            base_sha: "a".repeat(40),
+            policy_files: vec![TaskFile {
+                path: ".agents/factory.json".to_string(),
+                content: build_policy_bytes(),
+            }],
+            repo_files: vec![TaskFile {
+                path: "crates/app/src/lib.rs".to_string(),
+                content: b"pub fn value() -> i32 { 1 }\n".to_vec(),
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_build_endpoint_and_plan_approved_webhook_enqueue_builds() {
+        let forge = Arc::new(FakeForge::new());
+        forge.put_build_base(build_base());
+        let plane = Arc::new(ControlPlane::new(forge, ControlPlaneConfig::default()));
+        let app = router_with_options(
+            plane,
+            HttpOptions {
+                github_webhook_secret: Some("webhook-secret-value".to_string()),
+                admin_token: Some("admin-token-value".to_string()),
+            },
+        );
+
+        let denied = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/builds")
+                    .header(header::AUTHORIZATION, "Bearer wrong-admin")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"repo":"Zli-UoA/zoo2","title":"t"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+
+        let created = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/builds")
+                    .header(header::AUTHORIZATION, "Bearer admin-token-value")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"repo":"Zli-UoA/zoo2","title":"Implement feature","body":"Details","task_type":"code"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::ACCEPTED);
+        let created: serde_json::Value = response_json(created).await;
+        assert!(created["task_id"].is_string());
+
+        let listed = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/admin/builds?repo=Zli-UoA%2Fzoo2")
+                    .header(header::AUTHORIZATION, "Bearer admin-token-value")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(listed.status(), StatusCode::OK);
+        let records: Vec<crate::control_plane::BuildRecord> = response_json(listed).await;
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].status, "queued");
+
+        let payload = serde_json::json!({
+            "action": "labeled",
+            "label": {"name": "plan: approved"},
+            "repository": {"full_name": "Zli-UoA/zoo2", "default_branch": "main"},
+            "issue": {
+                "number": 5,
+                "title": "Implement from issue",
+                "body": "Issue details",
+                "state": "open",
+                "labels": [{"name": "task:code"}]
+            }
+        });
+        let body = serde_json::to_vec(&payload).unwrap();
+        let signature = sign_webhook("webhook-secret-value", &body);
+        let webhook = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/hooks/github")
+                    .header("x-github-event", "issues")
+                    .header("x-hub-signature-256", signature.clone())
+                    .body(Body::from(body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(webhook.status(), StatusCode::ACCEPTED);
+        let webhook_json: serde_json::Value = response_json(webhook).await;
+        assert!(webhook_json["task_id"].is_string());
+
+        let unapproved = serde_json::json!({
+            "action": "labeled",
+            "label": {"name": "bug"},
+            "repository": {"full_name": "Zli-UoA/zoo2"},
+            "issue": {"number": 6, "title": "no", "state": "open"}
+        });
+        let body = serde_json::to_vec(&unapproved).unwrap();
+        let signature = sign_webhook("webhook-secret-value", &body);
+        let ignored = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/hooks/github")
+                    .header("x-github-event", "issues")
+                    .header("x-hub-signature-256", signature)
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ignored.status(), StatusCode::ACCEPTED);
+        let ignored: serde_json::Value = response_json(ignored).await;
+        assert_eq!(ignored["ignored"], true);
+
+        let listed = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/admin/builds")
+                    .header(header::AUTHORIZATION, "Bearer admin-token-value")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let records: Vec<crate::control_plane::BuildRecord> = response_json(listed).await;
+        assert_eq!(records.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn http_build_submit_creates_draft_pr() {
+        let forge = Arc::new(FakeForge::new());
+        forge.put_build_base(build_base());
+        let plane = Arc::new(ControlPlane::new(
+            forge.clone(),
+            ControlPlaneConfig::default(),
+        ));
+        plane
+            .register_worker("builder", "builder-token-123", WorkerLimits::default())
+            .unwrap();
+        let task_id = plane
+            .enqueue_build(
+                "Zli-UoA/zoo2",
+                "main",
+                "Implement feature",
+                "Details",
+                None,
+                Some("code"),
+            )
+            .unwrap();
+        let app = router(plane);
+        let next = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tasks/next")
+                    .header(header::AUTHORIZATION, "Bearer builder-token-123")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let envelope: zli_factory_worker::NextTaskResponse = response_json(next).await;
+        let task = envelope.task.unwrap();
+        assert_eq!(task.task_kind, "build");
+        let submit = zli_factory_worker::SubmitBuildRequest {
+            task_id: task_id.clone(),
+            fencing_token: task.fencing_token,
+            result_json: r#"{"summary":"implemented"}"#.to_string(),
+            changes: vec![zli_factory_worker::FileChange {
+                path: "crates/app/src/lib.rs".to_string(),
+                status: "M".to_string(),
+                content_base64: Some(
+                    base64::engine::general_purpose::STANDARD
+                        .encode("pub fn value() -> i32 { 2 }\n"),
+                ),
+            }],
+            harness: Some("opencode".to_string()),
+            harness_version: Some("2.5.1".to_string()),
+            model: Some("deepseek-v4.1-flash".to_string()),
+        };
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tasks/submit-build")
+                    .header(header::AUTHORIZATION, "Bearer builder-token-123")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_vec(&submit).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let response: zli_factory_worker::BuildSubmitResponse = response_json(response).await;
+        assert_eq!(response.status, "pr_created");
+        assert_eq!(response.pull_request, Some(100));
+        assert_eq!(forge.created_pull_requests().len(), 1);
     }
 
     #[tokio::test]

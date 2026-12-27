@@ -4,8 +4,8 @@ use reqwest::Method;
 use serde::de::DeserializeOwned;
 use std::time::Duration;
 use zli_factory_worker::{
-    ApiError, ErrorKind, NextTaskResponse, Result, SubmitRequest, SubmitResponse, WorkerError,
-    WorkerStatus,
+    ApiError, BuildSubmitResponse, ErrorKind, NextTaskResponse, Result, SubmitBuildRequest,
+    SubmitRequest, SubmitResponse, WorkerError, WorkerStatus,
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -78,6 +78,12 @@ impl ApiClient {
         let body = serde_json::to_value(request)
             .map_err(|_| WorkerError::internal("cannot encode submit request"))?;
         self.request(Method::POST, "/api/tasks/submit", Some(body))
+    }
+
+    pub fn submit_build_task(&self, request: &SubmitBuildRequest) -> Result<BuildSubmitResponse> {
+        let body = serde_json::to_value(request)
+            .map_err(|_| WorkerError::internal("cannot encode build submit request"))?;
+        self.request(Method::POST, "/api/tasks/submit-build", Some(body))
     }
 }
 
@@ -157,6 +163,74 @@ fn api_error_from_response(status: u16, body: &[u8], token: &str) -> WorkerError
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    fn mock_server(
+        status: &'static str,
+        body: &'static str,
+    ) -> (String, thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut data = Vec::new();
+            let mut buf = [0u8; 4096];
+            let header_end = loop {
+                if let Some(pos) = data.windows(4).position(|window| window == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                let n = stream.read(&mut buf).unwrap();
+                assert!(n > 0, "connection closed before headers");
+                data.extend_from_slice(&buf[..n]);
+            };
+            let headers = String::from_utf8_lossy(&data[..header_end]).to_string();
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    if name.eq_ignore_ascii_case("content-length") {
+                        value.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            while data.len() < header_end + content_length {
+                let n = stream.read(&mut buf).unwrap();
+                assert!(n > 0, "connection closed before body");
+                data.extend_from_slice(&buf[..n]);
+            }
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            String::from_utf8_lossy(&data).to_string()
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn build_request() -> SubmitBuildRequest {
+        SubmitBuildRequest {
+            task_id: "task-1".to_string(),
+            fencing_token: 5,
+            result_json: "{\"summary\":\"ok\"}".to_string(),
+            changes: vec![zli_factory_worker::FileChange {
+                path: "src/app.js".to_string(),
+                status: "M".to_string(),
+                content_base64: Some("aGk=".to_string()),
+            }],
+            harness: Some("opencode".to_string()),
+            harness_version: Some("2.2.7".to_string()),
+            model: None,
+        }
+    }
 
     #[test]
     fn maps_status_codes_to_error_kinds() {
@@ -219,5 +293,61 @@ mod tests {
                 .kind(),
             ErrorKind::Config
         );
+    }
+
+    #[test]
+    fn submit_build_task_posts_to_build_endpoint_with_bearer_and_json_body() {
+        let body = r#"{"task_id":"task-1","status":"pr_created","pull_request":12,"branch":"zli/task-1","head_sha":"abc123","review_task_id":"task-2","reasons":[]}"#;
+        let (url, handle) = mock_server("200 OK", body);
+        let client = ApiClient::new(&url, "secret-token").unwrap();
+        let response = client.submit_build_task(&build_request()).unwrap();
+        let raw = handle.join().unwrap();
+
+        assert_eq!(response.task_id, "task-1");
+        assert_eq!(response.status, "pr_created");
+        assert_eq!(response.pull_request, Some(12));
+        assert_eq!(response.branch, "zli/task-1");
+        assert_eq!(response.head_sha.as_deref(), Some("abc123"));
+        assert_eq!(response.review_task_id.as_deref(), Some("task-2"));
+        assert!(response.reasons.is_empty());
+
+        let (head, request_body) = raw.split_once("\r\n\r\n").unwrap();
+        let request_line = head.lines().next().unwrap();
+        assert_eq!(request_line, "POST /api/tasks/submit-build HTTP/1.1");
+        let lower = head.to_ascii_lowercase();
+        assert!(lower.contains("authorization: bearer secret-token"));
+        assert!(lower.contains("content-type: application/json"));
+        let sent: serde_json::Value = serde_json::from_str(request_body).unwrap();
+        assert_eq!(sent["task_id"], "task-1");
+        assert_eq!(sent["fencing_token"], 5);
+        assert_eq!(sent["result_json"], "{\"summary\":\"ok\"}");
+        assert_eq!(sent["changes"][0]["path"], "src/app.js");
+        assert_eq!(sent["changes"][0]["status"], "M");
+        assert_eq!(sent["changes"][0]["content_base64"], "aGk=");
+        assert_eq!(sent["harness"], "opencode");
+    }
+
+    #[test]
+    fn submit_build_task_classifies_and_redacts_server_errors() {
+        let body = r#"{"code":"LEASE_EXPIRED","message":"lease expired for secret-token"}"#;
+        let (url, handle) = mock_server("409 Conflict", body);
+        let client = ApiClient::new(&url, "secret-token").unwrap();
+        let err = client.submit_build_task(&build_request()).unwrap_err();
+        let raw = handle.join().unwrap();
+        assert!(raw.starts_with("POST /api/tasks/submit-build HTTP/1.1"));
+        assert_eq!(err.kind(), ErrorKind::Limit);
+        assert!(err.to_string().contains("LEASE_EXPIRED"));
+        assert!(err.to_string().contains("[redacted]"));
+        assert!(!err.to_string().contains("secret-token"));
+
+        let (url, handle) = mock_server(
+            "422 Unprocessable Entity",
+            r#"{"code":"INVALID_CHANGE","message":"bad change"}"#,
+        );
+        let client = ApiClient::new(&url, "secret-token").unwrap();
+        let err = client.submit_build_task(&build_request()).unwrap_err();
+        handle.join().unwrap();
+        assert_eq!(err.kind(), ErrorKind::Input);
+        assert!(err.to_string().contains("bad change"));
     }
 }

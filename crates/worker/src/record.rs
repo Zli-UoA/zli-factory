@@ -4,10 +4,16 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use zli_factory_core::{ChangedFile, ReviewResult};
 
+fn default_task_kind() -> String {
+    "review".to_string()
+}
+
 /// タスクディレクトリの `task.json` に保存するメタデータ。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskMetadata {
     pub schema_version: String,
+    #[serde(default = "default_task_kind")]
+    pub task_kind: String,
     pub repo: String,
     pub base_sha: String,
     pub head_sha: String,

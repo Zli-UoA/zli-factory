@@ -1,8 +1,9 @@
 //! GitHub App を使った `Forge` の実装。
 
 use crate::forge::{
-    CreatedSweepComment, CreatedSweepIssue, Forge, ForgeError, ForgeReview, NewSweepIssue,
-    PostedReview, SweepCheck, SweepIssue, SweepIssueComment, SweepPullRequest, SweepSnapshot,
+    BuildBase, CreatedPullRequest, CreatedSweepComment, CreatedSweepIssue, Forge, ForgeError,
+    ForgeFileChange, ForgeReview, MergeOutcome, NewPullRequest, NewSweepIssue, PostedReview,
+    SweepCheck, SweepIssue, SweepIssueComment, SweepPullRequest, SweepSnapshot,
 };
 use crate::publication::ReviewPublication;
 use base64::Engine;
@@ -12,6 +13,7 @@ use reqwest::blocking::{Client, Response};
 use reqwest::Method;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::Read;
 use std::sync::Mutex;
@@ -189,6 +191,23 @@ impl GitHubForge {
             .bytes()
             .map_err(|_| ForgeError("GitHub API のレスポンスを読み取れませんでした".to_string()))?;
         Ok(bytes.to_vec())
+    }
+
+    fn post_json<T: DeserializeOwned>(
+        &self,
+        url: &str,
+        token: &str,
+        body: &serde_json::Value,
+        label: &str,
+    ) -> Result<T, ForgeError> {
+        let response = self.send_request(
+            Method::POST,
+            url,
+            GITHUB_JSON_ACCEPT,
+            Some(token),
+            Some(body),
+        )?;
+        parse_json_response(response, label)
     }
 
     fn installation_token(&self) -> Result<String, ForgeError> {
@@ -701,6 +720,243 @@ impl Forge for GitHubForge {
             author: actor_login(parsed.user),
         })
     }
+
+    fn fetch_build_base(&self, repo: &str, base_branch: &str) -> Result<BuildBase, ForgeError> {
+        validate_repo(repo)?;
+        validate_base_branch(base_branch)?;
+        let token = self.installation_token()?;
+        let api_base = &self.config.api_base_url;
+
+        let encoded_branch = encode_path_segment(base_branch);
+        let commit_url = format!("{api_base}/repos/{repo}/commits/{encoded_branch}");
+        let commit: CommitResponse = self.get_json(&commit_url, GITHUB_JSON_ACCEPT, &token)?;
+        let base_sha = validate_sha(&commit.sha, "base branch の sha")?.to_string();
+
+        let policy_files = self.fetch_policy_files(repo, &base_sha, &token)?;
+        let tarball_url = format!("{api_base}/repos/{repo}/tarball/{base_sha}");
+        let tarball = self.get_bytes(&tarball_url, GITHUB_JSON_ACCEPT, &token)?;
+        let repo_files = extract_head_snapshot(&tarball)?;
+
+        Ok(BuildBase {
+            repo: repo.to_string(),
+            base_branch: base_branch.to_string(),
+            base_sha,
+            policy_files,
+            repo_files,
+        })
+    }
+
+    fn create_draft_pull_request(
+        &self,
+        request: &NewPullRequest,
+    ) -> Result<CreatedPullRequest, ForgeError> {
+        validate_repo(&request.repo)?;
+        let base_sha = validate_sha(&request.base_sha, "base_sha")?.to_string();
+        validate_pull_request_branch(&request.base_branch)?;
+        validate_pull_request_branch(&request.branch)?;
+        if request.title.trim().is_empty() {
+            return Err(ForgeError("PR の title は空にできません".to_string()));
+        }
+        if request.title.chars().count() > 256 {
+            return Err(ForgeError(
+                "PR の title は 256 文字以内にしてください".to_string(),
+            ));
+        }
+        if request.body.trim().is_empty() {
+            return Err(ForgeError("PR の body は空にできません".to_string()));
+        }
+        if request.commit_message.trim().is_empty() {
+            return Err(ForgeError("commit_message は空にできません".to_string()));
+        }
+        validate_pull_request_changes(&request.changes)?;
+
+        let token = self.installation_token()?;
+        let api_base = &self.config.api_base_url;
+        let repo = request.repo.as_str();
+
+        let mut blob_shas: HashMap<&str, String> = HashMap::new();
+        let blob_url = format!("{api_base}/repos/{repo}/git/blobs");
+        for change in &request.changes {
+            if matches!(change.status.as_str(), "A" | "M") {
+                let encoded_content = base64::engine::general_purpose::STANDARD
+                    .encode(change.content.as_deref().unwrap_or_default());
+                let body = serde_json::json!({
+                    "content": encoded_content,
+                    "encoding": "base64",
+                });
+                let response: GitObjectShaResponse =
+                    self.post_json(&blob_url, &token, &body, "blob 作成")?;
+                let blob_sha = validate_sha(&response.sha, "blob sha")?.to_string();
+                blob_shas.insert(change.path.as_str(), blob_sha);
+            }
+        }
+
+        let base_commit_url = format!("{api_base}/repos/{repo}/git/commits/{base_sha}");
+        let base_commit: GitCommitTreeResponse =
+            self.get_json(&base_commit_url, GITHUB_JSON_ACCEPT, &token)?;
+        let base_tree_sha =
+            validate_sha(&base_commit.tree.sha, "base commit tree.sha")?.to_string();
+
+        let mut tree_entries = Vec::with_capacity(request.changes.len());
+        for change in &request.changes {
+            let entry_sha = if change.status == "D" {
+                serde_json::Value::Null
+            } else {
+                let blob_sha = blob_shas
+                    .get(change.path.as_str())
+                    .ok_or_else(|| ForgeError("blob sha が見つかりません".to_string()))?;
+                serde_json::Value::String(blob_sha.clone())
+            };
+            tree_entries.push(serde_json::json!({
+                "path": change.path,
+                "mode": "100644",
+                "type": "blob",
+                "sha": entry_sha,
+            }));
+        }
+        let tree_url = format!("{api_base}/repos/{repo}/git/trees");
+        let tree_body = serde_json::json!({
+            "base_tree": base_tree_sha,
+            "tree": tree_entries,
+        });
+        let tree_response: GitObjectShaResponse =
+            self.post_json(&tree_url, &token, &tree_body, "tree 作成")?;
+        let new_tree_sha = validate_sha(&tree_response.sha, "tree sha")?.to_string();
+
+        let create_commit_url = format!("{api_base}/repos/{repo}/git/commits");
+        let commit_body = serde_json::json!({
+            "message": request.commit_message,
+            "tree": new_tree_sha,
+            "parents": [base_sha.as_str()],
+        });
+        let commit_response: GitObjectShaResponse =
+            self.post_json(&create_commit_url, &token, &commit_body, "commit 作成")?;
+        let new_commit_sha = validate_sha(&commit_response.sha, "commit sha")?.to_string();
+
+        let refs_url = format!("{api_base}/repos/{repo}/git/refs");
+        let refs_body = serde_json::json!({
+            "ref": format!("refs/heads/{}", request.branch),
+            "sha": new_commit_sha.as_str(),
+        });
+        let refs_response = self.send_request(
+            Method::POST,
+            &refs_url,
+            GITHUB_JSON_ACCEPT,
+            Some(&token),
+            Some(&refs_body),
+        )?;
+        let _ = refs_response.bytes();
+
+        let pull_url = format!("{api_base}/repos/{repo}/pulls");
+        let pull_body = serde_json::json!({
+            "title": request.title,
+            "body": request.body,
+            "head": request.branch,
+            "base": request.base_branch,
+            "draft": true,
+        });
+        let pull_response: CreatedPullResponse =
+            self.post_json(&pull_url, &token, &pull_body, "PR 作成")?;
+        if pull_response.number == 0 {
+            return Err(ForgeError(
+                "GitHub PR 作成レスポンスの number が 0 でした".to_string(),
+            ));
+        }
+        if pull_response.node_id.is_empty() {
+            return Err(ForgeError(
+                "GitHub PR 作成レスポンスの node_id が空でした".to_string(),
+            ));
+        }
+        if pull_response.html_url.is_empty() {
+            return Err(ForgeError(
+                "GitHub PR 作成レスポンスの html_url が空でした".to_string(),
+            ));
+        }
+        Ok(CreatedPullRequest {
+            number: pull_response.number,
+            node_id: pull_response.node_id,
+            head_sha: new_commit_sha,
+            branch: request.branch.clone(),
+            html_url: pull_response.html_url,
+        })
+    }
+
+    fn merge_pull_request(
+        &self,
+        repo: &str,
+        pull_request: u64,
+        head_sha: &str,
+    ) -> Result<MergeOutcome, ForgeError> {
+        validate_repo(repo)?;
+        if pull_request == 0 {
+            return Err(ForgeError(
+                "pull_request は 1 以上でなければなりません".to_string(),
+            ));
+        }
+        let head_sha = validate_sha(head_sha, "head_sha")?.to_string();
+        let token = self.installation_token()?;
+        let api_base = &self.config.api_base_url;
+
+        let pull_url = format!("{api_base}/repos/{repo}/pulls/{pull_request}");
+        let pull: MergePullResponse = self.get_json(&pull_url, GITHUB_JSON_ACCEPT, &token)?;
+        let current_head = validate_sha(&pull.head.sha, "PR head.sha")?;
+        if current_head != head_sha.as_str() {
+            return Err(ForgeError(
+                "PR の head SHA が指定した head_sha と一致しません".to_string(),
+            ));
+        }
+
+        if pull.draft {
+            if pull.node_id.is_empty() {
+                return Err(ForgeError("draft PR の node_id が空でした".to_string()));
+            }
+            let graphql_url = format!("{api_base}/graphql");
+            let graphql_body = serde_json::json!({
+                "query": "mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) { pullRequest { isDraft } } }",
+                "variables": { "id": pull.node_id },
+            });
+            let response = self.send_request(
+                Method::POST,
+                &graphql_url,
+                GITHUB_JSON_ACCEPT,
+                Some(&token),
+                Some(&graphql_body),
+            )?;
+            let parsed: GraphQlResponse = parse_json_response(response, "GraphQL")?;
+            if parsed
+                .errors
+                .as_ref()
+                .is_some_and(|errors| !errors.is_empty())
+            {
+                return Err(ForgeError(
+                    "GitHub GraphQL がエラーを返しました".to_string(),
+                ));
+            }
+        }
+
+        let merge_url = format!("{api_base}/repos/{repo}/pulls/{pull_request}/merge");
+        let merge_body = serde_json::json!({
+            "sha": head_sha.as_str(),
+            "merge_method": "squash",
+        });
+        let response = self.send_request(
+            Method::PUT,
+            &merge_url,
+            GITHUB_JSON_ACCEPT,
+            Some(&token),
+            Some(&merge_body),
+        )?;
+        let merge: MergeResponse = parse_json_response(response, "PR merge")?;
+        if !merge.merged {
+            return Err(ForgeError(
+                "GitHub が PR をマージしませんでした".to_string(),
+            ));
+        }
+        Ok(MergeOutcome {
+            merged: true,
+            sha: merge.sha,
+        })
+    }
 }
 
 #[derive(Serialize)]
@@ -740,6 +996,44 @@ struct RepoResponse {
 #[derive(Deserialize)]
 struct CommitResponse {
     sha: String,
+}
+
+#[derive(Deserialize)]
+struct GitCommitTreeResponse {
+    tree: GitRef,
+}
+
+#[derive(Deserialize)]
+struct GitObjectShaResponse {
+    sha: String,
+}
+
+#[derive(Deserialize)]
+struct CreatedPullResponse {
+    number: u64,
+    node_id: String,
+    html_url: String,
+}
+
+#[derive(Deserialize)]
+struct MergePullResponse {
+    #[serde(default)]
+    draft: bool,
+    node_id: String,
+    head: GitRef,
+}
+
+#[derive(Deserialize)]
+struct GraphQlResponse {
+    #[serde(default)]
+    errors: Option<Vec<serde_json::Value>>,
+}
+
+#[derive(Deserialize)]
+struct MergeResponse {
+    merged: bool,
+    #[serde(default)]
+    sha: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -957,6 +1251,73 @@ fn validate_repo(repo: &str) -> Result<(), ForgeError> {
         return Err(ForgeError(
             "repo は owner/name 形式で指定してください".to_string(),
         ));
+    }
+    Ok(())
+}
+
+fn validate_base_branch(branch: &str) -> Result<(), ForgeError> {
+    if branch.trim().is_empty() || branch.chars().any(char::is_control) {
+        return Err(ForgeError(
+            "base_branch は空でなく制御文字を含まない必要があります".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_pull_request_branch(branch: &str) -> Result<(), ForgeError> {
+    let allowed_characters = branch
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'/'));
+    let safe_segments = branch
+        .split('/')
+        .all(|segment| !segment.is_empty() && segment != "." && segment != "..");
+    if branch.is_empty()
+        || !allowed_characters
+        || !safe_segments
+        || branch.starts_with('/')
+        || branch.ends_with('/')
+        || branch.contains("..")
+    {
+        return Err(ForgeError(
+            "branch は安全な英数字と -._/ で指定してください".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_pull_request_changes(changes: &[ForgeFileChange]) -> Result<(), ForgeError> {
+    if changes.is_empty() {
+        return Err(ForgeError("changes は 1 件以上必要です".to_string()));
+    }
+    let mut seen_paths = HashSet::new();
+    for change in changes {
+        validate_repo_relative_path(&change.path)?;
+        if !seen_paths.insert(change.path.as_str()) {
+            return Err(ForgeError(
+                "changes に同じ path が重複しています".to_string(),
+            ));
+        }
+        match change.status.as_str() {
+            "A" | "M" => {
+                if change.content.is_none() {
+                    return Err(ForgeError(
+                        "status A/M の change には content が必要です".to_string(),
+                    ));
+                }
+            }
+            "D" => {
+                if change.content.is_some() {
+                    return Err(ForgeError(
+                        "status D の change に content は指定できません".to_string(),
+                    ));
+                }
+            }
+            _ => {
+                return Err(ForgeError(
+                    "change の status は A/M/D のいずれかです".to_string(),
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -2856,6 +3217,757 @@ mod tests {
             assert!(!message.contains("PRIVATE KEY"));
             assert!(!message.contains(jwt));
             assert!(!message.contains(&pkcs8_pem));
+        }
+    }
+
+    const NEW_TREE_SHA: &str = "7777777777777777777777777777777777777777";
+    const NEW_COMMIT_SHA: &str = "8888888888888888888888888888888888888888";
+    const BASE_TREE_SHA: &str = "9999999999999999999999999999999999999999";
+    const BLOB_ADD_SHA: &str = "abababababababababababababababababababab";
+    const BLOB_MOD_SHA: &str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+    const MERGE_SHA: &str = "dededededededededededededededededededede";
+
+    #[test]
+    fn fetch_build_base_gets_commit_policy_blobs_and_tarball() {
+        let (pkcs8_pem, _) = test_key_pems();
+        let tarball = build_head_tarball();
+        let tree_json = json!({
+            "tree": [
+                {
+                    "path": "AGENTS.md",
+                    "mode": "100644",
+                    "type": "blob",
+                    "sha": BLOB_AGENTS,
+                    "size": AGENTS_CONTENT.len(),
+                },
+                {
+                    "path": "docs/code-review-policy.md",
+                    "mode": "100644",
+                    "type": "blob",
+                    "sha": BLOB_POLICY_DOC,
+                    "size": POLICY_DOC_CONTENT.len(),
+                },
+                {
+                    "path": "src/app.js",
+                    "mode": "100644",
+                    "type": "blob",
+                    "sha": "8888888888888888888888888888888888888888",
+                    "size": 10,
+                },
+            ],
+            "truncated": false,
+        });
+        let blob_agents_json = json!({
+            "content": base64_with_newline(AGENTS_CONTENT.as_bytes()),
+            "encoding": "base64",
+        });
+        let blob_policy_json = json!({
+            "content": base64_with_newline(POLICY_DOC_CONTENT.as_bytes()),
+            "encoding": "base64",
+        });
+
+        let server = MockServer::start(move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/app/installations/777/access_tokens") => MockResponse::json(
+                    200,
+                    json!({"token": TOKEN, "expires_at": "2099-01-01T00:00:00Z"}),
+                ),
+                ("GET", "/repos/octo/demo/commits/release%2F1.0") => {
+                    MockResponse::json(200, json!({"sha": BASE_SHA}))
+                }
+                ("GET", p) if p == format!("/repos/octo/demo/git/trees/{BASE_SHA}?recursive=1") => {
+                    MockResponse::json(200, tree_json.clone())
+                }
+                ("GET", p) if p == format!("/repos/octo/demo/git/blobs/{BLOB_AGENTS}") => {
+                    MockResponse::json(200, blob_agents_json.clone())
+                }
+                ("GET", p) if p == format!("/repos/octo/demo/git/blobs/{BLOB_POLICY_DOC}") => {
+                    MockResponse::json(200, blob_policy_json.clone())
+                }
+                ("GET", p) if p == format!("/repos/octo/demo/tarball/{BASE_SHA}") => {
+                    MockResponse::bytes(200, tarball.clone())
+                }
+                _ => MockResponse::text(404, "unexpected request"),
+            }
+        });
+        let forge =
+            GitHubForge::new(test_config(&server, pkcs8_pem.clone())).expect("construct forge");
+        let base = forge
+            .fetch_build_base("octo/demo", "release/1.0")
+            .expect("fetch build base");
+
+        assert_eq!(base.repo, "octo/demo");
+        assert_eq!(base.base_branch, "release/1.0");
+        assert_eq!(base.base_sha, BASE_SHA);
+        let policy_paths: Vec<&str> = base
+            .policy_files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        assert_eq!(
+            policy_paths,
+            vec!["AGENTS.md", "docs/code-review-policy.md"]
+        );
+        assert_eq!(base.policy_files[0].content, AGENTS_CONTENT.as_bytes());
+        assert_eq!(base.policy_files[1].content, POLICY_DOC_CONTENT.as_bytes());
+        assert_eq!(base.repo_files.len(), 3);
+        assert!(base
+            .repo_files
+            .iter()
+            .any(|file| file.path == "src/app.js" && file.content == b"console.log(1);\n"));
+        assert!(base
+            .repo_files
+            .iter()
+            .all(|file| !file.path.starts_with("octo-demo-")));
+
+        let requests = server.requests();
+        let sequence: Vec<(String, String)> = requests
+            .iter()
+            .map(|request| (request.method.clone(), request.path.clone()))
+            .collect();
+        assert_eq!(
+            sequence,
+            vec![
+                (
+                    "POST".to_string(),
+                    "/app/installations/777/access_tokens".to_string()
+                ),
+                (
+                    "GET".to_string(),
+                    "/repos/octo/demo/commits/release%2F1.0".to_string()
+                ),
+                (
+                    "GET".to_string(),
+                    format!("/repos/octo/demo/git/trees/{BASE_SHA}?recursive=1")
+                ),
+                (
+                    "GET".to_string(),
+                    format!("/repos/octo/demo/git/blobs/{BLOB_AGENTS}")
+                ),
+                (
+                    "GET".to_string(),
+                    format!("/repos/octo/demo/git/blobs/{BLOB_POLICY_DOC}")
+                ),
+                (
+                    "GET".to_string(),
+                    format!("/repos/octo/demo/tarball/{BASE_SHA}")
+                ),
+            ]
+        );
+
+        let requests_before_validation = server.requests().len();
+        let errors = vec![
+            forge
+                .fetch_build_base("invalid", "main")
+                .expect_err("invalid repo"),
+            forge
+                .fetch_build_base("octo/demo", "")
+                .expect_err("empty base branch"),
+            forge
+                .fetch_build_base("octo/demo", "main\nnext")
+                .expect_err("control character"),
+        ];
+        assert_eq!(server.requests().len(), requests_before_validation);
+        for error in errors {
+            let message = error.to_string();
+            assert!(!message.contains(TOKEN));
+            assert!(!message.contains("PRIVATE KEY"));
+            assert!(!message.contains(&pkcs8_pem));
+        }
+    }
+
+    #[test]
+    fn create_draft_pull_request_creates_blobs_tree_commit_ref_and_draft_pr() {
+        let (pkcs8_pem, _) = test_key_pems();
+        let add_content = b"new doc\n";
+        let mod_content = b"fn main() {}\n";
+        let add_b64 = base64::engine::general_purpose::STANDARD.encode(add_content);
+        let mod_b64 = base64::engine::general_purpose::STANDARD.encode(mod_content);
+        let add_b64_for_server = add_b64.clone();
+
+        let server = MockServer::start(move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/app/installations/777/access_tokens") => MockResponse::json(
+                    200,
+                    json!({"token": TOKEN, "expires_at": "2099-01-01T00:00:00Z"}),
+                ),
+                ("POST", "/repos/octo/demo/git/blobs") => {
+                    let body = request.json_body();
+                    let sha = if body["content"] == add_b64_for_server {
+                        BLOB_ADD_SHA
+                    } else {
+                        BLOB_MOD_SHA
+                    };
+                    MockResponse::json(201, json!({"sha": sha}))
+                }
+                ("GET", p) if p == format!("/repos/octo/demo/git/commits/{BASE_SHA}") => {
+                    MockResponse::json(200, json!({"tree": {"sha": BASE_TREE_SHA}}))
+                }
+                ("POST", "/repos/octo/demo/git/trees") => {
+                    MockResponse::json(201, json!({"sha": NEW_TREE_SHA}))
+                }
+                ("POST", "/repos/octo/demo/git/commits") => {
+                    MockResponse::json(201, json!({"sha": NEW_COMMIT_SHA}))
+                }
+                ("POST", "/repos/octo/demo/git/refs") => MockResponse::json(
+                    201,
+                    json!({"ref": "refs/heads/feature/build", "object": {"sha": NEW_COMMIT_SHA}}),
+                ),
+                ("POST", "/repos/octo/demo/pulls") => MockResponse::json(
+                    201,
+                    json!({
+                        "number": 42,
+                        "node_id": "PR_node_42",
+                        "html_url": "https://github.com/octo/demo/pull/42",
+                    }),
+                ),
+                _ => MockResponse::text(404, "unexpected request"),
+            }
+        });
+        let forge =
+            GitHubForge::new(test_config(&server, pkcs8_pem.clone())).expect("construct forge");
+        let request = NewPullRequest {
+            repo: "octo/demo".to_string(),
+            base_sha: BASE_SHA.to_string(),
+            base_branch: "main".to_string(),
+            branch: "feature/build".to_string(),
+            changes: vec![
+                ForgeFileChange {
+                    path: "docs/new.md".to_string(),
+                    status: "A".to_string(),
+                    content: Some(add_content.to_vec()),
+                },
+                ForgeFileChange {
+                    path: "src/lib.rs".to_string(),
+                    status: "M".to_string(),
+                    content: Some(mod_content.to_vec()),
+                },
+                ForgeFileChange {
+                    path: "old.txt".to_string(),
+                    status: "D".to_string(),
+                    content: None,
+                },
+            ],
+            title: "Build docs".to_string(),
+            body: "Task body".to_string(),
+            commit_message: "Add docs".to_string(),
+        };
+        let created = forge
+            .create_draft_pull_request(&request)
+            .expect("create draft pull request");
+        assert_eq!(
+            created,
+            CreatedPullRequest {
+                number: 42,
+                node_id: "PR_node_42".to_string(),
+                head_sha: NEW_COMMIT_SHA.to_string(),
+                branch: "feature/build".to_string(),
+                html_url: "https://github.com/octo/demo/pull/42".to_string(),
+            }
+        );
+
+        let requests = server.requests();
+        let sequence: Vec<(String, String)> = requests
+            .iter()
+            .map(|request| (request.method.clone(), request.path.clone()))
+            .collect();
+        assert_eq!(
+            sequence,
+            vec![
+                (
+                    "POST".to_string(),
+                    "/app/installations/777/access_tokens".to_string()
+                ),
+                ("POST".to_string(), "/repos/octo/demo/git/blobs".to_string()),
+                ("POST".to_string(), "/repos/octo/demo/git/blobs".to_string()),
+                (
+                    "GET".to_string(),
+                    format!("/repos/octo/demo/git/commits/{BASE_SHA}")
+                ),
+                ("POST".to_string(), "/repos/octo/demo/git/trees".to_string()),
+                (
+                    "POST".to_string(),
+                    "/repos/octo/demo/git/commits".to_string()
+                ),
+                ("POST".to_string(), "/repos/octo/demo/git/refs".to_string()),
+                ("POST".to_string(), "/repos/octo/demo/pulls".to_string()),
+            ]
+        );
+
+        let blob_requests: Vec<&MockRequest> = requests
+            .iter()
+            .filter(|request| request.path == "/repos/octo/demo/git/blobs")
+            .collect();
+        assert_eq!(blob_requests.len(), 2);
+        assert_eq!(
+            blob_requests[0].json_body(),
+            json!({"content": add_b64, "encoding": "base64"})
+        );
+        assert_eq!(
+            blob_requests[1].json_body(),
+            json!({"content": mod_b64, "encoding": "base64"})
+        );
+
+        let tree_request = requests
+            .iter()
+            .find(|request| {
+                request.method == "POST" && request.path == "/repos/octo/demo/git/trees"
+            })
+            .expect("tree request");
+        assert_eq!(
+            tree_request.json_body(),
+            json!({
+                "base_tree": BASE_TREE_SHA,
+                "tree": [
+                    {"path": "docs/new.md", "mode": "100644", "type": "blob", "sha": BLOB_ADD_SHA},
+                    {"path": "src/lib.rs", "mode": "100644", "type": "blob", "sha": BLOB_MOD_SHA},
+                    {"path": "old.txt", "mode": "100644", "type": "blob", "sha": null},
+                ],
+            })
+        );
+
+        let commit_request = requests
+            .iter()
+            .find(|request| {
+                request.method == "POST" && request.path == "/repos/octo/demo/git/commits"
+            })
+            .expect("commit request");
+        assert_eq!(
+            commit_request.json_body(),
+            json!({
+                "message": "Add docs",
+                "tree": NEW_TREE_SHA,
+                "parents": [BASE_SHA],
+            })
+        );
+
+        let refs_request = requests
+            .iter()
+            .find(|request| request.method == "POST" && request.path == "/repos/octo/demo/git/refs")
+            .expect("refs request");
+        assert_eq!(
+            refs_request.json_body(),
+            json!({
+                "ref": "refs/heads/feature/build",
+                "sha": NEW_COMMIT_SHA,
+            })
+        );
+
+        let pulls_request = requests
+            .iter()
+            .find(|request| request.method == "POST" && request.path == "/repos/octo/demo/pulls")
+            .expect("pulls request");
+        assert_eq!(
+            pulls_request.json_body(),
+            json!({
+                "title": "Build docs",
+                "body": "Task body",
+                "head": "feature/build",
+                "base": "main",
+                "draft": true,
+            })
+        );
+
+        let expected_auth = format!("Bearer {TOKEN}");
+        for request in requests
+            .iter()
+            .filter(|request| request.path != "/app/installations/777/access_tokens")
+        {
+            assert_eq!(
+                request.header("authorization"),
+                Some(expected_auth.as_str())
+            );
+            assert_eq!(
+                request.header("accept"),
+                Some("application/vnd.github+json")
+            );
+            assert_eq!(request.header("x-github-api-version"), Some("2022-11-28"));
+            assert_eq!(
+                request.header("user-agent"),
+                Some("zli-factory-control-plane")
+            );
+        }
+        assert_eq!(
+            server.request_count("POST", "/app/installations/777/access_tokens"),
+            1
+        );
+
+        let requests_before_validation = server.requests().len();
+        let mut invalid_cases = Vec::new();
+        let mut case = request.clone();
+        case.repo = "invalid".to_string();
+        invalid_cases.push(case);
+        let mut case = request.clone();
+        case.base_sha = "not-a-sha".to_string();
+        invalid_cases.push(case);
+        let mut case = request.clone();
+        case.base_branch = String::new();
+        invalid_cases.push(case);
+        let mut case = request.clone();
+        case.base_branch = "main\nnext".to_string();
+        invalid_cases.push(case);
+        let mut case = request.clone();
+        case.branch = String::new();
+        invalid_cases.push(case);
+        let mut case = request.clone();
+        case.branch = "feature branch".to_string();
+        invalid_cases.push(case);
+        let mut case = request.clone();
+        case.branch = "feature/../escape".to_string();
+        invalid_cases.push(case);
+        let mut case = request.clone();
+        case.branch = "/leading".to_string();
+        invalid_cases.push(case);
+        let mut case = request.clone();
+        case.branch = "trailing/".to_string();
+        invalid_cases.push(case);
+        let mut case = request.clone();
+        case.branch = "bad$char".to_string();
+        invalid_cases.push(case);
+        let mut case = request.clone();
+        case.title = "   ".to_string();
+        invalid_cases.push(case);
+        let mut case = request.clone();
+        case.title = "a".repeat(257);
+        invalid_cases.push(case);
+        let mut case = request.clone();
+        case.body = "  ".to_string();
+        invalid_cases.push(case);
+        let mut case = request.clone();
+        case.commit_message = "\n".to_string();
+        invalid_cases.push(case);
+        let mut case = request.clone();
+        case.changes.clear();
+        invalid_cases.push(case);
+        let file_change = |path: &str, status: &str, content: Option<&[u8]>| ForgeFileChange {
+            path: path.to_string(),
+            status: status.to_string(),
+            content: content.map(|bytes| bytes.to_vec()),
+        };
+        for (path, status, content) in [
+            ("/absolute.txt", "A", Some(b"x".as_slice())),
+            ("../escape.txt", "A", Some(b"x".as_slice())),
+            ("dir\\file.txt", "A", Some(b"x".as_slice())),
+            ("dir/bad\nname.txt", "A", Some(b"x".as_slice())),
+            ("ok.txt", "R", Some(b"x".as_slice())),
+            ("ok.txt", "A", None),
+            ("ok.txt", "M", None),
+            ("ok.txt", "D", Some(b"x".as_slice())),
+        ] {
+            let mut case = request.clone();
+            case.changes = vec![file_change(path, status, content)];
+            invalid_cases.push(case);
+        }
+        let mut case = request.clone();
+        case.changes = vec![
+            file_change("dup.txt", "A", Some(b"one".as_slice())),
+            file_change("dup.txt", "M", Some(b"two".as_slice())),
+        ];
+        invalid_cases.push(case);
+
+        for invalid in invalid_cases {
+            let error = forge
+                .create_draft_pull_request(&invalid)
+                .expect_err("invalid request should fail");
+            let message = error.to_string();
+            assert!(!message.contains(TOKEN));
+            assert!(!message.contains("PRIVATE KEY"));
+            assert!(!message.contains(&pkcs8_pem));
+        }
+        assert_eq!(server.requests().len(), requests_before_validation);
+    }
+
+    #[test]
+    fn merge_pull_request_marks_draft_ready_then_squash_merges() {
+        let (pkcs8_pem, _) = test_key_pems();
+        let server = MockServer::start(move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/app/installations/777/access_tokens") => MockResponse::json(
+                    200,
+                    json!({"token": TOKEN, "expires_at": "2099-01-01T00:00:00Z"}),
+                ),
+                ("GET", "/repos/octo/demo/pulls/42") => MockResponse::json(
+                    200,
+                    json!({
+                        "draft": true,
+                        "node_id": "PR_node_42",
+                        "head": {"sha": HEAD_SHA},
+                    }),
+                ),
+                ("POST", "/graphql") => MockResponse::json(
+                    200,
+                    json!({
+                        "data": {
+                            "markPullRequestReadyForReview": {
+                                "pullRequest": {"isDraft": false}
+                            }
+                        }
+                    }),
+                ),
+                ("PUT", "/repos/octo/demo/pulls/42/merge") => {
+                    MockResponse::json(200, json!({"merged": true, "sha": MERGE_SHA}))
+                }
+                _ => MockResponse::text(404, "unexpected request"),
+            }
+        });
+        let forge =
+            GitHubForge::new(test_config(&server, pkcs8_pem.clone())).expect("construct forge");
+        let outcome = forge
+            .merge_pull_request("octo/demo", 42, HEAD_SHA)
+            .expect("merge pull request");
+        assert_eq!(
+            outcome,
+            MergeOutcome {
+                merged: true,
+                sha: Some(MERGE_SHA.to_string()),
+            }
+        );
+
+        let requests = server.requests();
+        let sequence: Vec<(String, String)> = requests
+            .iter()
+            .map(|request| (request.method.clone(), request.path.clone()))
+            .collect();
+        assert_eq!(
+            sequence,
+            vec![
+                (
+                    "POST".to_string(),
+                    "/app/installations/777/access_tokens".to_string()
+                ),
+                ("GET".to_string(), "/repos/octo/demo/pulls/42".to_string()),
+                ("POST".to_string(), "/graphql".to_string()),
+                (
+                    "PUT".to_string(),
+                    "/repos/octo/demo/pulls/42/merge".to_string()
+                ),
+            ]
+        );
+
+        let graphql_request = requests
+            .iter()
+            .find(|request| request.path == "/graphql")
+            .expect("graphql request");
+        assert_eq!(
+            graphql_request.json_body(),
+            json!({
+                "query": "mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) { pullRequest { isDraft } } }",
+                "variables": {"id": "PR_node_42"},
+            })
+        );
+        let merge_request = requests
+            .iter()
+            .find(|request| request.path == "/repos/octo/demo/pulls/42/merge")
+            .expect("merge request");
+        assert_eq!(merge_request.method, "PUT");
+        assert_eq!(
+            merge_request.json_body(),
+            json!({
+                "sha": HEAD_SHA,
+                "merge_method": "squash",
+            })
+        );
+        let expected_auth = format!("Bearer {TOKEN}");
+        for request in requests
+            .iter()
+            .filter(|request| request.path != "/app/installations/777/access_tokens")
+        {
+            assert_eq!(
+                request.header("authorization"),
+                Some(expected_auth.as_str())
+            );
+            assert_eq!(
+                request.header("accept"),
+                Some("application/vnd.github+json")
+            );
+            assert_eq!(request.header("x-github-api-version"), Some("2022-11-28"));
+            assert_eq!(
+                request.header("user-agent"),
+                Some("zli-factory-control-plane")
+            );
+        }
+    }
+
+    #[test]
+    fn merge_pull_request_skips_graphql_for_non_draft_and_rejects_bad_state() {
+        let (pkcs8_pem, _) = test_key_pems();
+        let non_draft_server = MockServer::start(move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/app/installations/777/access_tokens") => MockResponse::json(
+                    200,
+                    json!({"token": TOKEN, "expires_at": "2099-01-01T00:00:00Z"}),
+                ),
+                ("GET", "/repos/octo/demo/pulls/43") => MockResponse::json(
+                    200,
+                    json!({
+                        "draft": false,
+                        "node_id": "PR_node_43",
+                        "head": {"sha": HEAD_SHA},
+                    }),
+                ),
+                ("PUT", "/repos/octo/demo/pulls/43/merge") => {
+                    MockResponse::json(200, json!({"merged": true}))
+                }
+                _ => MockResponse::text(404, "unexpected request"),
+            }
+        });
+        let forge = GitHubForge::new(test_config(&non_draft_server, pkcs8_pem.clone()))
+            .expect("construct forge");
+        let outcome = forge
+            .merge_pull_request("octo/demo", 43, HEAD_SHA)
+            .expect("merge non-draft pull request");
+        assert_eq!(
+            outcome,
+            MergeOutcome {
+                merged: true,
+                sha: None,
+            }
+        );
+        let requests = non_draft_server.requests();
+        assert!(!requests.iter().any(|request| request.path == "/graphql"));
+        let merge_request = requests
+            .iter()
+            .find(|request| request.path == "/repos/octo/demo/pulls/43/merge")
+            .expect("merge request");
+        assert_eq!(merge_request.method, "PUT");
+        assert_eq!(
+            merge_request.json_body(),
+            json!({"sha": HEAD_SHA, "merge_method": "squash"})
+        );
+
+        let requests_before_validation = requests.len();
+        assert!(forge.merge_pull_request("invalid", 43, HEAD_SHA).is_err());
+        assert!(forge.merge_pull_request("octo/demo", 0, HEAD_SHA).is_err());
+        assert!(forge
+            .merge_pull_request("octo/demo", 43, "not-a-sha")
+            .is_err());
+        assert_eq!(
+            non_draft_server.requests().len(),
+            requests_before_validation
+        );
+
+        let secret_token = "ghs_merge_super_secret_token";
+        let head_moved_server = MockServer::start(move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/app/installations/777/access_tokens") => MockResponse::json(
+                    200,
+                    json!({"token": secret_token, "expires_at": "2099-01-01T00:00:00Z"}),
+                ),
+                ("GET", "/repos/octo/demo/pulls/42") => MockResponse::json(
+                    200,
+                    json!({
+                        "draft": true,
+                        "node_id": "PR_node_42",
+                        "head": {"sha": "5555555555555555555555555555555555555555"},
+                    }),
+                ),
+                _ => MockResponse::text(500, "unexpected body ghs_merge_super_secret_token"),
+            }
+        });
+        let head_moved_forge = GitHubForge::new(test_config(&head_moved_server, pkcs8_pem.clone()))
+            .expect("construct forge");
+        let head_moved_error = head_moved_forge
+            .merge_pull_request("octo/demo", 42, HEAD_SHA)
+            .expect_err("head moved should fail");
+        assert!(head_moved_error.to_string().contains("head SHA"));
+        let head_moved_requests = head_moved_server.requests();
+        assert!(!head_moved_requests
+            .iter()
+            .any(|request| request.path == "/graphql" || request.path.ends_with("/merge")));
+
+        let graphql_error_server = MockServer::start(move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/app/installations/777/access_tokens") => MockResponse::json(
+                    200,
+                    json!({"token": secret_token, "expires_at": "2099-01-01T00:00:00Z"}),
+                ),
+                ("GET", "/repos/octo/demo/pulls/42") => MockResponse::json(
+                    200,
+                    json!({
+                        "draft": true,
+                        "node_id": "PR_node_42",
+                        "head": {"sha": HEAD_SHA},
+                    }),
+                ),
+                ("POST", "/graphql") => MockResponse::json(
+                    200,
+                    json!({
+                        "errors": [{
+                            "message": "denied ghs_merge_super_secret_token -----BEGIN PRIVATE KEY-----"
+                        }],
+                        "data": null,
+                    }),
+                ),
+                _ => MockResponse::text(200, "unexpected body ghs_merge_super_secret_token"),
+            }
+        });
+        let graphql_error_forge =
+            GitHubForge::new(test_config(&graphql_error_server, pkcs8_pem.clone()))
+                .expect("construct forge");
+        let graphql_error = graphql_error_forge
+            .merge_pull_request("octo/demo", 42, HEAD_SHA)
+            .expect_err("graphql errors should fail");
+        assert!(graphql_error.to_string().contains("GraphQL"));
+        assert!(!graphql_error_server
+            .requests()
+            .iter()
+            .any(|request| request.path.ends_with("/merge")));
+
+        let merge_failed_server = MockServer::start(move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/app/installations/777/access_tokens") => MockResponse::json(
+                    200,
+                    json!({"token": secret_token, "expires_at": "2099-01-01T00:00:00Z"}),
+                ),
+                ("GET", "/repos/octo/demo/pulls/42") => MockResponse::json(
+                    200,
+                    json!({
+                        "draft": false,
+                        "node_id": "PR_node_42",
+                        "head": {"sha": HEAD_SHA},
+                    }),
+                ),
+                ("PUT", "/repos/octo/demo/pulls/42/merge") => MockResponse::json(
+                    200,
+                    json!({
+                        "merged": false,
+                        "message": "blocked ghs_merge_super_secret_token -----BEGIN PRIVATE KEY-----",
+                    }),
+                ),
+                _ => MockResponse::text(404, "unexpected request"),
+            }
+        });
+        let merge_failed_forge =
+            GitHubForge::new(test_config(&merge_failed_server, pkcs8_pem.clone()))
+                .expect("construct forge");
+        let merge_failed_error = merge_failed_forge
+            .merge_pull_request("octo/demo", 42, HEAD_SHA)
+            .expect_err("merged false should fail");
+
+        let errors = vec![head_moved_error, graphql_error, merge_failed_error];
+        let mut all_requests = non_draft_server.requests();
+        all_requests.extend(head_moved_server.requests());
+        all_requests.extend(graphql_error_server.requests());
+        all_requests.extend(merge_failed_server.requests());
+        let token_jwts: Vec<String> = all_requests
+            .iter()
+            .filter(|request| request.path == "/app/installations/777/access_tokens")
+            .filter_map(|request| {
+                request
+                    .header("authorization")
+                    .and_then(|value| value.strip_prefix("Bearer "))
+                    .map(str::to_string)
+            })
+            .collect();
+        assert!(!token_jwts.is_empty());
+        for error in errors {
+            let message = error.to_string();
+            assert!(!message.contains(secret_token));
+            assert!(!message.contains(TOKEN));
+            assert!(!message.contains("PRIVATE KEY"));
+            assert!(!message.contains("blocked"));
+            assert!(!message.contains(&pkcs8_pem));
+            assert!(token_jwts.iter().all(|jwt| !message.contains(jwt)));
         }
     }
 }
