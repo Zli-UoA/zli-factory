@@ -48,7 +48,7 @@ fn validate_relative_path(path: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_file_path(path: &str) -> Result<()> {
+pub(crate) fn validate_file_path(path: &str) -> Result<()> {
     validate_relative_path(path)?;
     if path.contains('\\') || path.chars().any(|ch| ch.is_control()) {
         return Err(WorkerError::input("unsafe path in task files"));
@@ -56,7 +56,7 @@ fn validate_file_path(path: &str) -> Result<()> {
     Ok(())
 }
 
-fn json_bytes(value: &serde_json::Value) -> Result<Vec<u8>> {
+pub(crate) fn json_bytes(value: &serde_json::Value) -> Result<Vec<u8>> {
     let mut bytes = serde_json::to_vec_pretty(value)
         .map_err(|err| WorkerError::internal(format!("cannot serialize task JSON: {err}")))?;
     bytes.push(b'\n');
@@ -153,6 +153,7 @@ pub fn render_task_contract_files(
     let schema_sha256 = sha256_hex(&schema_bytes);
     let metadata = TaskMetadata {
         schema_version: SCHEMA_VERSION.to_string(),
+        task_kind: "review".to_string(),
         repo: repo.to_string(),
         base_sha: base_sha.to_string(),
         head_sha: head_sha.to_string(),
@@ -408,6 +409,7 @@ mod tests {
     fn builds_package_and_unpacks_safely() {
         let (metadata, files) = build_task_package(input()).unwrap();
         assert_eq!(metadata.repo, "fixture");
+        assert_eq!(metadata.task_kind, "review");
         assert_eq!(metadata.changed_files.len(), 1);
         assert_eq!(metadata.ci_state, crate::ci::CiState::Unknown);
         assert!(files.iter().any(|f| f.path == "task.md"));
@@ -453,6 +455,17 @@ mod tests {
             build_task_package(dup).unwrap_err().kind(),
             crate::error::ErrorKind::Input
         );
+    }
+
+    #[test]
+    fn task_metadata_defaults_to_review_when_task_kind_is_absent() {
+        let (metadata, _) = build_task_package(input()).unwrap();
+        let mut value = serde_json::to_value(&metadata).unwrap();
+        let object = value.as_object_mut().unwrap();
+        let removed = object.remove("task_kind").unwrap();
+        assert_eq!(removed.as_str(), Some("review"));
+        let parsed: TaskMetadata = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed.task_kind, "review");
     }
 
     #[test]

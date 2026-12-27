@@ -1,10 +1,13 @@
 use crate::forge::{
-    CreatedSweepComment, CreatedSweepIssue, Forge, ForgeError, ForgeReview, NewSweepIssue,
-    PostedReview, SweepIssue, SweepIssueComment, SweepSnapshot,
+    BuildBase, CreatedPullRequest, CreatedSweepComment, CreatedSweepIssue, Forge, ForgeError,
+    ForgeReview, MergeOutcome, NewPullRequest, NewSweepIssue, PostedReview, SweepIssue,
+    SweepIssueComment, SweepSnapshot,
 };
 use crate::publication::ReviewPublication;
 use std::collections::HashMap;
 use std::sync::Mutex;
+use zli_factory_core::ChangedFile;
+use zli_factory_worker::{CiStatus, TaskFile};
 
 #[derive(Debug, Clone)]
 pub struct FakePost {
@@ -31,6 +34,20 @@ pub struct FakeIssueComment {
     pub body: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FakeCreatedPullRequest {
+    pub repo: String,
+    pub request: NewPullRequest,
+    pub created: CreatedPullRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FakeMergedPullRequest {
+    pub repo: String,
+    pub pull_request: u64,
+    pub head_sha: String,
+}
+
 #[derive(Default)]
 struct FakeState {
     reviews: HashMap<(String, u64), ForgeReview>,
@@ -46,6 +63,13 @@ struct FakeState {
     fail_sweep_fetches: bool,
     fail_issue_creates: bool,
     fail_issue_comments: bool,
+    build_bases: HashMap<(String, String), BuildBase>,
+    fail_build_base: bool,
+    fail_create_pr: bool,
+    fail_merge: bool,
+    created_pull_requests: Vec<FakeCreatedPullRequest>,
+    merged_pull_requests: Vec<FakeMergedPullRequest>,
+    next_pull_request_number: u64,
 }
 
 #[derive(Default)]
@@ -109,6 +133,31 @@ impl FakeForge {
 
     pub fn set_fail_issue_comments(&self, fail: bool) {
         self.state.lock().unwrap().fail_issue_comments = fail;
+    }
+
+    pub fn put_build_base(&self, base: BuildBase) {
+        let key = (base.repo.clone(), base.base_branch.clone());
+        self.state.lock().unwrap().build_bases.insert(key, base);
+    }
+
+    pub fn set_fail_build_base(&self, fail: bool) {
+        self.state.lock().unwrap().fail_build_base = fail;
+    }
+
+    pub fn set_fail_create_pr(&self, fail: bool) {
+        self.state.lock().unwrap().fail_create_pr = fail;
+    }
+
+    pub fn set_fail_merge(&self, fail: bool) {
+        self.state.lock().unwrap().fail_merge = fail;
+    }
+
+    pub fn created_pull_requests(&self) -> Vec<FakeCreatedPullRequest> {
+        self.state.lock().unwrap().created_pull_requests.clone()
+    }
+
+    pub fn merged_pull_requests(&self) -> Vec<FakeMergedPullRequest> {
+        self.state.lock().unwrap().merged_pull_requests.clone()
     }
 }
 
@@ -245,6 +294,129 @@ impl Forge for FakeForge {
         Ok(CreatedSweepComment {
             id,
             author: "zli-factory[bot]".to_string(),
+        })
+    }
+
+    fn fetch_build_base(&self, repo: &str, base_branch: &str) -> Result<BuildBase, ForgeError> {
+        let state = self.state.lock().unwrap();
+        if state.fail_build_base {
+            return Err(ForgeError("fake build base failure".to_string()));
+        }
+        state
+            .build_bases
+            .get(&(repo.to_string(), base_branch.to_string()))
+            .cloned()
+            .ok_or_else(|| ForgeError(format!("build base not found: {repo}@{base_branch}")))
+    }
+
+    fn create_draft_pull_request(
+        &self,
+        request: &NewPullRequest,
+    ) -> Result<CreatedPullRequest, ForgeError> {
+        let mut state = self.state.lock().unwrap();
+        if state.fail_create_pr {
+            return Err(ForgeError("fake create pull request failure".to_string()));
+        }
+        if state.next_pull_request_number == 0 {
+            state.next_pull_request_number = 100;
+        } else {
+            state.next_pull_request_number += 1;
+        }
+        let number = state.next_pull_request_number;
+        let head_sha = format!("{:040x}", 9000 + number);
+        let created = CreatedPullRequest {
+            number,
+            node_id: format!("PR_node_{number}"),
+            head_sha: head_sha.clone(),
+            branch: request.branch.clone(),
+            html_url: format!("https://github.com/{}/pull/{number}", request.repo),
+        };
+
+        let base = state
+            .build_bases
+            .get(&(request.repo.clone(), request.base_branch.clone()))
+            .cloned();
+
+        state.created_pull_requests.push(FakeCreatedPullRequest {
+            repo: request.repo.clone(),
+            request: request.clone(),
+            created: created.clone(),
+        });
+
+        if let Some(base) = base {
+            let changed_files = request
+                .changes
+                .iter()
+                .map(|change| ChangedFile {
+                    status: change.status.clone(),
+                    path: change.path.clone(),
+                    old_path: None,
+                })
+                .collect();
+            let raw_diff = request
+                .changes
+                .iter()
+                .map(|change| format!("diff --git a/{0} b/{0}\n", change.path))
+                .collect::<String>()
+                .into_bytes();
+            let mut repo_files = base.repo_files.clone();
+            for change in &request.changes {
+                match change.status.as_str() {
+                    "D" => repo_files.retain(|file| file.path != change.path),
+                    "A" | "M" => {
+                        let content = change.content.clone().unwrap_or_default();
+                        if let Some(existing) =
+                            repo_files.iter_mut().find(|file| file.path == change.path)
+                        {
+                            existing.content = content;
+                        } else {
+                            repo_files.push(TaskFile {
+                                path: change.path.clone(),
+                                content,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            state.reviews.insert(
+                (request.repo.clone(), number),
+                ForgeReview {
+                    repo: request.repo.clone(),
+                    pull_request: number,
+                    base_sha: base.base_sha.clone(),
+                    head_sha,
+                    merge_base_sha: base.base_sha,
+                    changed_files,
+                    raw_diff,
+                    policy_files: base.policy_files,
+                    repo_files,
+                    ci_status: CiStatus::default(),
+                },
+            );
+        }
+
+        Ok(created)
+    }
+
+    fn merge_pull_request(
+        &self,
+        repo: &str,
+        pull_request: u64,
+        head_sha: &str,
+    ) -> Result<MergeOutcome, ForgeError> {
+        let mut state = self.state.lock().unwrap();
+        if state.fail_merge {
+            return Err(ForgeError("fake merge failure".to_string()));
+        }
+        state.merged_pull_requests.push(FakeMergedPullRequest {
+            repo: repo.to_string(),
+            pull_request,
+            head_sha: head_sha.to_string(),
+        });
+        Ok(MergeOutcome {
+            merged: true,
+            sha: Some(format!("merge-{pull_request}")),
         })
     }
 }

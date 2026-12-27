@@ -65,6 +65,9 @@ struct ServeArgs {
     /// 定期スイープの間隔秒（0 なら定期実行しない）
     #[arg(long, default_value_t = 3600)]
     sweep_interval_seconds: u64,
+    /// 未マージ build PR の auto-merge 判定間隔秒（0 なら定期実行しない）
+    #[arg(long, default_value_t = 60)]
+    auto_merge_interval_seconds: u64,
     /// 止まった PR / CI とみなす更新なし時間（時間）
     #[arg(long, default_value_t = 24)]
     sweep_stalled_pr_hours: u64,
@@ -182,6 +185,38 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
     let addr = listener
         .local_addr()
         .map_err(|err| format!("cannot determine listen address: {err}"))?;
+    if !sweep_repos.is_empty() && args.auto_merge_interval_seconds > 0 {
+        let auto_merge_plane = plane.clone();
+        let auto_merge_repos = sweep_repos.clone();
+        let interval_secs = args.auto_merge_interval_seconds;
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(interval_secs)).await;
+                for repo in &auto_merge_repos {
+                    let plane = auto_merge_plane.clone();
+                    let repo = repo.clone();
+                    let result =
+                        tokio::task::spawn_blocking(move || plane.run_auto_merge(&repo)).await;
+                    match result {
+                        Ok(Ok(reports)) => {
+                            for report in reports {
+                                eprintln!(
+                                    "auto-merge {}#{}: eligible={} merged={} reasons={}",
+                                    report.repo,
+                                    report.pull_request,
+                                    report.eligible,
+                                    report.merged,
+                                    report.reasons.join("; ")
+                                );
+                            }
+                        }
+                        Ok(Err(err)) => eprintln!("auto-merge failed: {err}"),
+                        Err(err) => eprintln!("auto-merge task failed: {err}"),
+                    }
+                }
+            }
+        });
+    }
     if !sweep_repos.is_empty() && args.sweep_interval_seconds > 0 {
         let sweep_plane = plane.clone();
         let interval_secs = args.sweep_interval_seconds;
