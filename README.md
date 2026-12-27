@@ -2,7 +2,7 @@
 
 Zli-UoA の複数リポジトリ（zoo2、zeee、AuthZ、emoji、oki、zoo2-infra など）を、人間が方向・ポリシー・例外・監査に集中できるソフトウェア工場にするプロジェクトです。
 
-- 状態: 通常実行方式へ移行し、ローカル review タスク契約、制御盤タスク API、SQLite 永続化、GitHub App アダプター、署名検証付き Webhook、決定的 sweep まで実装・確認済み（2026-12-26）
+- 状態: 通常実行方式へ移行し、ローカル review タスク契約、制御盤タスク API、SQLite 永続化、GitHub App アダプター、署名検証付き Webhook、決定的 sweep、Phase 2 の自律 build / 独立レビュー / auto-merge レーンまで実装・確認済み（2026-12-28）。zli-factory 自身のドキュメント更新を build タスクから自律マージする dogfooding を開始
 - 最初の対象: **zoo2**
 - 人間はすべての PR をレビュー・マージしない。通常の変更は、base ポリシーで事前承認した自律レーンの内側で自動検証・自動マージする
 - ハーネス（OpenCode、Codex、Claude Code など）が主。メンバーマシン上の個人契約のログイン済み環境で通常実行され、空いたら CLI で次のタスクを取って処理する
