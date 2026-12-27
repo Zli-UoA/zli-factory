@@ -1,0 +1,76 @@
+use serde::{Deserialize, Serialize};
+
+/// 制御盤が CLI に返すタスクファイル。内容は base64。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskPackageFile {
+    pub path: String,
+    pub content_base64: String,
+}
+
+/// CLI の `task next` / `task wait` が受け取るタスク。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskEnvelope {
+    pub task_id: String,
+    pub task_kind: String,
+    pub repo: String,
+    pub pull_request: u64,
+    pub base_sha: String,
+    pub head_sha: String,
+    pub merge_base_sha: String,
+    pub fencing_token: u64,
+    pub lease_expires_at: u64,
+    pub files: Vec<TaskPackageFile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NextTaskResponse {
+    pub task: Option<TaskEnvelope>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubmitRequest {
+    pub task_id: String,
+    pub fencing_token: u64,
+    pub result_json: String,
+    #[serde(default)]
+    pub harness: Option<String>,
+    #[serde(default)]
+    pub harness_version: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PostedSummary {
+    pub check_name: String,
+    pub check_title: String,
+    pub check_conclusion: String,
+    pub check_run_id: String,
+    pub comment_id: Option<String>,
+    pub comment_posted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubmitResponse {
+    pub task_id: String,
+    pub verdict: String,
+    pub posted: PostedSummary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerStatus {
+    pub worker_id: String,
+    pub name: String,
+    pub paused: bool,
+    pub active_tasks: u32,
+    pub daily_tasks: u32,
+    pub max_concurrent: u32,
+    pub max_tasks_per_day: u32,
+    pub queued_tasks: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiError {
+    pub code: String,
+    pub message: String,
+}

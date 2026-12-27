@@ -1,0 +1,22 @@
+[package]
+name = "zli-factory-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "zli-factory"
+path = "src/main.rs"
+
+[dependencies]
+zli-factory-worker = { path = "../worker" }
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+reqwest.workspace = true
+
+[dev-dependencies]
+zli-factory-control-plane = { path = "../control-plane" }
+zli-factory-core = { path = "../core" }
+tokio.workspace = true
+tempfile.workspace = true

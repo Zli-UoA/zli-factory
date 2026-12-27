@@ -1,0 +1,20 @@
+[package]
+name = "zli-factory-worker"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "zli_factory_worker"
+path = "src/lib.rs"
+
+[dependencies]
+zli-factory-core = { path = "../core" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tar.workspace = true
+sha2.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,813 @@
+use crate::control_plane::{ControlPlane, WorkerLimits};
+use crate::error::ControlPlaneError;
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use hmac::{Hmac, KeyInit, Mac};
+use serde::Deserialize;
+use sha2::Sha256;
+use std::sync::Arc;
+use zli_factory_worker::{ApiError, NextTaskResponse, SubmitRequest, WorkerStatus};
+
+type HmacSha256 = Hmac<Sha256>;
+
+#[derive(Debug, Clone, Default)]
+pub struct HttpOptions {
+    /// GitHub Webhook の署名検証シークレット。設定時だけ `/hooks/github` を有効にする。
+    pub github_webhook_secret: Option<String>,
+    /// ワーカー登録用の運用者トークン。設定時だけ `/api/admin/workers` を有効にする。
+    pub admin_token: Option<String>,
+}
+
+#[derive(Clone)]
+struct AppState {
+    plane: Arc<ControlPlane>,
+    options: HttpOptions,
+}
+
+struct ApiFailure {
+    status: StatusCode,
+    error: ApiError,
+}
+
+impl IntoResponse for ApiFailure {
+    fn into_response(self) -> Response {
+        (self.status, Json(self.error)).into_response()
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct AdminWorkerRequest {
+    name: String,
+    token: String,
+    #[serde(default)]
+    max_concurrent: Option<u32>,
+    #[serde(default)]
+    max_tasks_per_day: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdminReviewRequest {
+    repo: String,
+    pull_request: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdminSweepRequest {
+    repo: String,
+}
+
+fn api_failure(status: StatusCode, code: &str, message: impl Into<String>) -> ApiFailure {
+    ApiFailure {
+        status,
+        error: ApiError {
+            code: code.to_string(),
+            message: message.into(),
+        },
+    }
+}
+
+fn map_error(err: ControlPlaneError) -> ApiFailure {
+    let (status, code) = match &err {
+        ControlPlaneError::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized"),
+        ControlPlaneError::InvalidRequest(_) => (StatusCode::BAD_REQUEST, "invalid_request"),
+        ControlPlaneError::Validation(_) => (StatusCode::UNPROCESSABLE_ENTITY, "validation"),
+        ControlPlaneError::NotFound => (StatusCode::NOT_FOUND, "not_found"),
+        ControlPlaneError::LeaseExpired => (StatusCode::CONFLICT, "lease_expired"),
+        ControlPlaneError::LeaseConflict => (StatusCode::CONFLICT, "lease_conflict"),
+        ControlPlaneError::Forge(_) => (StatusCode::BAD_GATEWAY, "forge_error"),
+        ControlPlaneError::Config(_) | ControlPlaneError::Internal(_) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal")
+        }
+    };
+    api_failure(status, code, err.to_string())
+}
+
+fn bearer_token(headers: &HeaderMap) -> Result<String, ApiFailure> {
+    let value = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| map_error(ControlPlaneError::Unauthorized))?;
+    let token = value
+        .strip_prefix("Bearer ")
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .ok_or_else(|| map_error(ControlPlaneError::Unauthorized))?;
+    Ok(token.to_string())
+}
+
+fn decode_hex(value: &str) -> Option<Vec<u8>> {
+    if !value.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(value.len() / 2);
+    let raw = value.as_bytes();
+    for pair in raw.as_chunks::<2>().0 {
+        let high = (pair[0] as char).to_digit(16)?;
+        let low = (pair[1] as char).to_digit(16)?;
+        bytes.push(((high << 4) | low) as u8);
+    }
+    Some(bytes)
+}
+
+fn verify_webhook_signature(secret: &str, body: &[u8], signature_header: &str) -> bool {
+    let Some(hex) = signature_header.strip_prefix("sha256=") else {
+        return false;
+    };
+    let Some(expected) = decode_hex(hex) else {
+        return false;
+    };
+    let Ok(mut mac) = HmacSha256::new_from_slice(secret.as_bytes()) else {
+        return false;
+    };
+    mac.update(body);
+    mac.verify_slice(&expected).is_ok()
+}
+
+#[cfg(test)]
+fn sign_webhook(secret: &str, body: &[u8]) -> String {
+    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).unwrap();
+    mac.update(body);
+    let bytes = mac.finalize().into_bytes();
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    format!("sha256={hex}")
+}
+
+async fn run_blocking<T, F>(f: F) -> Result<T, ApiFailure>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, ControlPlaneError> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(f).await {
+        Ok(result) => result.map_err(map_error),
+        Err(_) => Err(map_error(ControlPlaneError::Internal(
+            "blocking worker task failed".to_string(),
+        ))),
+    }
+}
+
+async fn status_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<WorkerStatus>, ApiFailure> {
+    let token = bearer_token(&headers)?;
+    let plane = state.plane.clone();
+    let status = run_blocking(move || plane.worker_status(&token)).await?;
+    Ok(Json(status))
+}
+
+async fn pause_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<WorkerStatus>, ApiFailure> {
+    let token = bearer_token(&headers)?;
+    let plane = state.plane.clone();
+    let status = run_blocking(move || plane.pause(&token)).await?;
+    Ok(Json(status))
+}
+
+async fn resume_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<WorkerStatus>, ApiFailure> {
+    let token = bearer_token(&headers)?;
+    let plane = state.plane.clone();
+    let status = run_blocking(move || plane.resume(&token)).await?;
+    Ok(Json(status))
+}
+
+async fn next_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<NextTaskResponse>, ApiFailure> {
+    let token = bearer_token(&headers)?;
+    let plane = state.plane.clone();
+    let task = run_blocking(move || plane.next_task(&token)).await?;
+    Ok(Json(NextTaskResponse { task }))
+}
+
+async fn submit_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<SubmitRequest>,
+) -> Result<Json<zli_factory_worker::SubmitResponse>, ApiFailure> {
+    let token = bearer_token(&headers)?;
+    let plane = state.plane.clone();
+    let response = run_blocking(move || plane.submit_result(&token, request)).await?;
+    Ok(Json(response))
+}
+
+fn check_admin_token(state: &AppState, headers: &HeaderMap) -> Result<(), ApiFailure> {
+    let expected =
+        state.options.admin_token.as_deref().ok_or_else(|| {
+            api_failure(StatusCode::NOT_FOUND, "not_found", "admin API is disabled")
+        })?;
+    let provided = bearer_token(headers)?;
+    if provided != expected {
+        return Err(map_error(ControlPlaneError::Unauthorized));
+    }
+    Ok(())
+}
+
+async fn admin_worker_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<AdminWorkerRequest>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiFailure> {
+    check_admin_token(&state, &headers)?;
+    let mut limits = WorkerLimits::default();
+    if let Some(max) = request.max_concurrent {
+        limits.max_concurrent = max;
+    }
+    if let Some(max) = request.max_tasks_per_day {
+        limits.max_tasks_per_day = max;
+    }
+    let plane = state.plane.clone();
+    let worker_id =
+        run_blocking(move || plane.register_worker(&request.name, &request.token, limits)).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({ "worker_id": worker_id })),
+    ))
+}
+
+async fn admin_review_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<AdminReviewRequest>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiFailure> {
+    check_admin_token(&state, &headers)?;
+    let plane = state.plane.clone();
+    let task_id =
+        run_blocking(move || plane.enqueue_review(&request.repo, request.pull_request)).await?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({ "task_id": task_id })),
+    ))
+}
+
+async fn admin_sweep_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<AdminSweepRequest>,
+) -> Result<Json<crate::control_plane::SweepReport>, ApiFailure> {
+    check_admin_token(&state, &headers)?;
+    let plane = state.plane.clone();
+    let report = run_blocking(move || plane.run_sweep(&request.repo)).await?;
+    Ok(Json(report))
+}
+
+async fn github_webhook_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiFailure> {
+    let Some(secret) = state.options.github_webhook_secret.as_deref() else {
+        return Err(api_failure(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "webhook is disabled",
+        ));
+    };
+    let signature = headers
+        .get("x-hub-signature-256")
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| {
+            api_failure(
+                StatusCode::UNAUTHORIZED,
+                "invalid_signature",
+                "missing webhook signature",
+            )
+        })?;
+    if !verify_webhook_signature(secret, &body, signature) {
+        return Err(api_failure(
+            StatusCode::UNAUTHORIZED,
+            "invalid_signature",
+            "invalid webhook signature",
+        ));
+    }
+    let event = headers
+        .get("x-github-event")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    if event != "pull_request" {
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({ "ignored": true })),
+        ));
+    }
+    let payload: serde_json::Value = serde_json::from_slice(&body).map_err(|_| {
+        api_failure(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "invalid webhook payload",
+        )
+    })?;
+    let action = payload
+        .get("action")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    if !matches!(action, "opened" | "reopened" | "synchronize") {
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({ "ignored": true })),
+        ));
+    }
+    let repo = payload
+        .pointer("/repository/full_name")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            api_failure(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "missing repository.full_name",
+            )
+        })?;
+    let pull_request = payload
+        .pointer("/pull_request/number")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| {
+            api_failure(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "missing pull_request.number",
+            )
+        })?;
+    let repo = repo.to_string();
+    let plane = state.plane.clone();
+    let task_id =
+        run_blocking(move || plane.enqueue_review_idempotent(&repo, pull_request)).await?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({ "task_id": task_id })),
+    ))
+}
+
+pub fn router_with_options(plane: Arc<ControlPlane>, options: HttpOptions) -> Router {
+    let admin_enabled = options.admin_token.is_some();
+    let webhook_enabled = options.github_webhook_secret.is_some();
+    let mut router = Router::new()
+        .route("/api/status", get(status_handler))
+        .route("/api/pause", post(pause_handler))
+        .route("/api/resume", post(resume_handler))
+        .route("/api/tasks/next", post(next_handler))
+        .route("/api/tasks/submit", post(submit_handler));
+    if admin_enabled {
+        router = router
+            .route("/api/admin/workers", post(admin_worker_handler))
+            .route("/api/admin/reviews", post(admin_review_handler))
+            .route("/api/admin/sweep", post(admin_sweep_handler));
+    }
+    if webhook_enabled {
+        router = router.route("/hooks/github", post(github_webhook_handler));
+    }
+    router.with_state(AppState { plane, options })
+}
+
+pub fn router(plane: Arc<ControlPlane>) -> Router {
+    router_with_options(plane, HttpOptions::default())
+}
+
+pub async fn serve(
+    listener: tokio::net::TcpListener,
+    plane: Arc<ControlPlane>,
+) -> std::io::Result<()> {
+    axum::serve(listener, router(plane)).await
+}
+
+pub async fn serve_with_options(
+    listener: tokio::net::TcpListener,
+    plane: Arc<ControlPlane>,
+    options: HttpOptions,
+) -> std::io::Result<()> {
+    axum::serve(listener, router_with_options(plane, options)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control_plane::ControlPlaneConfig;
+    use crate::fake::FakeForge;
+    use crate::forge::{ForgeReview, SweepCheck, SweepSnapshot};
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+    use zli_factory_core::ChangedFile;
+    use zli_factory_worker::{CiStatus, TaskFile};
+
+    fn review() -> ForgeReview {
+        ForgeReview {
+            repo: "Zli-UoA/zoo2".to_string(),
+            pull_request: 42,
+            base_sha: "a".repeat(40),
+            head_sha: "b".repeat(40),
+            merge_base_sha: "a".repeat(40),
+            changed_files: vec![ChangedFile {
+                status: "M".to_string(),
+                path: "src/app.js".to_string(),
+                old_path: None,
+            }],
+            raw_diff: b"diff --git a/src/app.js b/src/app.js\n".to_vec(),
+            policy_files: vec![TaskFile {
+                path: "AGENTS.md".to_string(),
+                content: b"policy\n".to_vec(),
+            }],
+            repo_files: vec![TaskFile {
+                path: "src/app.js".to_string(),
+                content: b"const ok = true;\n".to_vec(),
+            }],
+            ci_status: CiStatus::default(),
+        }
+    }
+
+    async fn response_json<T: serde::de::DeserializeOwned>(response: Response) -> T {
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn http_flow_rejects_bad_token_and_processes_task() {
+        let forge = Arc::new(FakeForge::new());
+        forge.put_review(review());
+        let plane = Arc::new(ControlPlane::new(
+            forge.clone(),
+            ControlPlaneConfig::default(),
+        ));
+        plane
+            .register_worker("alice", "alice-token-123", WorkerLimits::default())
+            .unwrap();
+        let task_id = plane.enqueue_review("Zli-UoA/zoo2", 42).unwrap();
+        let app = router(plane);
+
+        let bad = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/status")
+                    .header(header::AUTHORIZATION, "Bearer wrong")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
+        let error: zli_factory_worker::ApiError = response_json(bad).await;
+        assert_eq!(error.code, "unauthorized");
+
+        let status = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/status")
+                    .header(header::AUTHORIZATION, "Bearer alice-token-123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status.status(), StatusCode::OK);
+        let worker: zli_factory_worker::WorkerStatus = response_json(status).await;
+        assert_eq!(worker.name, "alice");
+        assert_eq!(worker.queued_tasks, 1);
+
+        let next = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tasks/next")
+                    .header(header::AUTHORIZATION, "Bearer alice-token-123")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(next.status(), StatusCode::OK);
+        let envelope: zli_factory_worker::NextTaskResponse = response_json(next).await;
+        let task = envelope.task.expect("task");
+        assert_eq!(task.task_id, task_id);
+
+        let submit = SubmitRequest {
+            task_id: task_id.clone(),
+            fencing_token: task.fencing_token,
+            result_json: r#"{"verdict":"pass","summary":"ok","findings":[]}"#.to_string(),
+            harness: Some("opencode".to_string()),
+            harness_version: None,
+            model: None,
+        };
+        let submit_response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tasks/submit")
+                    .header(header::AUTHORIZATION, "Bearer alice-token-123")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_vec(&submit).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(submit_response.status(), StatusCode::OK);
+        let posted: zli_factory_worker::SubmitResponse = response_json(submit_response).await;
+        assert_eq!(posted.verdict, "pass");
+        assert_eq!(
+            posted.posted.check_title,
+            "[shadow] zli-factory/review: pass"
+        );
+        assert!(!posted.posted.comment_posted);
+        assert_eq!(forge.posts().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn admin_worker_registration_and_signed_webhook_enqueue() {
+        let forge = Arc::new(FakeForge::new());
+        forge.put_review(review());
+        let plane = Arc::new(ControlPlane::new(
+            forge.clone(),
+            ControlPlaneConfig::default(),
+        ));
+        let app = router_with_options(
+            plane.clone(),
+            HttpOptions {
+                github_webhook_secret: Some("webhook-secret-value".to_string()),
+                admin_token: Some("admin-token-value".to_string()),
+            },
+        );
+
+        let denied = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/workers")
+                    .header(header::AUTHORIZATION, "Bearer wrong-admin")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"name":"bob","token":"bob-token-123"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+
+        let created = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/workers")
+                    .header(header::AUTHORIZATION, "Bearer admin-token-value")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"name":"bob","token":"bob-token-123","max_concurrent":1,"max_tasks_per_day":2}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let created: serde_json::Value = response_json(created).await;
+        assert!(created["worker_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("worker-"));
+
+        let payload = serde_json::json!({
+            "action": "opened",
+            "repository": {"full_name": "Zli-UoA/zoo2"},
+            "pull_request": {"number": 42}
+        });
+        let body = serde_json::to_vec(&payload).unwrap();
+        let signature = sign_webhook("webhook-secret-value", &body);
+
+        let bad_signature = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/hooks/github")
+                    .header("x-github-event", "pull_request")
+                    .header("x-hub-signature-256", "sha256=deadbeef")
+                    .body(Body::from(body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_signature.status(), StatusCode::UNAUTHORIZED);
+
+        let webhook = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/hooks/github")
+                    .header("x-github-event", "pull_request")
+                    .header("x-hub-signature-256", signature.clone())
+                    .body(Body::from(body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(webhook.status(), StatusCode::ACCEPTED);
+        let body_json: serde_json::Value = response_json(webhook).await;
+        let task_id = body_json["task_id"].as_str().unwrap().to_string();
+
+        // 同じ PR/head の再配送では既存タスクを返し、二重登録しない
+        let repeated = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/hooks/github")
+                    .header("x-github-event", "pull_request")
+                    .header("x-hub-signature-256", signature)
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(repeated.status(), StatusCode::ACCEPTED);
+        let repeated: serde_json::Value = response_json(repeated).await;
+        assert_eq!(repeated["task_id"], task_id);
+        let status = plane.worker_status("bob-token-123").unwrap();
+        assert_eq!(status.queued_tasks, 1);
+
+        // 運用者 API からも同じ契約でタスク投入できる（同じ PR/head は既存を返す）
+        let admin_review = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/reviews")
+                    .header(header::AUTHORIZATION, "Bearer admin-token-value")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"repo":"Zli-UoA/zoo2","pull_request":42}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(admin_review.status(), StatusCode::ACCEPTED);
+        let admin_review: serde_json::Value = response_json(admin_review).await;
+        assert_eq!(admin_review["task_id"], task_id);
+    }
+
+    #[tokio::test]
+    async fn admin_sweep_endpoint_requires_admin_token_and_runs_sweep() {
+        let forge = Arc::new(FakeForge::new());
+        forge.put_sweep_snapshot(SweepSnapshot {
+            repo: "Zli-UoA/zoo2".to_string(),
+            default_branch: "main".to_string(),
+            main_sha: "a".repeat(40),
+            main_checks: vec![SweepCheck {
+                name: "ci".to_string(),
+                status: "completed".to_string(),
+                conclusion: Some("failure".to_string()),
+            }],
+            pull_requests: Vec::new(),
+            issues: Vec::new(),
+        });
+        let plane = Arc::new(ControlPlane::new(
+            forge.clone(),
+            ControlPlaneConfig::default(),
+        ));
+        let app = router_with_options(
+            plane,
+            HttpOptions {
+                github_webhook_secret: None,
+                admin_token: Some("admin-token-value".to_string()),
+            },
+        );
+
+        let denied = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/sweep")
+                    .header(header::AUTHORIZATION, "Bearer wrong-admin")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"repo":"Zli-UoA/zoo2"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        assert!(forge.created_issues().is_empty());
+
+        let run = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/sweep")
+                    .header(header::AUTHORIZATION, "Bearer admin-token-value")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"repo":"Zli-UoA/zoo2"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run.status(), StatusCode::OK);
+        let report: crate::control_plane::SweepReport = response_json(run).await;
+        assert_eq!(report.detected, vec!["red-main"]);
+        assert_eq!(report.created_issues.len(), 1);
+        assert_eq!(forge.created_issues().len(), 1);
+        assert!(forge.posts().is_empty());
+    }
+
+    struct BlockingForge;
+
+    impl crate::forge::Forge for BlockingForge {
+        fn fetch_review(
+            &self,
+            _repo: &str,
+            _pull_request: u64,
+        ) -> Result<ForgeReview, crate::forge::ForgeError> {
+            Err(crate::forge::ForgeError("unused".to_string()))
+        }
+
+        fn post_review(
+            &self,
+            _repo: &str,
+            _pull_request: u64,
+            _head_sha: &str,
+            _publication: &crate::publication::ReviewPublication,
+        ) -> Result<crate::forge::PostedReview, crate::forge::ForgeError> {
+            Err(crate::forge::ForgeError("unused".to_string()))
+        }
+
+        fn fetch_sweep_snapshot(
+            &self,
+            repo: &str,
+        ) -> Result<SweepSnapshot, crate::forge::ForgeError> {
+            // debug ビルドの reqwest::blocking は非同期ランタイム内で panic するため、
+            // ハンドラが blocking スレッドへ逃がしていることをここで確認する。
+            let _client = reqwest::blocking::Client::builder()
+                .timeout(std::time::Duration::from_millis(10))
+                .build()
+                .map_err(|_| crate::forge::ForgeError("client build failed".to_string()))?;
+            Ok(SweepSnapshot {
+                repo: repo.to_string(),
+                default_branch: "main".to_string(),
+                main_sha: "a".repeat(40),
+                main_checks: Vec::new(),
+                pull_requests: Vec::new(),
+                issues: Vec::new(),
+            })
+        }
+
+        fn create_issue(
+            &self,
+            _repo: &str,
+            _issue: &crate::forge::NewSweepIssue,
+        ) -> Result<crate::forge::CreatedSweepIssue, crate::forge::ForgeError> {
+            Err(crate::forge::ForgeError("unused".to_string()))
+        }
+
+        fn comment_issue(
+            &self,
+            _repo: &str,
+            _issue_number: u64,
+            _body: &str,
+        ) -> Result<crate::forge::CreatedSweepComment, crate::forge::ForgeError> {
+            Err(crate::forge::ForgeError("unused".to_string()))
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_sweep_runs_blocking_forge_off_async_runtime() {
+        let plane = Arc::new(ControlPlane::new(
+            Arc::new(BlockingForge),
+            ControlPlaneConfig::default(),
+        ));
+        let app = router_with_options(
+            plane,
+            HttpOptions {
+                github_webhook_secret: None,
+                admin_token: Some("admin-token-value".to_string()),
+            },
+        );
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/sweep")
+                    .header(header::AUTHORIZATION, "Bearer admin-token-value")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"repo":"Zli-UoA/zoo2"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let report: crate::control_plane::SweepReport = response_json(response).await;
+        assert!(report.detected.is_empty());
+    }
+}

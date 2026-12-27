@@ -1,0 +1,732 @@
+mod client;
+mod config;
+mod remote;
+
+use clap::{Args, Parser, Subcommand};
+use client::ApiClient;
+use config::Config;
+use remote::PreparedRemoteTask;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::thread;
+use std::time::{Duration, Instant};
+use zli_factory_worker::{
+    create_temp_task_dir, prepare_review_task, submit_local_review, AgentInfo, PreparedTask,
+    ReviewOutcome, SubmitResponse, WorkerError, WorkerStatus,
+};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "zli-factory",
+    version,
+    about = "チームとエージェントが共有するソフトウェア工場の CLI"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// review タスクを用意し、ハーネスが書いた result.json を検証・保存する
+    ReviewPr {
+        #[command(subcommand)]
+        command: ReviewPrCommand,
+    },
+    /// 制御盤にログインし、接続設定を保存する
+    Login(LoginArgs),
+    /// 制御盤から自分の状態を取得する
+    Status(OutputArgs),
+    /// 制御盤でタスク取得を一時停止する
+    Pause(OutputArgs),
+    /// 制御盤でタスク取得を再開する
+    Resume(OutputArgs),
+    /// 制御盤からタスクを取得・待機・提出する
+    Task {
+        #[command(subcommand)]
+        command: TaskCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ReviewPrCommand {
+    /// base / head / merge-base から review タスク一式をタスクディレクトリに作る
+    Prepare(PrepareArgs),
+    /// タスクディレクトリの result.json を検証し、検証済みの結果を保存する
+    Check(CheckArgs),
+}
+
+#[derive(Debug, Subcommand)]
+enum TaskCommand {
+    /// 次のタスクを取得してタスクディレクトリへ展開する
+    Next(NextTaskArgs),
+    /// タスクが来るまで待機して取得する
+    Wait(WaitTaskArgs),
+    /// タスクディレクトリの result.json を制御盤へ提出する
+    Submit(SubmitTaskArgs),
+}
+
+#[derive(Debug, Args)]
+struct OutputArgs {
+    /// 機械可読な JSON で出力する
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct LoginArgs {
+    /// 制御盤の URL（http:// または https://）
+    #[arg(long)]
+    server: String,
+    /// 制御盤への認証トークン
+    #[arg(long)]
+    token: String,
+    /// 機械可読な JSON で出力する
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct NextTaskArgs {
+    /// タスクを展開するディレクトリ。省略時は一時ディレクトリを作る
+    #[arg(long)]
+    task_dir: Option<PathBuf>,
+    /// 機械可読な JSON で出力する
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct WaitTaskArgs {
+    /// タスクを展開するディレクトリ。省略時は一時ディレクトリを作る
+    #[arg(long)]
+    task_dir: Option<PathBuf>,
+    /// 待機する最大秒数
+    #[arg(long, default_value_t = 60, allow_hyphen_values = true)]
+    timeout_seconds: i64,
+    /// ポーリング間隔（ミリ秒）
+    #[arg(long, default_value_t = 500, allow_hyphen_values = true)]
+    interval_ms: i64,
+    /// 機械可読な JSON で出力する
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct SubmitTaskArgs {
+    /// タスクディレクトリ
+    #[arg(long)]
+    task_dir: PathBuf,
+    /// 提出する結果 JSON。省略時は <task-dir>/result.json
+    #[arg(long)]
+    result: Option<PathBuf>,
+    /// ハーネス ID（自己申告の記録用）
+    #[arg(long)]
+    harness: Option<String>,
+    /// ハーネスの版（自己申告の記録用）
+    #[arg(long)]
+    harness_version: Option<String>,
+    /// モデル（自己申告の記録用）
+    #[arg(long)]
+    model: Option<String>,
+    /// 機械可読な JSON で出力する
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct PrepareArgs {
+    /// 対象の git リポジトリ
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+    /// 比較元（base ブランチや commit）
+    #[arg(long)]
+    base: String,
+    /// 比較先（head commit）
+    #[arg(long, default_value = "HEAD")]
+    head: String,
+    /// タスクを展開するディレクトリ。省略時は一時ディレクトリを作る
+    #[arg(long)]
+    task_dir: Option<PathBuf>,
+    /// 機械可読な JSON で出力する
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct CheckArgs {
+    /// タスクディレクトリ（task.json がある場所）
+    #[arg(long)]
+    task_dir: PathBuf,
+    /// 検証する結果 JSON。省略時は <task-dir>/result.json
+    #[arg(long)]
+    result: Option<PathBuf>,
+    /// 検証済み結果の保存先。省略時は状態ディレクトリ配下の runs/<run-id>
+    #[arg(long)]
+    save_dir: Option<PathBuf>,
+    /// ハーネス ID（自己申告の記録用。検証はしない）
+    #[arg(long)]
+    harness: Option<String>,
+    /// ハーネスの版（自己申告の記録用。検証はしない）
+    #[arg(long)]
+    harness_version: Option<String>,
+    /// モデル（自己申告の記録用。検証はしない）
+    #[arg(long)]
+    model: Option<String>,
+    /// 機械可読な JSON で出力する
+    #[arg(long)]
+    json: bool,
+}
+
+fn prepare(args: PrepareArgs) -> Result<PreparedTask, WorkerError> {
+    let task_dir = match args.task_dir {
+        Some(path) => path,
+        None => create_temp_task_dir()?,
+    };
+    prepare_review_task(&args.repo, &args.base, &args.head, &task_dir)
+}
+
+fn check(args: CheckArgs) -> Result<ReviewOutcome, WorkerError> {
+    let agent = AgentInfo {
+        harness: args.harness,
+        harness_version: args.harness_version,
+        model: args.model,
+    };
+    submit_local_review(
+        &args.task_dir,
+        args.result.as_deref(),
+        args.save_dir.as_deref(),
+        agent,
+    )
+}
+
+fn print_prepare(task: &PreparedTask) {
+    println!("task_dir: {}", task.task_dir.display());
+    println!("repo: {}", task.metadata.repo);
+    println!("base_sha: {}", task.metadata.base_sha);
+    println!("head_sha: {}", task.metadata.head_sha);
+    println!("changed_files: {}", task.metadata.changed_files.len());
+    println!(
+        "next: ハーネスに task_dir を渡して result.json を書かせたあと、`zli-factory review-pr check --task-dir <task_dir>` を実行する"
+    );
+}
+
+fn print_check(outcome: &ReviewOutcome) {
+    println!("verdict: {}", outcome.result.verdict.as_str());
+    println!("summary: {}", outcome.result.summary);
+    if outcome.result.findings.is_empty() {
+        println!("findings: none");
+    } else {
+        println!("findings ({}):", outcome.result.findings.len());
+        for finding in &outcome.result.findings {
+            println!(
+                "  - [{}] {}:{} {}",
+                finding.severity.as_str(),
+                finding.path,
+                finding.line,
+                finding.summary
+            );
+            println!("    {}", finding.rationale.replace('\n', "\n    "));
+        }
+    }
+    println!("saved: {}", outcome.saved.dir.display());
+}
+
+fn print_json<T: serde::Serialize>(value: &T) -> Result<(), WorkerError> {
+    let text = serde_json::to_string_pretty(value)
+        .map_err(|err| WorkerError::internal(format!("cannot serialize output: {err}")))?;
+    println!("{text}");
+    Ok(())
+}
+
+fn print_status(status: &WorkerStatus, json: bool) -> Result<(), WorkerError> {
+    if json {
+        return print_json(status);
+    }
+    println!("worker_id: {}", status.worker_id);
+    println!("name: {}", status.name);
+    println!("paused: {}", status.paused);
+    println!(
+        "active_tasks: {} / {}",
+        status.active_tasks, status.max_concurrent
+    );
+    println!(
+        "daily_tasks: {} / {}",
+        status.daily_tasks, status.max_tasks_per_day
+    );
+    println!("queued_tasks: {}", status.queued_tasks);
+    Ok(())
+}
+
+fn print_no_task(json: bool) -> Result<(), WorkerError> {
+    if json {
+        let value = serde_json::json!({ "task": serde_json::Value::Null });
+        return print_json(&value);
+    }
+    println!("no task available");
+    Ok(())
+}
+
+fn print_remote_task(task: &PreparedRemoteTask, json: bool) -> Result<(), WorkerError> {
+    if json {
+        let mut value = serde_json::json!({
+            "task_id": &task.task_id,
+            "task_dir": &task.task_dir,
+            "task_kind": &task.task_kind,
+            "repo": &task.repo,
+            "pull_request": task.pull_request,
+            "base_sha": &task.base_sha,
+            "head_sha": &task.head_sha,
+            "merge_base_sha": &task.merge_base_sha,
+            "lease_expires_at": task.lease_expires_at,
+        });
+        if let Some(count) = task.changed_files {
+            value["changed_files"] = serde_json::json!(count);
+        }
+        return print_json(&serde_json::json!({ "task": value }));
+    }
+    println!("task_dir: {}", task.task_dir.display());
+    println!("task_id: {}", task.task_id);
+    println!("task_kind: {}", task.task_kind);
+    println!("repo: {}", task.repo);
+    println!("pull_request: #{}", task.pull_request);
+    println!("base_sha: {}", task.base_sha);
+    println!("head_sha: {}", task.head_sha);
+    println!("merge_base_sha: {}", task.merge_base_sha);
+    println!("lease_expires_at: {}", task.lease_expires_at);
+    match task.changed_files {
+        Some(count) => println!("changed_files: {count}"),
+        None => println!("changed_files: unknown"),
+    }
+    println!(
+        "next: ハーネスに task_dir を渡して result.json を書かせたあと、`zli-factory task submit --task-dir <task_dir>` を実行する"
+    );
+    Ok(())
+}
+
+fn print_submit(response: &SubmitResponse, json: bool) -> Result<(), WorkerError> {
+    if json {
+        return print_json(response);
+    }
+    println!("task_id: {}", response.task_id);
+    println!("verdict: {}", response.verdict);
+    println!("check_name: {}", response.posted.check_name);
+    println!("check_title: {}", response.posted.check_title);
+    println!("check_conclusion: {}", response.posted.check_conclusion);
+    println!("check_run_id: {}", response.posted.check_run_id);
+    println!("comment_posted: {}", response.posted.comment_posted);
+    if let Some(comment_id) = &response.posted.comment_id {
+        println!("comment_id: {comment_id}");
+    }
+    Ok(())
+}
+
+fn load_client() -> Result<ApiClient, WorkerError> {
+    let cfg = config::load_config()?;
+    ApiClient::new(&cfg.server_url, &cfg.token)
+}
+
+fn wait_timing(args: &WaitTaskArgs) -> Result<(u64, u64), WorkerError> {
+    if args.timeout_seconds <= 0 {
+        return Err(WorkerError::config(
+            "timeout-seconds must be greater than 0",
+        ));
+    }
+    if args.interval_ms <= 0 {
+        return Err(WorkerError::config("interval-ms must be greater than 0"));
+    }
+    Ok((args.timeout_seconds as u64, args.interval_ms as u64))
+}
+
+fn run_next(client: &ApiClient, task_dir: Option<PathBuf>, json: bool) -> Result<(), WorkerError> {
+    let response = client.next_task()?;
+    match response.task {
+        None => print_no_task(json),
+        Some(envelope) => {
+            let prepared = remote::prepare_remote_task(&envelope, task_dir)?;
+            print_remote_task(&prepared, json)
+        }
+    }
+}
+
+fn run_wait(
+    client: &ApiClient,
+    task_dir: Option<PathBuf>,
+    timeout_seconds: u64,
+    interval_ms: u64,
+    json: bool,
+) -> Result<(), WorkerError> {
+    let timeout = Duration::from_secs(timeout_seconds);
+    let interval = Duration::from_millis(interval_ms);
+    let started = Instant::now();
+    loop {
+        let response = client.next_task()?;
+        if let Some(envelope) = response.task {
+            let prepared = remote::prepare_remote_task(&envelope, task_dir.clone())?;
+            return print_remote_task(&prepared, json);
+        }
+        let elapsed = started.elapsed();
+        if elapsed >= timeout {
+            return print_no_task(json);
+        }
+        let remaining = timeout - elapsed;
+        thread::sleep(interval.min(remaining));
+        if started.elapsed() >= timeout {
+            return print_no_task(json);
+        }
+    }
+}
+
+fn run_login(args: LoginArgs) -> Result<(), WorkerError> {
+    let LoginArgs {
+        server,
+        token,
+        json,
+    } = args;
+    let server_url = config::validate_server_url(&server)?;
+    config::validate_token(&token)?;
+    let config_path = config::config_path()?;
+    let client = ApiClient::new(&server_url, &token)?;
+    let status = client.get_status()?;
+    let cfg = Config { server_url, token };
+    config::save_config_to(&config_path, &cfg)?;
+    print_status(&status, json)
+}
+
+fn run(args: Cli) -> Result<(), WorkerError> {
+    match args.command {
+        Command::ReviewPr { command } => match command {
+            ReviewPrCommand::Prepare(args) => {
+                let json = args.json;
+                let prepared = prepare(args)?;
+                if json {
+                    let value = serde_json::json!({
+                        "task_dir": prepared.task_dir,
+                        "task": prepared.metadata,
+                    });
+                    print_json(&value)?;
+                } else {
+                    print_prepare(&prepared);
+                }
+                Ok(())
+            }
+            ReviewPrCommand::Check(args) => {
+                let json = args.json;
+                let outcome = check(args)?;
+                if json {
+                    print_json(&outcome)?;
+                } else {
+                    print_check(&outcome);
+                }
+                Ok(())
+            }
+        },
+        Command::Login(args) => run_login(args),
+        Command::Status(args) => {
+            let client = load_client()?;
+            let status = client.get_status()?;
+            print_status(&status, args.json)
+        }
+        Command::Pause(args) => {
+            let client = load_client()?;
+            let status = client.pause()?;
+            print_status(&status, args.json)
+        }
+        Command::Resume(args) => {
+            let client = load_client()?;
+            let status = client.resume()?;
+            print_status(&status, args.json)
+        }
+        Command::Task { command } => match command {
+            TaskCommand::Next(args) => {
+                let NextTaskArgs { task_dir, json } = args;
+                let client = load_client()?;
+                run_next(&client, task_dir, json)
+            }
+            TaskCommand::Wait(args) => {
+                let (timeout_seconds, interval_ms) = wait_timing(&args)?;
+                let WaitTaskArgs {
+                    task_dir,
+                    json,
+                    timeout_seconds: _,
+                    interval_ms: _,
+                } = args;
+                let client = load_client()?;
+                run_wait(&client, task_dir, timeout_seconds, interval_ms, json)
+            }
+            TaskCommand::Submit(args) => {
+                let SubmitTaskArgs {
+                    task_dir,
+                    result,
+                    harness,
+                    harness_version,
+                    model,
+                    json,
+                } = args;
+                let request = remote::build_submit_request(
+                    &task_dir,
+                    result.as_deref(),
+                    harness,
+                    harness_version,
+                    model,
+                )?;
+                let client = load_client()?;
+                let response = client.submit(&request)?;
+                print_submit(&response, json)
+            }
+        },
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::from(err.exit_code())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+    use zli_factory_worker::ErrorKind;
+
+    #[test]
+    fn cli_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn parses_prepare_and_check_commands() {
+        let cli = Cli::try_parse_from([
+            "zli-factory",
+            "review-pr",
+            "prepare",
+            "--repo",
+            "/tmp/repo",
+            "--base",
+            "main",
+            "--task-dir",
+            "/tmp/task",
+            "--json",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::ReviewPr {
+                command: ReviewPrCommand::Prepare(args),
+            } => {
+                assert_eq!(args.base, "main");
+                assert_eq!(args.head, "HEAD");
+                assert_eq!(args.task_dir, Some(PathBuf::from("/tmp/task")));
+                assert!(args.json);
+            }
+            _ => panic!("unexpected command"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "zli-factory",
+            "review-pr",
+            "check",
+            "--task-dir",
+            "/tmp/task",
+            "--save-dir",
+            "/tmp/save",
+            "--harness",
+            "opencode",
+            "--harness-version",
+            "2.2.7",
+            "--model",
+            "deepseek-v4.1-flash",
+            "--json",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::ReviewPr {
+                command: ReviewPrCommand::Check(args),
+            } => {
+                assert_eq!(args.task_dir, PathBuf::from("/tmp/task"));
+                assert_eq!(args.save_dir, Some(PathBuf::from("/tmp/save")));
+                assert_eq!(args.harness.as_deref(), Some("opencode"));
+                assert_eq!(args.harness_version.as_deref(), Some("2.2.7"));
+                assert_eq!(args.model.as_deref(), Some("deepseek-v4.1-flash"));
+                assert!(args.json);
+            }
+            _ => panic!("unexpected command"),
+        }
+    }
+
+    #[test]
+    fn rejects_missing_base_and_unknown_subcommand() {
+        assert!(Cli::try_parse_from(["zli-factory", "review-pr", "prepare"]).is_err());
+        assert!(Cli::try_parse_from(["zli-factory", "review-pr", "unknown"]).is_err());
+    }
+
+    #[test]
+    fn parses_login_and_control_commands() {
+        let cli = Cli::try_parse_from([
+            "zli-factory",
+            "login",
+            "--server",
+            "http://127.0.0.1:8080",
+            "--token",
+            "secret",
+            "--json",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Login(args) => {
+                assert_eq!(args.server, "http://127.0.0.1:8080");
+                assert_eq!(args.token, "secret");
+                assert!(args.json);
+            }
+            _ => panic!("unexpected command"),
+        }
+
+        for (input, expect_status, expect_pause, expect_resume) in [
+            (["zli-factory", "status", "--json"], true, false, false),
+            (["zli-factory", "pause", "--json"], false, true, false),
+            (["zli-factory", "resume", "--json"], false, false, true),
+        ] {
+            let cli = Cli::try_parse_from(input).unwrap();
+            match cli.command {
+                Command::Status(args) => {
+                    assert!(expect_status);
+                    assert!(args.json);
+                }
+                Command::Pause(args) => {
+                    assert!(expect_pause);
+                    assert!(args.json);
+                }
+                Command::Resume(args) => {
+                    assert!(expect_resume);
+                    assert!(args.json);
+                }
+                _ => panic!("unexpected command"),
+            }
+        }
+    }
+
+    #[test]
+    fn parses_task_commands_and_defaults() {
+        let cli = Cli::try_parse_from(["zli-factory", "task", "next"]).unwrap();
+        match cli.command {
+            Command::Task {
+                command: TaskCommand::Next(args),
+            } => {
+                assert_eq!(args.task_dir, None);
+                assert!(!args.json);
+            }
+            _ => panic!("unexpected command"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "zli-factory",
+            "task",
+            "next",
+            "--task-dir",
+            "/tmp/task",
+            "--json",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Task {
+                command: TaskCommand::Next(args),
+            } => {
+                assert_eq!(args.task_dir, Some(PathBuf::from("/tmp/task")));
+                assert!(args.json);
+            }
+            _ => panic!("unexpected command"),
+        }
+
+        let cli = Cli::try_parse_from(["zli-factory", "task", "wait"]).unwrap();
+        match cli.command {
+            Command::Task {
+                command: TaskCommand::Wait(args),
+            } => {
+                assert_eq!(args.task_dir, None);
+                assert_eq!(args.timeout_seconds, 60);
+                assert_eq!(args.interval_ms, 500);
+                assert!(!args.json);
+            }
+            _ => panic!("unexpected command"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "zli-factory",
+            "task",
+            "wait",
+            "--task-dir",
+            "/tmp/task",
+            "--timeout-seconds",
+            "10",
+            "--interval-ms",
+            "250",
+            "--json",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Task {
+                command: TaskCommand::Wait(args),
+            } => {
+                assert_eq!(args.task_dir, Some(PathBuf::from("/tmp/task")));
+                assert_eq!(args.timeout_seconds, 10);
+                assert_eq!(args.interval_ms, 250);
+                assert!(args.json);
+            }
+            _ => panic!("unexpected command"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "zli-factory",
+            "task",
+            "submit",
+            "--task-dir",
+            "/tmp/task",
+            "--result",
+            "/tmp/result.json",
+            "--harness",
+            "opencode",
+            "--harness-version",
+            "2.2.7",
+            "--model",
+            "deepseek-v4.1-flash",
+            "--json",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Task {
+                command: TaskCommand::Submit(args),
+            } => {
+                assert_eq!(args.task_dir, PathBuf::from("/tmp/task"));
+                assert_eq!(args.result, Some(PathBuf::from("/tmp/result.json")));
+                assert_eq!(args.harness.as_deref(), Some("opencode"));
+                assert_eq!(args.harness_version.as_deref(), Some("2.2.7"));
+                assert_eq!(args.model.as_deref(), Some("deepseek-v4.1-flash"));
+                assert!(args.json);
+            }
+            _ => panic!("unexpected command"),
+        }
+    }
+
+    #[test]
+    fn validates_wait_timing() {
+        let mut args = WaitTaskArgs {
+            task_dir: None,
+            timeout_seconds: 60,
+            interval_ms: 500,
+            json: false,
+        };
+        assert_eq!(wait_timing(&args).unwrap(), (60, 500));
+        args.timeout_seconds = 0;
+        assert_eq!(wait_timing(&args).unwrap_err().kind(), ErrorKind::Config);
+        args.timeout_seconds = -1;
+        assert_eq!(wait_timing(&args).unwrap_err().kind(), ErrorKind::Config);
+        args.timeout_seconds = 60;
+        args.interval_ms = 0;
+        assert_eq!(wait_timing(&args).unwrap_err().kind(), ErrorKind::Config);
+    }
+}

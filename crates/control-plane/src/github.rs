@@ -1,0 +1,2861 @@
+//! GitHub App を使った `Forge` の実装。
+
+use crate::forge::{
+    CreatedSweepComment, CreatedSweepIssue, Forge, ForgeError, ForgeReview, NewSweepIssue,
+    PostedReview, SweepCheck, SweepIssue, SweepIssueComment, SweepPullRequest, SweepSnapshot,
+};
+use crate::publication::ReviewPublication;
+use base64::Engine;
+use flate2::read::GzDecoder;
+use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
+use reqwest::blocking::{Client, Response};
+use reqwest::Method;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::io::Read;
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tar::Archive;
+use zli_factory_core::{ChangedFile, MAX_POLICY_FILE_BYTES};
+use zli_factory_worker::{CiCheck, CiStatus, TaskFile};
+
+const DEFAULT_API_BASE_URL: &str = "https://api.github.com";
+const GITHUB_JSON_ACCEPT: &str = "application/vnd.github+json";
+const GITHUB_DIFF_ACCEPT: &str = "application/vnd.github.v3.diff";
+const GITHUB_API_VERSION: &str = "2022-11-28";
+const USER_AGENT_VALUE: &str = "zli-factory-control-plane";
+const TOKEN_REFRESH_MARGIN_SECS: i64 = 60;
+const MAX_PAGE_COUNT: u64 = 1000;
+const MAX_SWEEP_ISSUE_PAGES: u64 = 10;
+const SWEEP_ISSUE_MARKER: &str = "<!-- zli-factory-sweep:";
+
+/// GitHub App の接続設定。
+#[derive(Clone)]
+pub struct GitHubAppConfig {
+    /// 既定は `https://api.github.com`。テストではローカルの URL を指定する。
+    pub api_base_url: String,
+    pub app_id: u64,
+    pub installation_id: u64,
+    /// PKCS#1 または PKCS#8 の RSA 秘密鍵 PEM。
+    pub private_key_pem: String,
+    pub timeout_secs: u64,
+}
+
+impl fmt::Debug for GitHubAppConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GitHubAppConfig")
+            .field("api_base_url", &self.api_base_url)
+            .field("app_id", &self.app_id)
+            .field("installation_id", &self.installation_id)
+            .field("private_key_pem", &"<redacted>")
+            .field("timeout_secs", &self.timeout_secs)
+            .finish()
+    }
+}
+
+impl GitHubAppConfig {
+    pub fn with_defaults(app_id: u64, installation_id: u64, private_key_pem: String) -> Self {
+        Self {
+            api_base_url: DEFAULT_API_BASE_URL.to_string(),
+            app_id,
+            installation_id,
+            private_key_pem,
+            timeout_secs: 30,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CachedToken {
+    token: String,
+    expires_at: i64,
+}
+
+pub struct GitHubForge {
+    config: GitHubAppConfig,
+    client: Client,
+    signing_key: EncodingKey,
+    token_cache: Mutex<Option<CachedToken>>,
+}
+
+impl GitHubForge {
+    pub fn new(config: GitHubAppConfig) -> Result<Self, ForgeError> {
+        let api_base_url = config.api_base_url.trim().trim_end_matches('/').to_string();
+        if api_base_url.is_empty()
+            || !(api_base_url.starts_with("http://") || api_base_url.starts_with("https://"))
+        {
+            return Err(ForgeError(
+                "api_base_url は http:// または https:// で始まる必要があります".to_string(),
+            ));
+        }
+        let signing_key = EncodingKey::from_rsa_pem(config.private_key_pem.as_bytes())
+            .map_err(|_| ForgeError("GitHub App の秘密鍵を読み込めませんでした".to_string()))?;
+        let timeout_secs = if config.timeout_secs == 0 {
+            30
+        } else {
+            config.timeout_secs
+        };
+        let client = Client::builder()
+            .timeout(Duration::from_secs(timeout_secs))
+            .redirect(reqwest::redirect::Policy::limited(5))
+            .build()
+            .map_err(|_| {
+                ForgeError("GitHub API クライアントを初期化できませんでした".to_string())
+            })?;
+        Ok(Self {
+            config: GitHubAppConfig {
+                api_base_url,
+                ..config
+            },
+            client,
+            signing_key,
+            token_cache: Mutex::new(None),
+        })
+    }
+
+    fn app_jwt(&self) -> Result<String, ForgeError> {
+        let now = unix_now();
+        let claims = AppClaims {
+            iss: self.config.app_id,
+            iat: now - 60,
+            exp: now + 540,
+        };
+        let header = Header::new(Algorithm::RS256);
+        encode(&header, &claims, &self.signing_key)
+            .map_err(|_| ForgeError("GitHub App JWT を生成できませんでした".to_string()))
+    }
+
+    fn send_request(
+        &self,
+        method: Method,
+        url: &str,
+        accept: &str,
+        token: Option<&str>,
+        body: Option<&serde_json::Value>,
+    ) -> Result<Response, ForgeError> {
+        let mut request = self
+            .client
+            .request(method.clone(), url)
+            .header("Accept", accept)
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+            .header("User-Agent", USER_AGENT_VALUE);
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        let response = request.send().map_err(|err| {
+            let reason = if err.is_timeout() {
+                "タイムアウト"
+            } else if err.is_connect() {
+                "接続失敗"
+            } else {
+                "送信失敗"
+            };
+            ForgeError(format!(
+                "GitHub API {method} リクエストに失敗しました ({reason})"
+            ))
+        })?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(ForgeError(format!(
+                "GitHub API {method} が HTTP {} を返しました",
+                status.as_u16()
+            )));
+        }
+        Ok(response)
+    }
+
+    fn get_json<T: DeserializeOwned>(
+        &self,
+        url: &str,
+        accept: &str,
+        token: &str,
+    ) -> Result<T, ForgeError> {
+        let response = self.send_request(Method::GET, url, accept, Some(token), None)?;
+        let bytes = response
+            .bytes()
+            .map_err(|_| ForgeError("GitHub API のレスポンスを読み取れませんでした".to_string()))?;
+        serde_json::from_slice(&bytes).map_err(|_| {
+            ForgeError("GitHub API の JSON レスポンスを解釈できませんでした".to_string())
+        })
+    }
+
+    fn get_bytes(&self, url: &str, accept: &str, token: &str) -> Result<Vec<u8>, ForgeError> {
+        let response = self.send_request(Method::GET, url, accept, Some(token), None)?;
+        let bytes = response
+            .bytes()
+            .map_err(|_| ForgeError("GitHub API のレスポンスを読み取れませんでした".to_string()))?;
+        Ok(bytes.to_vec())
+    }
+
+    fn installation_token(&self) -> Result<String, ForgeError> {
+        let mut cache = self
+            .token_cache
+            .lock()
+            .map_err(|_| ForgeError("トークンキャッシュを処理できませんでした".to_string()))?;
+        let now = unix_now();
+        if let Some(cached) = cache.as_ref() {
+            if now.saturating_add(TOKEN_REFRESH_MARGIN_SECS) < cached.expires_at {
+                return Ok(cached.token.clone());
+            }
+        }
+
+        let jwt = self.app_jwt()?;
+        let url = format!(
+            "{}/app/installations/{}/access_tokens",
+            self.config.api_base_url, self.config.installation_id
+        );
+        let response =
+            self.send_request(Method::POST, &url, GITHUB_JSON_ACCEPT, Some(&jwt), None)?;
+        let bytes = response.bytes().map_err(|_| {
+            ForgeError("GitHub access token レスポンスを読み取れませんでした".to_string())
+        })?;
+        let parsed: AccessTokenResponse = serde_json::from_slice(&bytes).map_err(|_| {
+            ForgeError("GitHub access token レスポンスを解釈できませんでした".to_string())
+        })?;
+        if parsed.token.is_empty() {
+            return Err(ForgeError("GitHub access token が空でした".to_string()));
+        }
+        let expires_at = parse_rfc3339_unix(&parsed.expires_at).ok_or_else(|| {
+            ForgeError("GitHub access token の expires_at を解釈できませんでした".to_string())
+        })?;
+        *cache = Some(CachedToken {
+            token: parsed.token.clone(),
+            expires_at,
+        });
+        Ok(parsed.token)
+    }
+
+    fn fetch_changed_files(
+        &self,
+        repo: &str,
+        pull_request: u64,
+        token: &str,
+    ) -> Result<Vec<ChangedFile>, ForgeError> {
+        let mut changed_files = Vec::new();
+        for page in 1..=MAX_PAGE_COUNT {
+            let url = format!(
+                "{}/repos/{repo}/pulls/{pull_request}/files?per_page=100&page={page}",
+                self.config.api_base_url
+            );
+            let items: Vec<PullFileResponse> = self.get_json(&url, GITHUB_JSON_ACCEPT, token)?;
+            let count = items.len();
+            for item in items {
+                changed_files.push(convert_pull_file(item)?);
+            }
+            if count < 100 {
+                return Ok(changed_files);
+            }
+        }
+        Err(ForgeError(
+            "GitHub PR files のページ数が上限を超えました".to_string(),
+        ))
+    }
+
+    fn fetch_policy_files(
+        &self,
+        repo: &str,
+        base_sha: &str,
+        token: &str,
+    ) -> Result<Vec<TaskFile>, ForgeError> {
+        let tree_url = format!(
+            "{}/repos/{repo}/git/trees/{base_sha}?recursive=1",
+            self.config.api_base_url
+        );
+        let tree: GitTreeResponse = self.get_json(&tree_url, GITHUB_JSON_ACCEPT, token)?;
+        if tree.truncated {
+            return Err(ForgeError(
+                "GitHub の tree が truncated のため base ポリシーを取得できません".to_string(),
+            ));
+        }
+        let mut entries: Vec<TreeEntry> = tree
+            .tree
+            .into_iter()
+            .filter(|entry| {
+                entry.kind == "blob"
+                    && matches!(entry.mode.as_str(), "100644" | "100755")
+                    && is_policy_path(&entry.path)
+            })
+            .collect();
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
+
+        let mut files = Vec::new();
+        for entry in entries {
+            validate_repo_relative_path(&entry.path)?;
+            if entry
+                .size
+                .map(|size| size > MAX_POLICY_FILE_BYTES as u64)
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            validate_sha(&entry.sha, "tree entry sha")?;
+            let blob_url = format!(
+                "{}/repos/{repo}/git/blobs/{}",
+                self.config.api_base_url, entry.sha
+            );
+            let blob: GitBlobResponse = self.get_json(&blob_url, GITHUB_JSON_ACCEPT, token)?;
+            if blob.encoding != "base64" {
+                return Err(ForgeError(
+                    "GitHub blob の encoding が base64 ではありません".to_string(),
+                ));
+            }
+            let cleaned: String = blob
+                .content
+                .chars()
+                .filter(|character| !character.is_whitespace())
+                .collect();
+            let content = base64::engine::general_purpose::STANDARD
+                .decode(cleaned.as_bytes())
+                .map_err(|_| {
+                    ForgeError("GitHub blob の base64 をデコードできませんでした".to_string())
+                })?;
+            if content.len() > MAX_POLICY_FILE_BYTES {
+                continue;
+            }
+            files.push(TaskFile {
+                path: entry.path,
+                content,
+            });
+        }
+        Ok(files)
+    }
+
+    fn fetch_check_runs(
+        &self,
+        repo: &str,
+        sha: &str,
+        token: &str,
+    ) -> Result<Vec<SweepCheck>, ForgeError> {
+        let sha = validate_sha(sha, "check-runs の sha")?;
+        let mut checks = Vec::new();
+        for page in 1..=MAX_PAGE_COUNT {
+            let url = format!(
+                "{}/repos/{repo}/commits/{sha}/check-runs?per_page=100&page={page}",
+                self.config.api_base_url
+            );
+            let response: CheckRunsResponse = self.get_json(&url, GITHUB_JSON_ACCEPT, token)?;
+            let count = response.check_runs.len();
+            let reached_total = response
+                .total_count
+                .map(|total| checks.len() as u64 + count as u64 >= total)
+                .unwrap_or(false);
+            for run in response.check_runs {
+                checks.push(SweepCheck {
+                    name: run.name,
+                    status: run.status,
+                    conclusion: run.conclusion,
+                });
+            }
+            if count < 100 || reached_total {
+                return Ok(checks);
+            }
+        }
+        Err(ForgeError(
+            "GitHub check-runs のページ数が上限を超えました".to_string(),
+        ))
+    }
+
+    fn fetch_issue_comments(
+        &self,
+        repo: &str,
+        issue_number: u64,
+        expected_count: u64,
+        token: &str,
+    ) -> Result<Vec<SweepIssueComment>, ForgeError> {
+        let mut comments = Vec::new();
+        for page in 1..=MAX_PAGE_COUNT {
+            let url = format!(
+                "{}/repos/{repo}/issues/{issue_number}/comments?per_page=100&page={page}",
+                self.config.api_base_url
+            );
+            let items: Vec<SweepCommentResponse> =
+                self.get_json(&url, GITHUB_JSON_ACCEPT, token)?;
+            let count = items.len();
+            for item in items {
+                comments.push(convert_issue_comment(item)?);
+            }
+            if count < 100 || comments.len() as u64 >= expected_count {
+                return Ok(comments);
+            }
+        }
+        Err(ForgeError(
+            "GitHub issue comments のページ数が上限を超えました".to_string(),
+        ))
+    }
+}
+
+impl Forge for GitHubForge {
+    fn fetch_review(&self, repo: &str, pull_request: u64) -> Result<ForgeReview, ForgeError> {
+        validate_repo(repo)?;
+        if pull_request == 0 {
+            return Err(ForgeError(
+                "pull_request は 1 以上でなければなりません".to_string(),
+            ));
+        }
+        let token = self.installation_token()?;
+        let api_base = &self.config.api_base_url;
+
+        let pull_url = format!("{api_base}/repos/{repo}/pulls/{pull_request}");
+        let pull: PullRequestResponse = self.get_json(&pull_url, GITHUB_JSON_ACCEPT, &token)?;
+        let head_sha = validate_sha(&pull.head.sha, "head.sha")?.to_string();
+        let base_sha = validate_sha(&pull.base.sha, "base.sha")?.to_string();
+
+        let compare_url = format!("{api_base}/repos/{repo}/compare/{base_sha}...{head_sha}");
+        let compare: CompareResponse = self.get_json(&compare_url, GITHUB_JSON_ACCEPT, &token)?;
+        let merge_base_sha =
+            validate_sha(&compare.merge_base_commit.sha, "merge_base_commit.sha")?.to_string();
+
+        let changed_files = self.fetch_changed_files(repo, pull_request, &token)?;
+
+        let diff_url = format!("{api_base}/repos/{repo}/compare/{merge_base_sha}...{head_sha}");
+        let raw_diff = self.get_bytes(&diff_url, GITHUB_DIFF_ACCEPT, &token)?;
+
+        let policy_files = self.fetch_policy_files(repo, &base_sha, &token)?;
+
+        let tarball_url = format!("{api_base}/repos/{repo}/tarball/{head_sha}");
+        let tarball = self.get_bytes(&tarball_url, GITHUB_JSON_ACCEPT, &token)?;
+        let repo_files = extract_head_snapshot(&tarball)?;
+        let ci_status = CiStatus::from_checks(
+            self.fetch_check_runs(repo, &head_sha, &token)?
+                .into_iter()
+                .map(|check| CiCheck {
+                    name: check.name,
+                    status: check.status,
+                    conclusion: check.conclusion,
+                })
+                .collect(),
+        );
+
+        Ok(ForgeReview {
+            repo: repo.to_string(),
+            pull_request,
+            base_sha,
+            head_sha,
+            merge_base_sha,
+            changed_files,
+            raw_diff,
+            policy_files,
+            repo_files,
+            ci_status,
+        })
+    }
+
+    fn post_review(
+        &self,
+        repo: &str,
+        pull_request: u64,
+        head_sha: &str,
+        publication: &ReviewPublication,
+    ) -> Result<PostedReview, ForgeError> {
+        validate_repo(repo)?;
+        if pull_request == 0 {
+            return Err(ForgeError(
+                "pull_request は 1 以上でなければなりません".to_string(),
+            ));
+        }
+        let head_sha = validate_sha(head_sha, "head_sha")?.to_string();
+        let token = self.installation_token()?;
+        let api_base = &self.config.api_base_url;
+
+        let check_url = format!("{api_base}/repos/{repo}/check-runs");
+        let check_body = serde_json::json!({
+            "name": publication.check_name,
+            "head_sha": head_sha,
+            "status": "completed",
+            "conclusion": publication.check_conclusion,
+            "output": {
+                "title": publication.check_title,
+                "summary": publication.body,
+            },
+        });
+        let check_response = self.send_request(
+            Method::POST,
+            &check_url,
+            GITHUB_JSON_ACCEPT,
+            Some(&token),
+            Some(&check_body),
+        )?;
+        let check_run_id = parse_id_response(check_response, "check-run")?;
+
+        let comment_id = if let Some(comment_body) = &publication.comment_body {
+            let review_url = format!("{api_base}/repos/{repo}/pulls/{pull_request}/reviews");
+            let review_body = serde_json::json!({
+                "commit_id": head_sha,
+                "body": comment_body,
+                "event": "COMMENT",
+            });
+            let review_response = self.send_request(
+                Method::POST,
+                &review_url,
+                GITHUB_JSON_ACCEPT,
+                Some(&token),
+                Some(&review_body),
+            )?;
+            Some(parse_id_response(review_response, "review")?)
+        } else {
+            None
+        };
+
+        Ok(PostedReview {
+            check_run_id,
+            comment_id,
+        })
+    }
+
+    fn fetch_sweep_snapshot(&self, repo: &str) -> Result<SweepSnapshot, ForgeError> {
+        validate_repo(repo)?;
+        let token = self.installation_token()?;
+        let api_base = &self.config.api_base_url;
+
+        let repo_url = format!("{api_base}/repos/{repo}");
+        let repo_info: RepoResponse = self.get_json(&repo_url, GITHUB_JSON_ACCEPT, &token)?;
+        let default_branch = repo_info.default_branch;
+        if default_branch.trim().is_empty() {
+            return Err(ForgeError(
+                "GitHub リポジトリの default_branch が空でした".to_string(),
+            ));
+        }
+        let encoded_branch = encode_path_segment(&default_branch);
+        let branch_url = format!("{api_base}/repos/{repo}/commits/{encoded_branch}");
+        let branch_commit: CommitResponse =
+            self.get_json(&branch_url, GITHUB_JSON_ACCEPT, &token)?;
+        let main_sha = validate_sha(&branch_commit.sha, "default branch の sha")?.to_string();
+        let main_checks = self.fetch_check_runs(repo, &main_sha, &token)?;
+
+        let mut pull_requests = Vec::new();
+        let mut prs_done = false;
+        for page in 1..=MAX_PAGE_COUNT {
+            let url = format!("{api_base}/repos/{repo}/pulls?state=open&per_page=100&page={page}");
+            let items: Vec<SweepPullResponse> = self.get_json(&url, GITHUB_JSON_ACCEPT, &token)?;
+            let count = items.len();
+            for item in items {
+                let head_sha = validate_sha(&item.head.sha, "PR head.sha")?.to_string();
+                let updated_at = parse_timestamp(&item.updated_at, "PR の updated_at")?;
+                let checks = self.fetch_check_runs(repo, &head_sha, &token)?;
+                pull_requests.push(SweepPullRequest {
+                    number: item.number,
+                    title: item.title,
+                    author: actor_login(item.user),
+                    draft: item.draft,
+                    updated_at,
+                    head_sha,
+                    checks,
+                });
+            }
+            if count < 100 {
+                prs_done = true;
+                break;
+            }
+        }
+        if !prs_done {
+            return Err(ForgeError(
+                "GitHub open PRs のページ数が上限を超えました".to_string(),
+            ));
+        }
+        pull_requests.sort_by_key(|pull_request| pull_request.number);
+
+        let mut issues = Vec::new();
+        for page in 1..=MAX_SWEEP_ISSUE_PAGES {
+            let url = format!(
+                "{api_base}/repos/{repo}/issues?state=all&per_page=100&page={page}&sort=updated&direction=desc"
+            );
+            let items: Vec<SweepIssueResponse> = self.get_json(&url, GITHUB_JSON_ACCEPT, &token)?;
+            let count = items.len();
+            for item in items {
+                let SweepIssueResponse {
+                    number,
+                    title,
+                    body,
+                    state,
+                    user,
+                    assignees,
+                    created_at,
+                    updated_at,
+                    comments: comment_count,
+                    pull_request,
+                } = item;
+                if pull_request.is_some() {
+                    continue;
+                }
+                let body = body.unwrap_or_default();
+                let comments = if body.contains(SWEEP_ISSUE_MARKER) && comment_count > 0 {
+                    self.fetch_issue_comments(repo, number, comment_count, &token)?
+                } else {
+                    Vec::new()
+                };
+                let assignees = assignees
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|actor| actor.login)
+                    .filter(|login| !login.is_empty())
+                    .collect();
+                let created_at = parse_timestamp(&created_at, "issue の created_at")?;
+                let updated_at = parse_timestamp(&updated_at, "issue の updated_at")?;
+                issues.push(SweepIssue {
+                    number,
+                    title,
+                    body,
+                    state,
+                    author: actor_login(user),
+                    assignees,
+                    created_at,
+                    updated_at,
+                    comments,
+                });
+            }
+            if count < 100 {
+                break;
+            }
+        }
+
+        Ok(SweepSnapshot {
+            repo: repo.to_string(),
+            default_branch,
+            main_sha,
+            main_checks,
+            pull_requests,
+            issues,
+        })
+    }
+
+    fn create_issue(
+        &self,
+        repo: &str,
+        issue: &NewSweepIssue,
+    ) -> Result<CreatedSweepIssue, ForgeError> {
+        validate_repo(repo)?;
+        let trimmed_title = issue.title.trim();
+        if trimmed_title.is_empty() {
+            return Err(ForgeError("issue の title は空にできません".to_string()));
+        }
+        if trimmed_title.chars().count() > 256 {
+            return Err(ForgeError(
+                "issue の title は 256 文字以内にしてください".to_string(),
+            ));
+        }
+        if issue.body.trim().is_empty() {
+            return Err(ForgeError("issue の body は空にできません".to_string()));
+        }
+        let token = self.installation_token()?;
+        let url = format!("{}/repos/{repo}/issues", self.config.api_base_url);
+        let body = serde_json::json!({
+            "title": issue.title,
+            "body": issue.body,
+        });
+        let response = self.send_request(
+            Method::POST,
+            &url,
+            GITHUB_JSON_ACCEPT,
+            Some(&token),
+            Some(&body),
+        )?;
+        let parsed: CreatedIssueResponse = parse_json_response(response, "issue 作成")?;
+        if parsed.number == 0 {
+            return Err(ForgeError(
+                "GitHub issue 作成レスポンスの number が 0 でした".to_string(),
+            ));
+        }
+        Ok(CreatedSweepIssue {
+            number: parsed.number,
+            author: actor_login(parsed.user),
+        })
+    }
+
+    fn comment_issue(
+        &self,
+        repo: &str,
+        issue_number: u64,
+        body: &str,
+    ) -> Result<CreatedSweepComment, ForgeError> {
+        validate_repo(repo)?;
+        if issue_number == 0 {
+            return Err(ForgeError(
+                "issue_number は 1 以上でなければなりません".to_string(),
+            ));
+        }
+        if body.trim().is_empty() {
+            return Err(ForgeError(
+                "issue コメントの body は空にできません".to_string(),
+            ));
+        }
+        let token = self.installation_token()?;
+        let url = format!(
+            "{}/repos/{repo}/issues/{issue_number}/comments",
+            self.config.api_base_url
+        );
+        let request_body = serde_json::json!({ "body": body });
+        let response = self.send_request(
+            Method::POST,
+            &url,
+            GITHUB_JSON_ACCEPT,
+            Some(&token),
+            Some(&request_body),
+        )?;
+        let parsed: CreatedCommentResponse = parse_json_response(response, "issue コメント作成")?;
+        Ok(CreatedSweepComment {
+            id: parsed.id,
+            author: actor_login(parsed.user),
+        })
+    }
+}
+
+#[derive(Serialize)]
+struct AppClaims {
+    iss: u64,
+    iat: i64,
+    exp: i64,
+}
+
+#[derive(Deserialize)]
+struct AccessTokenResponse {
+    token: String,
+    expires_at: String,
+}
+
+#[derive(Deserialize)]
+struct GitRef {
+    sha: String,
+}
+
+#[derive(Deserialize)]
+struct PullRequestResponse {
+    head: GitRef,
+    base: GitRef,
+}
+
+#[derive(Deserialize)]
+struct CompareResponse {
+    merge_base_commit: GitRef,
+}
+
+#[derive(Deserialize)]
+struct RepoResponse {
+    default_branch: String,
+}
+
+#[derive(Deserialize)]
+struct CommitResponse {
+    sha: String,
+}
+
+#[derive(Deserialize)]
+struct Actor {
+    #[serde(default)]
+    login: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CheckRunsResponse {
+    #[serde(default)]
+    total_count: Option<u64>,
+    #[serde(default)]
+    check_runs: Vec<CheckRunResponse>,
+}
+
+#[derive(Deserialize)]
+struct CheckRunResponse {
+    name: String,
+    status: String,
+    #[serde(default)]
+    conclusion: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SweepPullResponse {
+    number: u64,
+    title: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    user: Option<Actor>,
+    updated_at: String,
+    head: GitRef,
+}
+
+#[derive(Deserialize)]
+struct SweepIssueResponse {
+    number: u64,
+    title: String,
+    #[serde(default)]
+    body: Option<String>,
+    state: String,
+    #[serde(default)]
+    user: Option<Actor>,
+    #[serde(default)]
+    assignees: Option<Vec<Actor>>,
+    created_at: String,
+    updated_at: String,
+    #[serde(default)]
+    comments: u64,
+    #[serde(default)]
+    pull_request: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct SweepCommentResponse {
+    id: u64,
+    #[serde(default)]
+    user: Option<Actor>,
+    #[serde(default)]
+    body: Option<String>,
+    created_at: String,
+}
+
+#[derive(Deserialize)]
+struct CreatedIssueResponse {
+    number: u64,
+    #[serde(default)]
+    user: Option<Actor>,
+}
+
+#[derive(Deserialize)]
+struct CreatedCommentResponse {
+    id: u64,
+    #[serde(default)]
+    user: Option<Actor>,
+}
+
+#[derive(Deserialize)]
+struct PullFileResponse {
+    filename: String,
+    status: String,
+    #[serde(default)]
+    previous_filename: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GitTreeResponse {
+    tree: Vec<TreeEntry>,
+    truncated: bool,
+}
+
+#[derive(Deserialize)]
+struct TreeEntry {
+    path: String,
+    mode: String,
+    #[serde(rename = "type")]
+    kind: String,
+    sha: String,
+    #[serde(default)]
+    size: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct GitBlobResponse {
+    content: String,
+    encoding: String,
+}
+
+#[derive(Deserialize)]
+struct IdResponse {
+    id: IdValue,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum IdValue {
+    Number(serde_json::Number),
+    String(String),
+}
+
+impl IdValue {
+    fn into_string(self) -> String {
+        match self {
+            IdValue::Number(number) => number.to_string(),
+            IdValue::String(value) => value,
+        }
+    }
+}
+
+fn convert_pull_file(file: PullFileResponse) -> Result<ChangedFile, ForgeError> {
+    let status = match file.status.as_str() {
+        "added" => "A",
+        "removed" => "D",
+        "modified" => "M",
+        "renamed" => "R",
+        "copied" => "C",
+        "changed" => "M",
+        "unchanged" => "M",
+        _ => {
+            return Err(ForgeError(
+                "GitHub API が未対応の PR ファイルステータスを返しました".to_string(),
+            ));
+        }
+    };
+    let old_path = file.previous_filename.filter(|path| !path.is_empty());
+    Ok(ChangedFile {
+        status: status.to_string(),
+        path: file.filename,
+        old_path,
+    })
+}
+
+fn parse_id_response(response: Response, label: &str) -> Result<String, ForgeError> {
+    let bytes = response
+        .bytes()
+        .map_err(|_| ForgeError(format!("GitHub {label} レスポンスを読み取れませんでした")))?;
+    let parsed: IdResponse = serde_json::from_slice(&bytes)
+        .map_err(|_| ForgeError(format!("GitHub {label} レスポンスを解釈できませんでした")))?;
+    Ok(parsed.id.into_string())
+}
+
+fn parse_json_response<T: DeserializeOwned>(
+    response: Response,
+    label: &str,
+) -> Result<T, ForgeError> {
+    let bytes = response
+        .bytes()
+        .map_err(|_| ForgeError(format!("GitHub {label} レスポンスを読み取れませんでした")))?;
+    serde_json::from_slice(&bytes)
+        .map_err(|_| ForgeError(format!("GitHub {label} レスポンスを解釈できませんでした")))
+}
+
+fn convert_issue_comment(comment: SweepCommentResponse) -> Result<SweepIssueComment, ForgeError> {
+    let created_at = parse_timestamp(&comment.created_at, "issue comment の created_at")?;
+    Ok(SweepIssueComment {
+        id: comment.id,
+        author: actor_login(comment.user),
+        body: comment.body.unwrap_or_default(),
+        created_at,
+    })
+}
+
+fn actor_login(actor: Option<Actor>) -> String {
+    actor.and_then(|actor| actor.login).unwrap_or_default()
+}
+
+fn parse_timestamp(value: &str, field: &str) -> Result<u64, ForgeError> {
+    let unix = parse_rfc3339_unix(value)
+        .ok_or_else(|| ForgeError(format!("GitHub の {field} を解釈できませんでした")))?;
+    u64::try_from(unix).map_err(|_| ForgeError(format!("GitHub の {field} が負の時刻でした")))
+}
+
+fn encode_path_segment(segment: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push('%');
+            encoded.push(HEX[(byte >> 4) as usize] as char);
+            encoded.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    encoded
+}
+
+fn validate_repo(repo: &str) -> Result<(), ForgeError> {
+    let mut parts = repo.split('/');
+    let owner = parts.next().unwrap_or("");
+    let name = parts.next().unwrap_or("");
+    if parts.next().is_some() || !is_safe_repo_segment(owner) || !is_safe_repo_segment(name) {
+        return Err(ForgeError(
+            "repo は owner/name 形式で指定してください".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn is_safe_repo_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && segment
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+fn validate_sha<'a>(sha: &'a str, field: &str) -> Result<&'a str, ForgeError> {
+    if sha.is_empty() || sha.len() > 64 || !sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(ForgeError(format!("{field} が 16 進 SHA ではありません")));
+    }
+    Ok(sha)
+}
+
+fn is_policy_path(path: &str) -> bool {
+    path == "AGENTS.md" || path == "docs/code-review-policy.md" || path.starts_with(".agents/")
+}
+
+fn validate_repo_relative_path(path: &str) -> Result<(), ForgeError> {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.contains('\\')
+        || path.chars().any(|character| character.is_control())
+        || path
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+    {
+        return Err(ForgeError("GitHub のパスが安全ではありません".to_string()));
+    }
+    Ok(())
+}
+
+fn extract_head_snapshot(tarball: &[u8]) -> Result<Vec<TaskFile>, ForgeError> {
+    let decoder = GzDecoder::new(tarball);
+    let mut archive = Archive::new(decoder);
+    let entries = archive
+        .entries()
+        .map_err(|_| ForgeError("head の tarball を読み取れませんでした".to_string()))?;
+    let mut files = Vec::new();
+    for entry in entries {
+        let mut entry = entry.map_err(|_| {
+            ForgeError("head の tarball エントリを読み取れませんでした".to_string())
+        })?;
+        let kind = entry.header().entry_type();
+        if !matches!(kind, tar::EntryType::Regular | tar::EntryType::Continuous) {
+            continue;
+        }
+        let relative = {
+            let raw_path = entry.path().map_err(|_| {
+                ForgeError("head の tarball のパスを読み取れませんでした".to_string())
+            })?;
+            let Some(path_str) = raw_path.to_str() else {
+                return Err(ForgeError(
+                    "head の tarball に UTF-8 ではないパスがあります".to_string(),
+                ));
+            };
+            strip_tarball_prefix(path_str)?
+        };
+        let Some(relative) = relative else {
+            continue;
+        };
+        let mut content = Vec::new();
+        entry.read_to_end(&mut content).map_err(|_| {
+            ForgeError("head の tarball ファイルを読み取れませんでした".to_string())
+        })?;
+        files.push(TaskFile {
+            path: relative,
+            content,
+        });
+    }
+    Ok(files)
+}
+
+fn strip_tarball_prefix(path: &str) -> Result<Option<String>, ForgeError> {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.contains('\\')
+        || path.chars().any(|character| character.is_control())
+    {
+        return Err(ForgeError(
+            "head の tarball に安全でないパスがあります".to_string(),
+        ));
+    }
+    let path = path.strip_suffix('/').unwrap_or(path);
+    let mut segments = path.split('/');
+    let prefix = segments.next().unwrap_or("");
+    if prefix.is_empty() || prefix == "." || prefix == ".." {
+        return Err(ForgeError(
+            "head の tarball に安全でないパスがあります".to_string(),
+        ));
+    }
+    let mut rest = Vec::new();
+    for segment in segments {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(ForgeError(
+                "head の tarball に安全でないパスがあります".to_string(),
+            ));
+        }
+        rest.push(segment);
+    }
+    if rest.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(rest.join("/")))
+    }
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn parse_rfc3339_unix(value: &str) -> Option<i64> {
+    let separator = value.find(['T', 't'])?;
+    let date = &value[..separator];
+    let rest = &value[separator + 1..];
+
+    let mut date_parts = date.split('-');
+    let year: i64 = date_parts.next()?.parse().ok()?;
+    let month: i64 = date_parts.next()?.parse().ok()?;
+    let day: i64 = date_parts.next()?.parse().ok()?;
+    if date_parts.next().is_some() {
+        return None;
+    }
+
+    let (time_part, offset_secs) =
+        if let Some(stripped) = rest.strip_suffix('Z').or_else(|| rest.strip_suffix('z')) {
+            (stripped, 0i64)
+        } else {
+            let index = rest.rfind(['+', '-'])?;
+            let (time, offset) = rest.split_at(index);
+            let sign = if offset.starts_with('-') { -1 } else { 1 };
+            let offset = &offset[1..];
+            let (hours, minutes) = offset.split_once(':')?;
+            let hours: i64 = hours.parse().ok()?;
+            let minutes: i64 = minutes.parse().ok()?;
+            if hours > 23 || minutes > 59 {
+                return None;
+            }
+            (time, sign * (hours * 3600 + minutes * 60))
+        };
+
+    let time_without_fraction = time_part.split('.').next()?;
+    let mut time_parts = time_without_fraction.split(':');
+    let hour: i64 = time_parts.next()?.parse().ok()?;
+    let minute: i64 = time_parts.next()?.parse().ok()?;
+    let second: i64 = time_parts.next()?.parse().ok()?;
+    if time_parts.next().is_some()
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    Some(days * 86400 + hour * 3600 + minute * 60 + second - offset_secs)
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let adjusted_year = if month <= 2 { year - 1 } else { year };
+    let era = (if adjusted_year >= 0 {
+        adjusted_year
+    } else {
+        adjusted_year - 399
+    }) / 400;
+    let year_of_era = adjusted_year - era * 400;
+    let shifted_month = (month + 9) % 12;
+    let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146097 + day_of_era - 719468
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::forge::Forge;
+    use crate::publication::build_publication;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use rsa::pkcs1::EncodeRsaPrivateKey;
+    use rsa::pkcs8::EncodePrivateKey;
+    use serde_json::{json, Value};
+    use std::collections::HashMap;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, OnceLock};
+    use zli_factory_core::{Finding, ReviewResult, Severity, Verdict};
+    use zli_factory_worker::CiState;
+
+    const APP_ID: u64 = 4242;
+    const INSTALLATION_ID: u64 = 777;
+    const TOKEN: &str = "ghs_installation_token_for_tests";
+
+    const BASE_SHA: &str = "1111111111111111111111111111111111111111";
+    const HEAD_SHA: &str = "2222222222222222222222222222222222222222";
+    const MERGE_BASE_SHA: &str = "3333333333333333333333333333333333333333";
+
+    const SWEEP_MAIN_SHA: &str = "4444444444444444444444444444444444444444";
+    const SWEEP_PR_5_SHA: &str = "5555555555555555555555555555555555555555";
+    const SWEEP_PR_12_SHA: &str = "6666666666666666666666666666666666666666";
+    const SWEEP_DEFAULT_BRANCH: &str = "release/1.0";
+
+    const BLOB_AGENTS: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const BLOB_POLICY_DOC: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const BLOB_FACTORY_CONFIG: &str = "cccccccccccccccccccccccccccccccccccccccc";
+    const BLOB_TOOL_SH: &str = "dddddddddddddddddddddddddddddddddddddddd";
+    const BLOB_LINK: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    const BLOB_HUGE: &str = "ffffffffffffffffffffffffffffffffffffffff";
+
+    const AGENTS_CONTENT: &str = "# Agents\nbase policy\n";
+    const POLICY_DOC_CONTENT: &str = "# Review policy\n";
+    const FACTORY_CONFIG_CONTENT: &str = "{\"version\":\"1\"}\n";
+    const TOOL_SH_CONTENT: &str = "#!/bin/sh\necho hi\n";
+    const RAW_DIFF: &[u8] = b"diff --git a/src/app.js b/src/app.js\n+console.log(1);\n";
+
+    #[derive(Clone)]
+    struct MockRequest {
+        method: String,
+        path: String,
+        headers: HashMap<String, String>,
+        body: Vec<u8>,
+    }
+
+    impl MockRequest {
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers
+                .get(&name.to_ascii_lowercase())
+                .map(String::as_str)
+        }
+
+        fn json_body(&self) -> Value {
+            serde_json::from_slice(&self.body).expect("request body should be JSON")
+        }
+    }
+
+    struct MockResponse {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    impl MockResponse {
+        fn json(status: u16, value: Value) -> Self {
+            Self {
+                status,
+                headers: vec![("Content-Type".to_string(), "application/json".to_string())],
+                body: serde_json::to_vec(&value).expect("serialize JSON response"),
+            }
+        }
+
+        fn bytes(status: u16, body: Vec<u8>) -> Self {
+            Self {
+                status,
+                headers: Vec::new(),
+                body,
+            }
+        }
+
+        fn text(status: u16, body: &str) -> Self {
+            Self {
+                status,
+                headers: vec![("Content-Type".to_string(), "text/plain".to_string())],
+                body: body.as_bytes().to_vec(),
+            }
+        }
+
+        fn header(mut self, name: &str, value: &str) -> Self {
+            self.headers.push((name.to_string(), value.to_string()));
+            self
+        }
+    }
+
+    struct MockServer {
+        base_url: String,
+        requests: Arc<Mutex<Vec<MockRequest>>>,
+    }
+
+    impl MockServer {
+        fn start<F>(handler: F) -> Self
+        where
+            F: Fn(&MockRequest) -> MockResponse + Send + Sync + 'static,
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+            let address = listener.local_addr().expect("mock server address");
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let requests_for_thread = Arc::clone(&requests);
+            let handler = Arc::new(handler);
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(stream) = stream else { break };
+                    let Ok(clone) = stream.try_clone() else {
+                        continue;
+                    };
+                    let Ok(request) = read_mock_request(clone) else {
+                        continue;
+                    };
+                    let response = handler(&request);
+                    requests_for_thread
+                        .lock()
+                        .expect("lock mock requests")
+                        .push(request);
+                    write_mock_response(stream, response);
+                }
+            });
+            Self {
+                base_url: format!("http://{address}"),
+                requests,
+            }
+        }
+
+        fn requests(&self) -> Vec<MockRequest> {
+            self.requests.lock().expect("lock mock requests").clone()
+        }
+
+        fn request_count(&self, method: &str, path: &str) -> usize {
+            self.requests()
+                .iter()
+                .filter(|request| request.method == method && request.path == path)
+                .count()
+        }
+    }
+
+    fn read_mock_request(stream: TcpStream) -> std::io::Result<MockRequest> {
+        let mut reader = BufReader::new(stream);
+        let mut request_line = String::new();
+        if reader.read_line(&mut request_line)? == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "empty request",
+            ));
+        }
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap_or("").to_string();
+        let path = parts.next().unwrap_or("").to_string();
+
+        let mut headers = HashMap::new();
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line)? == 0 {
+                break;
+            }
+            let line = line.trim_end_matches(['\r', '\n']);
+            if line.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+            }
+        }
+        let content_length = headers
+            .get("content-length")
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(0);
+        let mut body = vec![0u8; content_length];
+        if content_length > 0 {
+            reader.read_exact(&mut body)?;
+        }
+        Ok(MockRequest {
+            method,
+            path,
+            headers,
+            body,
+        })
+    }
+
+    fn write_mock_response(mut stream: TcpStream, response: MockResponse) {
+        let reason = match response.status {
+            200 => "OK",
+            201 => "Created",
+            302 => "Found",
+            403 => "Forbidden",
+            404 => "Not Found",
+            406 => "Not Acceptable",
+            500 => "Internal Server Error",
+            _ => "Status",
+        };
+        let mut head = format!("HTTP/1.1 {} {}\r\n", response.status, reason);
+        for (name, value) in &response.headers {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        head.push_str(&format!(
+            "Content-Length: {}\r\nConnection: close\r\n\r\n",
+            response.body.len()
+        ));
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(&response.body);
+        let _ = stream.flush();
+    }
+
+    fn test_key_pems() -> (String, String) {
+        static PEMS: OnceLock<(String, String)> = OnceLock::new();
+        PEMS.get_or_init(|| {
+            let mut rng = rand::thread_rng();
+            let key = rsa::RsaPrivateKey::new(&mut rng, 2048).expect("generate test RSA key");
+            let pkcs8 = key
+                .to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
+                .expect("encode PKCS#8 PEM")
+                .to_string();
+            let pkcs1 = key
+                .to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)
+                .expect("encode PKCS#1 PEM")
+                .to_string();
+            (pkcs8, pkcs1)
+        })
+        .clone()
+    }
+
+    fn test_config(server: &MockServer, private_key_pem: String) -> GitHubAppConfig {
+        GitHubAppConfig {
+            api_base_url: server.base_url.clone(),
+            app_id: APP_ID,
+            installation_id: INSTALLATION_ID,
+            private_key_pem,
+            timeout_secs: 10,
+        }
+    }
+
+    fn base64_with_newline(bytes: &[u8]) -> String {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+        if encoded.len() > 12 {
+            format!("{}\n{}\n", &encoded[..12], &encoded[12..])
+        } else {
+            format!("{encoded}\n")
+        }
+    }
+
+    fn build_head_tarball() -> Vec<u8> {
+        let prefix = format!("octo-demo-{HEAD_SHA}");
+        let encoder = GzEncoder::new(Vec::new(), Compression::default());
+        let mut builder = tar::Builder::new(encoder);
+
+        let mut dir_header = tar::Header::new_gnu();
+        dir_header.set_entry_type(tar::EntryType::Directory);
+        dir_header.set_mode(0o755);
+        dir_header.set_size(0);
+        dir_header.set_mtime(0);
+        builder
+            .append_data(&mut dir_header, format!("{prefix}/"), std::io::empty())
+            .expect("append directory");
+
+        let files: Vec<(String, Vec<u8>)> = vec![
+            (format!("{prefix}/README.md"), b"hello head\n".to_vec()),
+            (
+                format!("{prefix}/src/app.js"),
+                b"console.log(1);\n".to_vec(),
+            ),
+            (
+                format!("{prefix}/.agents/factory.json"),
+                b"{\"version\":\"1\",\"head\":true}\n".to_vec(),
+            ),
+        ];
+        for (path, content) in files {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_mode(0o644);
+            header.set_size(content.len() as u64);
+            header.set_mtime(0);
+            builder
+                .append_data(&mut header, path, content.as_slice())
+                .expect("append file");
+        }
+
+        let link_path = format!("{prefix}/link-to-readme");
+        let mut link_header = tar::Header::new_gnu();
+        link_header.set_entry_type(tar::EntryType::Symlink);
+        link_header.set_mode(0o777);
+        link_header.set_size(0);
+        link_header.set_mtime(0);
+        builder
+            .append_link(&mut link_header, link_path, "README.md")
+            .expect("append symlink");
+
+        let encoder = builder.into_inner().expect("finish tar");
+        encoder.finish().expect("finish gzip")
+    }
+
+    #[test]
+    fn fetch_review_loads_all_inputs_and_caches_token() {
+        let (pkcs8_pem, _) = test_key_pems();
+        let tarball = build_head_tarball();
+        let tarball_for_server = tarball.clone();
+
+        let mut page1_files = vec![
+            json!({"filename": "src/new_name.rs", "status": "renamed", "previous_filename": "src/old_name.rs"}),
+        ];
+        for index in 0..99 {
+            page1_files.push(json!({
+                "filename": format!("src/file_{index:02}.rs"),
+                "status": "modified",
+            }));
+        }
+        let page1_json = Value::Array(page1_files);
+        let page2_json = json!([
+            {"filename": "docs/removed.md", "status": "removed"},
+            {"filename": "docs/added.md", "status": "added"},
+            {"filename": "docs/copy.md", "status": "copied", "previous_filename": "docs/orig.md"},
+            {"filename": "docs/changed.md", "status": "changed"},
+        ]);
+        let tree_json = json!({
+            "tree": [
+                {"path": "AGENTS.md", "mode": "100644", "type": "blob", "sha": BLOB_AGENTS, "size": AGENTS_CONTENT.len()},
+                {"path": "docs/code-review-policy.md", "mode": "100644", "type": "blob", "sha": BLOB_POLICY_DOC, "size": POLICY_DOC_CONTENT.len()},
+                {"path": ".agents/factory.json", "mode": "100644", "type": "blob", "sha": BLOB_FACTORY_CONFIG, "size": FACTORY_CONFIG_CONTENT.len()},
+                {"path": ".agents/tool.sh", "mode": "100755", "type": "blob", "sha": BLOB_TOOL_SH, "size": TOOL_SH_CONTENT.len()},
+                {"path": ".agents/link", "mode": "120000", "type": "blob", "sha": BLOB_LINK, "size": 4},
+                {"path": ".agents/subdir", "mode": "040000", "type": "tree", "sha": "9999999999999999999999999999999999999999"},
+                {"path": ".agents/huge.txt", "mode": "100644", "type": "blob", "sha": BLOB_HUGE, "size": MAX_POLICY_FILE_BYTES as u64 + 1},
+                {"path": "src/app.js", "mode": "100644", "type": "blob", "sha": "8888888888888888888888888888888888888888", "size": 10},
+            ],
+            "truncated": false,
+        });
+        let blob_agents_json = json!({
+            "content": base64_with_newline(AGENTS_CONTENT.as_bytes()),
+            "encoding": "base64",
+        });
+        let blob_policy_json = json!({
+            "content": base64_with_newline(POLICY_DOC_CONTENT.as_bytes()),
+            "encoding": "base64",
+        });
+        let blob_factory_json = json!({
+            "content": base64_with_newline(FACTORY_CONFIG_CONTENT.as_bytes()),
+            "encoding": "base64",
+        });
+        let blob_tool_json = json!({
+            "content": base64_with_newline(TOOL_SH_CONTENT.as_bytes()),
+            "encoding": "base64",
+        });
+
+        let server = MockServer::start(move |request| {
+            let method = request.method.as_str();
+            let path = request.path.as_str();
+            match (method, path) {
+                ("POST", "/app/installations/777/access_tokens") => MockResponse::json(
+                    200,
+                    json!({"token": TOKEN, "expires_at": "2099-01-01T00:00:00Z"}),
+                ),
+                ("GET", "/repos/octo/demo/pulls/7") => MockResponse::json(
+                    200,
+                    json!({
+                        "head": {"sha": HEAD_SHA},
+                        "base": {"sha": BASE_SHA},
+                    }),
+                ),
+                ("GET", p) if p == format!("/repos/octo/demo/compare/{BASE_SHA}...{HEAD_SHA}") => {
+                    MockResponse::json(200, json!({"merge_base_commit": {"sha": MERGE_BASE_SHA}}))
+                }
+                ("GET", p)
+                    if p == format!("/repos/octo/demo/compare/{MERGE_BASE_SHA}...{HEAD_SHA}") =>
+                {
+                    if request.header("accept") == Some(GITHUB_DIFF_ACCEPT) {
+                        MockResponse::bytes(200, RAW_DIFF.to_vec())
+                    } else {
+                        MockResponse::text(406, "diff accept header required")
+                    }
+                }
+                ("GET", "/repos/octo/demo/pulls/7/files?per_page=100&page=1") => {
+                    MockResponse::json(200, page1_json.clone())
+                }
+                ("GET", "/repos/octo/demo/pulls/7/files?per_page=100&page=2") => {
+                    MockResponse::json(200, page2_json.clone())
+                }
+                ("GET", p) if p == format!("/repos/octo/demo/git/trees/{BASE_SHA}?recursive=1") => {
+                    MockResponse::json(200, tree_json.clone())
+                }
+                ("GET", p) if p == format!("/repos/octo/demo/git/blobs/{BLOB_AGENTS}") => {
+                    MockResponse::json(200, blob_agents_json.clone())
+                }
+                ("GET", p) if p == format!("/repos/octo/demo/git/blobs/{BLOB_POLICY_DOC}") => {
+                    MockResponse::json(200, blob_policy_json.clone())
+                }
+                ("GET", p) if p == format!("/repos/octo/demo/git/blobs/{BLOB_FACTORY_CONFIG}") => {
+                    MockResponse::json(200, blob_factory_json.clone())
+                }
+                ("GET", p) if p == format!("/repos/octo/demo/git/blobs/{BLOB_TOOL_SH}") => {
+                    MockResponse::json(200, blob_tool_json.clone())
+                }
+                ("GET", p) if p == format!("/repos/octo/demo/tarball/{HEAD_SHA}") => {
+                    MockResponse::bytes(302, Vec::new())
+                        .header("Location", "/codeload/octo-demo.tar.gz")
+                }
+                ("GET", "/codeload/octo-demo.tar.gz") => {
+                    MockResponse::bytes(200, tarball_for_server.clone())
+                        .header("Content-Type", "application/gzip")
+                }
+                ("GET", p)
+                    if p == format!(
+                        "/repos/octo/demo/commits/{HEAD_SHA}/check-runs?per_page=100&page=1"
+                    ) =>
+                {
+                    MockResponse::json(
+                        200,
+                        json!({
+                            "total_count": 2,
+                            "check_runs": [
+                                {"name": "ci", "status": "completed", "conclusion": "success"},
+                                {"name": "lint", "status": "in_progress", "conclusion": null}
+                            ]
+                        }),
+                    )
+                }
+                _ => MockResponse::text(404, "unexpected request"),
+            }
+        });
+
+        let config = test_config(&server, pkcs8_pem);
+        let forge = GitHubForge::new(config).expect("construct forge");
+        let review = forge.fetch_review("octo/demo", 7).expect("fetch review");
+
+        assert_eq!(review.repo, "octo/demo");
+        assert_eq!(review.pull_request, 7);
+        assert_eq!(review.base_sha, BASE_SHA);
+        assert_eq!(review.head_sha, HEAD_SHA);
+        assert_eq!(review.merge_base_sha, MERGE_BASE_SHA);
+        assert_eq!(review.raw_diff, RAW_DIFF);
+        assert_eq!(review.ci_status.state, CiState::Pending);
+        assert_eq!(review.ci_status.checks.len(), 2);
+        assert_eq!(review.ci_status.checks[1].name, "lint");
+        assert_eq!(review.changed_files.len(), 104);
+        assert_eq!(
+            review.changed_files[0],
+            ChangedFile {
+                status: "R".to_string(),
+                path: "src/new_name.rs".to_string(),
+                old_path: Some("src/old_name.rs".to_string()),
+            }
+        );
+        assert!(review.changed_files[1..100].iter().all(|file| {
+            file.status == "M" && file.old_path.is_none() && file.path.starts_with("src/file_")
+        }));
+        let tail = &review.changed_files[100..];
+        assert!(tail.contains(&ChangedFile {
+            status: "D".to_string(),
+            path: "docs/removed.md".to_string(),
+            old_path: None,
+        }));
+        assert!(tail.contains(&ChangedFile {
+            status: "A".to_string(),
+            path: "docs/added.md".to_string(),
+            old_path: None,
+        }));
+        assert!(tail.contains(&ChangedFile {
+            status: "C".to_string(),
+            path: "docs/copy.md".to_string(),
+            old_path: Some("docs/orig.md".to_string()),
+        }));
+        assert!(tail.contains(&ChangedFile {
+            status: "M".to_string(),
+            path: "docs/changed.md".to_string(),
+            old_path: None,
+        }));
+
+        let policy_paths: Vec<&str> = review
+            .policy_files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        assert_eq!(
+            policy_paths,
+            vec![
+                ".agents/factory.json",
+                ".agents/tool.sh",
+                "AGENTS.md",
+                "docs/code-review-policy.md",
+            ]
+        );
+        assert_eq!(
+            review.policy_files[0].content,
+            FACTORY_CONFIG_CONTENT.as_bytes()
+        );
+        assert_eq!(review.policy_files[1].content, TOOL_SH_CONTENT.as_bytes());
+        assert_eq!(review.policy_files[2].content, AGENTS_CONTENT.as_bytes());
+        assert_eq!(
+            review.policy_files[3].content,
+            POLICY_DOC_CONTENT.as_bytes()
+        );
+
+        assert_eq!(review.repo_files.len(), 3);
+        let repo_file = |path: &str| {
+            review
+                .repo_files
+                .iter()
+                .find(|file| file.path == path)
+                .unwrap_or_else(|| panic!("missing repo file {path}"))
+        };
+        assert_eq!(repo_file("README.md").content, b"hello head\n");
+        assert_eq!(repo_file("src/app.js").content, b"console.log(1);\n");
+        assert_eq!(
+            repo_file(".agents/factory.json").content,
+            b"{\"version\":\"1\",\"head\":true}\n"
+        );
+        assert!(review
+            .repo_files
+            .iter()
+            .all(|file| !file.path.starts_with(&format!("octo-demo-{HEAD_SHA}"))));
+        assert!(review
+            .repo_files
+            .iter()
+            .all(|file| file.path != "link-to-readme"));
+
+        let requests = server.requests();
+        let token_requests: Vec<&MockRequest> = requests
+            .iter()
+            .filter(|request| request.path == "/app/installations/777/access_tokens")
+            .collect();
+        assert_eq!(token_requests.len(), 1);
+        let token_request = token_requests[0];
+        assert_eq!(token_request.method, "POST");
+        assert_eq!(
+            token_request.header("accept"),
+            Some("application/vnd.github+json")
+        );
+        assert_eq!(
+            token_request.header("x-github-api-version"),
+            Some("2022-11-28")
+        );
+        assert_eq!(
+            token_request.header("user-agent"),
+            Some("zli-factory-control-plane")
+        );
+        let jwt = token_request
+            .header("authorization")
+            .expect("app jwt header")
+            .strip_prefix("Bearer ")
+            .expect("bearer app jwt");
+        assert_eq!(jwt.split('.').count(), 3);
+        let header_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(jwt.split('.').next().expect("jwt header"))
+            .expect("decode jwt header");
+        let header_json: Value = serde_json::from_slice(&header_bytes).expect("jwt header json");
+        assert_eq!(header_json["alg"], "RS256");
+        let payload_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(jwt.split('.').nth(1).expect("jwt payload"))
+            .expect("decode jwt payload");
+        let payload: Value = serde_json::from_slice(&payload_bytes).expect("jwt payload json");
+        assert_eq!(payload["iss"], APP_ID);
+        let now = unix_now();
+        let issued_at = payload["iat"].as_i64().expect("iat");
+        let expires_at = payload["exp"].as_i64().expect("exp");
+        assert!((now - 120..=now).contains(&issued_at));
+        assert!((now + 480..=now + 600).contains(&expires_at));
+
+        let expected_auth = format!("Bearer {TOKEN}");
+        for request in requests
+            .iter()
+            .filter(|request| request.path != "/app/installations/777/access_tokens")
+        {
+            assert_eq!(
+                request.header("authorization"),
+                Some(expected_auth.as_str())
+            );
+            assert_eq!(request.header("x-github-api-version"), Some("2022-11-28"));
+            assert_eq!(
+                request.header("user-agent"),
+                Some("zli-factory-control-plane")
+            );
+            assert!(request.header("accept").is_some());
+        }
+        assert!(requests.iter().any(|request| {
+            request.path == format!("/repos/octo/demo/compare/{MERGE_BASE_SHA}...{HEAD_SHA}")
+                && request.header("accept") == Some(GITHUB_DIFF_ACCEPT)
+        }));
+        assert!(!requests
+            .iter()
+            .any(|request| request.path.contains(BLOB_LINK)));
+        assert!(!requests
+            .iter()
+            .any(|request| request.path.contains(BLOB_HUGE)));
+        assert!(!requests
+            .iter()
+            .any(|request| request.path.contains("page=3")));
+
+        let review_again = forge.fetch_review("octo/demo", 7).expect("second fetch");
+        assert_eq!(review_again.head_sha, HEAD_SHA);
+        assert_eq!(
+            server.request_count("POST", "/app/installations/777/access_tokens"),
+            1
+        );
+    }
+
+    #[test]
+    fn post_review_posts_shadow_check_run_and_only_comments_when_requested() {
+        let (pkcs8_pem, _) = test_key_pems();
+        let server =
+            MockServer::start(
+                |request| match (request.method.as_str(), request.path.as_str()) {
+                    ("POST", "/app/installations/777/access_tokens") => MockResponse::json(
+                        200,
+                        json!({"token": TOKEN, "expires_at": "2099-01-01T00:00:00Z"}),
+                    ),
+                    ("POST", "/repos/octo/demo/check-runs") => {
+                        MockResponse::json(201, json!({"id": 12345}))
+                    }
+                    ("POST", "/repos/octo/demo/pulls/7/reviews") => {
+                        MockResponse::json(200, json!({"id": 67890}))
+                    }
+                    _ => MockResponse::text(404, "unexpected request"),
+                },
+            );
+
+        let config = test_config(&server, pkcs8_pem);
+        let forge = GitHubForge::new(config).expect("construct forge");
+
+        let result = ReviewResult {
+            verdict: Verdict::ChangesRequired,
+            summary: "修正が必要".to_string(),
+            findings: vec![Finding {
+                severity: Severity::P2,
+                path: "src/app.js".to_string(),
+                line: 2,
+                summary: "代入になっています".to_string(),
+                rationale: "理由".to_string(),
+            }],
+        };
+        let publication = build_publication(&result, true);
+        assert_eq!(publication.check_conclusion, "neutral");
+        assert!(publication.check_title.starts_with("[shadow]"));
+        assert!(publication.comment_body.is_some());
+
+        let posted = forge
+            .post_review("octo/demo", 7, HEAD_SHA, &publication)
+            .expect("post review");
+        assert_eq!(
+            posted,
+            PostedReview {
+                check_run_id: "12345".to_string(),
+                comment_id: Some("67890".to_string()),
+            }
+        );
+
+        let pass_result = ReviewResult {
+            verdict: Verdict::Pass,
+            summary: "問題なし".to_string(),
+            findings: Vec::new(),
+        };
+        let pass_publication = build_publication(&pass_result, true);
+        assert_eq!(pass_publication.check_conclusion, "neutral");
+        assert!(pass_publication.check_title.starts_with("[shadow]"));
+        assert!(pass_publication.comment_body.is_none());
+
+        let posted_without_comment = forge
+            .post_review("octo/demo", 8, HEAD_SHA, &pass_publication)
+            .expect("post review without comment");
+        assert_eq!(
+            posted_without_comment,
+            PostedReview {
+                check_run_id: "12345".to_string(),
+                comment_id: None,
+            }
+        );
+
+        let requests = server.requests();
+        let check_requests: Vec<&MockRequest> = requests
+            .iter()
+            .filter(|request| request.path == "/repos/octo/demo/check-runs")
+            .collect();
+        assert_eq!(check_requests.len(), 2);
+        let check_body = check_requests[0].json_body();
+        assert_eq!(check_body["name"], "zli-factory/review");
+        assert_eq!(check_body["head_sha"], HEAD_SHA);
+        assert_eq!(check_body["status"], "completed");
+        assert_eq!(check_body["conclusion"], "neutral");
+        assert_eq!(check_body["output"]["title"], publication.check_title);
+        assert_eq!(check_body["output"]["summary"], publication.body);
+
+        let review_requests: Vec<&MockRequest> = requests
+            .iter()
+            .filter(|request| request.path.contains("/reviews"))
+            .collect();
+        assert_eq!(review_requests.len(), 1);
+        assert_eq!(review_requests[0].path, "/repos/octo/demo/pulls/7/reviews");
+        let review_body = review_requests[0].json_body();
+        assert_eq!(review_body["commit_id"], HEAD_SHA);
+        assert_eq!(
+            review_body["body"],
+            publication.comment_body.clone().expect("comment body")
+        );
+        assert_eq!(review_body["event"], "COMMENT");
+        let serialized_review = review_body.to_string();
+        assert!(!serialized_review.contains("APPROVE"));
+        assert!(!serialized_review.contains("REQUEST_CHANGES"));
+
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.path == "/app/installations/777/access_tokens")
+                .count(),
+            1
+        );
+        let expected_auth = format!("Bearer {TOKEN}");
+        for request in requests
+            .iter()
+            .filter(|request| !request.path.ends_with("/access_tokens"))
+        {
+            assert_eq!(
+                request.header("authorization"),
+                Some(expected_auth.as_str())
+            );
+            assert_eq!(
+                request.header("accept"),
+                Some("application/vnd.github+json")
+            );
+            assert_eq!(request.header("x-github-api-version"), Some("2022-11-28"));
+            assert_eq!(
+                request.header("user-agent"),
+                Some("zli-factory-control-plane")
+            );
+        }
+    }
+
+    #[test]
+    fn expired_cached_token_is_refreshed() {
+        let (pkcs8_pem, _) = test_key_pems();
+        let counter = Arc::new(AtomicUsize::new(0));
+        let counter_for_server = Arc::clone(&counter);
+        let server = MockServer::start(move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/app/installations/777/access_tokens") => {
+                    let count = counter_for_server.fetch_add(1, Ordering::SeqCst) + 1;
+                    let expires_at = if count == 1 {
+                        "2000-01-01T00:00:00Z"
+                    } else {
+                        "2099-01-01T00:00:00Z"
+                    };
+                    MockResponse::json(
+                        200,
+                        json!({
+                            "token": format!("ghs_refreshed_{count}"),
+                            "expires_at": expires_at,
+                        }),
+                    )
+                }
+                ("POST", "/repos/octo/demo/check-runs") => {
+                    MockResponse::json(201, json!({"id": 1}))
+                }
+                _ => MockResponse::text(404, "unexpected request"),
+            }
+        });
+
+        let config = test_config(&server, pkcs8_pem);
+        let forge = GitHubForge::new(config).expect("construct forge");
+        let publication = ReviewPublication {
+            check_name: "zli-factory/review".to_string(),
+            check_title: "[shadow] zli-factory/review: pass".to_string(),
+            check_conclusion: "neutral".to_string(),
+            body: "body".to_string(),
+            comment_body: None,
+        };
+        forge
+            .post_review("octo/demo", 7, HEAD_SHA, &publication)
+            .expect("first post");
+        forge
+            .post_review("octo/demo", 7, HEAD_SHA, &publication)
+            .expect("second post");
+
+        let requests = server.requests();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.path == "/app/installations/777/access_tokens")
+                .count(),
+            2
+        );
+        let check_requests: Vec<&MockRequest> = requests
+            .iter()
+            .filter(|request| request.path == "/repos/octo/demo/check-runs")
+            .collect();
+        assert_eq!(check_requests.len(), 2);
+        assert_eq!(
+            check_requests[0].header("authorization"),
+            Some("Bearer ghs_refreshed_1")
+        );
+        assert_eq!(
+            check_requests[1].header("authorization"),
+            Some("Bearer ghs_refreshed_2")
+        );
+    }
+
+    #[test]
+    fn errors_do_not_leak_tokens_or_private_keys() {
+        let (pkcs8_pem, _) = test_key_pems();
+        let server =
+            MockServer::start(
+                |request| match (request.method.as_str(), request.path.as_str()) {
+                    ("POST", "/app/installations/777/access_tokens") => MockResponse::json(
+                        200,
+                        json!({
+                            "token": "ghs_super_secret_token_value",
+                            "expires_at": "2099-01-01T00:00:00Z",
+                        }),
+                    ),
+                    ("GET", "/repos/octo/demo/pulls/7") => MockResponse::text(
+                        403,
+                        "denied ghs_super_secret_token_value -----BEGIN PRIVATE KEY-----",
+                    ),
+                    _ => {
+                        MockResponse::text(500, "unexpected body with ghs_super_secret_token_value")
+                    }
+                },
+            );
+
+        let config = test_config(&server, pkcs8_pem.clone());
+        let forge = GitHubForge::new(config).expect("construct forge");
+        let error = forge
+            .fetch_review("octo/demo", 7)
+            .expect_err("api error expected");
+        let message = error.to_string();
+        assert!(message.contains("403"));
+        assert!(!message.contains("ghs_super_secret_token_value"));
+        assert!(!message.contains("PRIVATE KEY"));
+        assert!(!message.contains("ghs_installation_token"));
+        let requests = server.requests();
+        let token_request = requests
+            .iter()
+            .find(|request| request.path == "/app/installations/777/access_tokens")
+            .expect("token request");
+        let jwt = token_request
+            .header("authorization")
+            .expect("jwt header")
+            .strip_prefix("Bearer ")
+            .expect("bearer jwt");
+        assert!(!jwt.is_empty());
+        assert!(!message.contains(jwt));
+
+        let failing_token_server = MockServer::start(|_| {
+            MockResponse::text(500, "{\"token\":\"ghs_should_not_leak_from_token_body\"}")
+        });
+        let failing_forge = GitHubForge::new(test_config(&failing_token_server, pkcs8_pem.clone()))
+            .expect("construct forge with failing server");
+        let token_error = failing_forge
+            .fetch_review("octo/demo", 7)
+            .expect_err("token error expected");
+        let token_message = token_error.to_string();
+        assert!(token_message.contains("500"));
+        assert!(!token_message.contains("ghs_should_not_leak_from_token_body"));
+        assert!(!token_message.contains("PRIVATE KEY"));
+
+        let marker = "-----BEGIN PRIVATE KEY-----\nnot-a-real-key-marker\n";
+        let key_error = match GitHubForge::new(test_config(&server, marker.to_string())) {
+            Ok(_) => panic!("invalid key should fail"),
+            Err(error) => error,
+        };
+        let key_message = key_error.to_string();
+        assert!(!key_message.contains("not-a-real-key-marker"));
+        assert!(!key_message.contains("PRIVATE KEY"));
+
+        let debug_config = GitHubAppConfig {
+            api_base_url: "https://api.github.com".to_string(),
+            app_id: APP_ID,
+            installation_id: INSTALLATION_ID,
+            private_key_pem: marker.to_string(),
+            timeout_secs: 10,
+        };
+        let debug_output = format!("{debug_config:?}");
+        assert!(!debug_output.contains("not-a-real-key-marker"));
+        assert!(debug_output.contains("<redacted>"));
+    }
+
+    #[test]
+    fn accepts_pkcs1_pem_and_validates_inputs() {
+        let (_, pkcs1_pem) = test_key_pems();
+        let server =
+            MockServer::start(
+                |request| match (request.method.as_str(), request.path.as_str()) {
+                    ("POST", "/app/installations/777/access_tokens") => MockResponse::json(
+                        200,
+                        json!({"token": TOKEN, "expires_at": "2099-01-01T00:00:00Z"}),
+                    ),
+                    ("GET", "/repos/octo/demo/pulls/7") => MockResponse::json(
+                        200,
+                        json!({
+                            "head": {"sha": HEAD_SHA},
+                            "base": {"sha": BASE_SHA},
+                        }),
+                    ),
+                    _ => MockResponse::text(404, "not found"),
+                },
+            );
+
+        let config = test_config(&server, pkcs1_pem);
+        let forge = GitHubForge::new(config).expect("construct forge with PKCS#1 key");
+        let error = forge
+            .fetch_review("octo/demo", 7)
+            .expect_err("compare is missing");
+        assert!(error.to_string().contains("404"));
+        assert_eq!(
+            server.request_count("POST", "/app/installations/777/access_tokens"),
+            1
+        );
+        let request_count_after_fetch = server.requests().len();
+        assert_eq!(request_count_after_fetch, 3);
+
+        assert!(forge.fetch_review("invalid", 7).is_err());
+        assert!(forge.fetch_review("octo/demo/extra", 7).is_err());
+        assert!(forge.fetch_review("octo/..", 7).is_err());
+        assert!(forge.fetch_review("octo/demo", 0).is_err());
+        let publication = ReviewPublication {
+            check_name: "zli-factory/review".to_string(),
+            check_title: "[shadow] zli-factory/review: pass".to_string(),
+            check_conclusion: "neutral".to_string(),
+            body: "body".to_string(),
+            comment_body: None,
+        };
+        assert!(forge
+            .post_review("octo/demo", 7, "not-a-sha", &publication)
+            .is_err());
+        assert!(forge
+            .post_review("octo/demo", 0, HEAD_SHA, &publication)
+            .is_err());
+        assert_eq!(server.requests().len(), request_count_after_fetch);
+    }
+
+    #[test]
+    fn missing_api_fields_and_unsafe_tarball_paths_are_errors() {
+        let (pkcs8_pem, _) = test_key_pems();
+        let server =
+            MockServer::start(
+                |request| match (request.method.as_str(), request.path.as_str()) {
+                    ("POST", "/app/installations/777/access_tokens") => MockResponse::json(
+                        200,
+                        json!({"token": TOKEN, "expires_at": "2099-01-01T00:00:00Z"}),
+                    ),
+                    ("GET", "/repos/octo/demo/pulls/7") => {
+                        MockResponse::json(200, json!({"head": {"sha": HEAD_SHA}}))
+                    }
+                    _ => MockResponse::text(404, "not found"),
+                },
+            );
+        let forge = GitHubForge::new(test_config(&server, pkcs8_pem)).expect("construct forge");
+        let error = forge
+            .fetch_review("octo/demo", 7)
+            .expect_err("missing base field must fail");
+        assert!(error.to_string().contains("解釈できません"));
+
+        assert!(strip_tarball_prefix("/etc/passwd").is_err());
+        assert!(strip_tarball_prefix("../etc/passwd").is_err());
+        assert!(strip_tarball_prefix("prefix/../../evil").is_err());
+        assert!(strip_tarball_prefix("prefix/./file").is_err());
+        assert!(strip_tarball_prefix("prefix\\file").is_err());
+        assert_eq!(
+            strip_tarball_prefix("prefix/src/app.js").expect("safe path"),
+            Some("src/app.js".to_string())
+        );
+        assert_eq!(strip_tarball_prefix("prefix/").expect("prefix dir"), None);
+    }
+
+    #[test]
+    fn parses_rfc3339_timestamps() {
+        assert_eq!(parse_rfc3339_unix("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            parse_rfc3339_unix("2026-12-26T01:02:03Z"),
+            Some(1_798_246_923)
+        );
+        assert_eq!(parse_rfc3339_unix("1970-01-01T09:00:00+09:00"), Some(0));
+        assert_eq!(parse_rfc3339_unix("not-a-timestamp"), None);
+    }
+
+    #[test]
+    fn encodes_path_segments_safely() {
+        assert_eq!(encode_path_segment("main"), "main");
+        assert_eq!(encode_path_segment("release/1.0"), "release%2F1.0");
+        assert_eq!(
+            encode_path_segment("feature/a b~c_d-e.f"),
+            "feature%2Fa%20b~c_d-e.f"
+        );
+        assert_eq!(
+            encode_path_segment("ブランチ"),
+            "%E3%83%96%E3%83%A9%E3%83%B3%E3%83%81"
+        );
+    }
+
+    #[test]
+    fn fetch_sweep_snapshot_fetches_all_sources_with_paging() {
+        let (pkcs8_pem, _) = test_key_pems();
+
+        let mut main_checks_page1 = vec![json!({
+            "name": "ci/build",
+            "status": "completed",
+            "conclusion": "failure",
+        })];
+        for index in 1..100 {
+            main_checks_page1.push(json!({
+                "name": format!("ci/job-{index}"),
+                "status": "completed",
+                "conclusion": "success",
+            }));
+        }
+        let main_checks_page2 = vec![json!({
+            "name": "ci/lint",
+            "status": "in_progress",
+            "conclusion": null,
+        })];
+
+        let pulls_page1 = json!([
+            {
+                "number": 12,
+                "title": "Fix flaky test",
+                "user": null,
+                "updated_at": "2026-12-25T00:00:00Z",
+                "head": {"sha": SWEEP_PR_12_SHA},
+            },
+            {
+                "number": 5,
+                "title": "Add feature",
+                "draft": true,
+                "user": {"login": "alice"},
+                "updated_at": "2026-12-24T12:30:00Z",
+                "head": {"sha": SWEEP_PR_5_SHA},
+            },
+        ]);
+
+        let mut issues_page1 = vec![
+            json!({
+                "number": 500,
+                "title": "Sweep: red main",
+                "body": "<!-- zli-factory-sweep:red-main -->\nmain is red",
+                "state": "open",
+                "user": {"login": "zli-factory[bot]"},
+                "assignees": [{"login": "alice"}, {"login": "bob"}],
+                "created_at": "2026-12-20T00:00:00Z",
+                "updated_at": "2026-12-26T00:00:00Z",
+                "comments": 2,
+            }),
+            json!({
+                "number": 401,
+                "title": "Normal issue",
+                "body": null,
+                "state": "open",
+                "user": {"login": "carol"},
+                "assignees": null,
+                "created_at": "2026-12-19T00:00:00Z",
+                "updated_at": "2026-12-25T00:00:00Z",
+                "comments": 3,
+            }),
+            json!({
+                "number": 77,
+                "title": "A pull request in the issues list",
+                "body": "pr body",
+                "state": "open",
+                "user": {"login": "dave"},
+                "created_at": "2026-12-18T00:00:00Z",
+                "updated_at": "2026-12-24T12:30:00Z",
+                "comments": 0,
+                "pull_request": {"url": "https://api.github.com/repos/octo/demo/pulls/77"},
+            }),
+        ];
+        for index in 0..97 {
+            let number = 600 + index;
+            issues_page1.push(json!({
+                "number": number,
+                "title": format!("Filler {number}"),
+                "body": "filler",
+                "state": "open",
+                "user": {"login": "user"},
+                "assignees": [],
+                "created_at": "2026-12-17T00:00:00Z",
+                "updated_at": "2026-12-17T00:00:00Z",
+                "comments": 0,
+            }));
+        }
+        assert_eq!(issues_page1.len(), 100);
+        let issues_page2 = json!([
+            {
+                "number": 502,
+                "title": "Sweep: stale PR",
+                "body": "<!-- zli-factory-sweep:stale-pr -->\nold",
+                "state": "closed",
+                "assignees": [{"login": "alice"}],
+                "created_at": "2026-12-20T00:00:00Z",
+                "updated_at": "2026-12-24T12:30:00Z",
+                "comments": 0,
+            },
+            {
+                "number": 402,
+                "title": "Closed normal",
+                "body": "closed normal",
+                "state": "closed",
+                "user": {"login": "eve"},
+                "created_at": "2026-12-18T00:00:00Z",
+                "updated_at": "2026-12-25T00:00:00Z",
+                "comments": 1,
+            },
+        ]);
+
+        let server = MockServer::start(move |request| {
+            let method = request.method.as_str();
+            let path = request.path.as_str();
+            match (method, path) {
+                ("POST", "/app/installations/777/access_tokens") => MockResponse::json(
+                    200,
+                    json!({"token": TOKEN, "expires_at": "2099-01-01T00:00:00Z"}),
+                ),
+                ("GET", "/repos/octo/demo") => {
+                    MockResponse::json(200, json!({"default_branch": SWEEP_DEFAULT_BRANCH}))
+                }
+                ("GET", "/repos/octo/demo/commits/release%2F1.0") => {
+                    MockResponse::json(200, json!({"sha": SWEEP_MAIN_SHA}))
+                }
+                ("GET", p)
+                    if p == format!(
+                        "/repos/octo/demo/commits/{SWEEP_MAIN_SHA}/check-runs?per_page=100&page=1"
+                    ) =>
+                {
+                    MockResponse::json(
+                        200,
+                        json!({"total_count": 101, "check_runs": main_checks_page1.clone()}),
+                    )
+                }
+                ("GET", p)
+                    if p == format!(
+                        "/repos/octo/demo/commits/{SWEEP_MAIN_SHA}/check-runs?per_page=100&page=2"
+                    ) =>
+                {
+                    MockResponse::json(
+                        200,
+                        json!({"total_count": 101, "check_runs": main_checks_page2.clone()}),
+                    )
+                }
+                ("GET", p)
+                    if p == format!(
+                        "/repos/octo/demo/commits/{SWEEP_PR_5_SHA}/check-runs?per_page=100&page=1"
+                    ) || p
+                        == format!(
+                            "/repos/octo/demo/commits/{SWEEP_PR_12_SHA}/check-runs?per_page=100&page=1"
+                        ) =>
+                {
+                    MockResponse::json(
+                        200,
+                        json!({
+                            "total_count": 2,
+                            "check_runs": [
+                                {
+                                    "name": "ci/test",
+                                    "status": "completed",
+                                    "conclusion": "success",
+                                },
+                                {
+                                    "name": "zli-factory/review",
+                                    "status": "completed",
+                                    "conclusion": null,
+                                },
+                            ],
+                        }),
+                    )
+                }
+                ("GET", "/repos/octo/demo/pulls?state=open&per_page=100&page=1") => {
+                    MockResponse::json(200, pulls_page1.clone())
+                }
+                (
+                    "GET",
+                    "/repos/octo/demo/issues?state=all&per_page=100&page=1&sort=updated&direction=desc",
+                ) => MockResponse::json(200, Value::Array(issues_page1.clone())),
+                (
+                    "GET",
+                    "/repos/octo/demo/issues?state=all&per_page=100&page=2&sort=updated&direction=desc",
+                ) => MockResponse::json(200, issues_page2.clone()),
+                ("GET", "/repos/octo/demo/issues/500/comments?per_page=100&page=1") => {
+                    MockResponse::json(
+                        200,
+                        json!([
+                            {
+                                "id": 9001,
+                                "user": {"login": "alice"},
+                                "body": "looking",
+                                "created_at": "2026-12-21T00:00:00Z",
+                            },
+                            {
+                                "id": 9002,
+                                "user": null,
+                                "body": null,
+                                "created_at": "2026-12-22T00:00:00Z",
+                            },
+                        ]),
+                    )
+                }
+                _ => MockResponse::text(404, "unexpected request"),
+            }
+        });
+
+        let forge = GitHubForge::new(test_config(&server, pkcs8_pem)).expect("construct forge");
+        let snapshot = forge
+            .fetch_sweep_snapshot("octo/demo")
+            .expect("fetch sweep snapshot");
+
+        assert_eq!(snapshot.repo, "octo/demo");
+        assert_eq!(snapshot.default_branch, SWEEP_DEFAULT_BRANCH);
+        assert_eq!(snapshot.main_sha, SWEEP_MAIN_SHA);
+        assert_eq!(snapshot.main_checks.len(), 101);
+        assert_eq!(
+            snapshot.main_checks[0],
+            SweepCheck {
+                name: "ci/build".to_string(),
+                status: "completed".to_string(),
+                conclusion: Some("failure".to_string()),
+            }
+        );
+        assert_eq!(
+            snapshot.main_checks[100],
+            SweepCheck {
+                name: "ci/lint".to_string(),
+                status: "in_progress".to_string(),
+                conclusion: None,
+            }
+        );
+        assert!(snapshot.main_checks[1..100].iter().all(|check| {
+            check.name.starts_with("ci/job-")
+                && check.status == "completed"
+                && check.conclusion.as_deref() == Some("success")
+        }));
+
+        assert_eq!(snapshot.pull_requests.len(), 2);
+        assert_eq!(
+            snapshot.pull_requests[0],
+            SweepPullRequest {
+                number: 5,
+                title: "Add feature".to_string(),
+                author: "alice".to_string(),
+                draft: true,
+                updated_at: 1_798_115_400,
+                head_sha: SWEEP_PR_5_SHA.to_string(),
+                checks: vec![
+                    SweepCheck {
+                        name: "ci/test".to_string(),
+                        status: "completed".to_string(),
+                        conclusion: Some("success".to_string()),
+                    },
+                    SweepCheck {
+                        name: "zli-factory/review".to_string(),
+                        status: "completed".to_string(),
+                        conclusion: None,
+                    },
+                ],
+            }
+        );
+        assert_eq!(snapshot.pull_requests[1].number, 12);
+        assert_eq!(snapshot.pull_requests[1].title, "Fix flaky test");
+        assert_eq!(snapshot.pull_requests[1].author, "");
+        assert!(!snapshot.pull_requests[1].draft);
+        assert_eq!(snapshot.pull_requests[1].updated_at, 1_798_156_800);
+        assert_eq!(snapshot.pull_requests[1].head_sha, SWEEP_PR_12_SHA);
+        assert_eq!(snapshot.pull_requests[1].checks.len(), 2);
+        assert_eq!(
+            snapshot.pull_requests[1].checks[1],
+            SweepCheck {
+                name: "zli-factory/review".to_string(),
+                status: "completed".to_string(),
+                conclusion: None,
+            }
+        );
+
+        assert_eq!(snapshot.issues.len(), 101);
+        assert!(snapshot.issues.iter().all(|issue| issue.number != 77));
+        let issue = |number: u64| {
+            snapshot
+                .issues
+                .iter()
+                .find(|issue| issue.number == number)
+                .unwrap_or_else(|| panic!("missing issue {number}"))
+        };
+        let sweep_issue = issue(500);
+        assert_eq!(sweep_issue.title, "Sweep: red main");
+        assert_eq!(
+            sweep_issue.body,
+            "<!-- zli-factory-sweep:red-main -->\nmain is red"
+        );
+        assert_eq!(sweep_issue.state, "open");
+        assert_eq!(sweep_issue.author, "zli-factory[bot]");
+        assert_eq!(
+            sweep_issue.assignees,
+            vec!["alice".to_string(), "bob".to_string()]
+        );
+        assert_eq!(sweep_issue.created_at, 1_797_724_800);
+        assert_eq!(sweep_issue.updated_at, 1_798_243_200);
+        assert_eq!(sweep_issue.comments.len(), 2);
+        assert_eq!(
+            sweep_issue.comments[0],
+            SweepIssueComment {
+                id: 9001,
+                author: "alice".to_string(),
+                body: "looking".to_string(),
+                created_at: 1_797_811_200,
+            }
+        );
+        assert_eq!(
+            sweep_issue.comments[1],
+            SweepIssueComment {
+                id: 9002,
+                author: String::new(),
+                body: String::new(),
+                created_at: 1_797_897_600,
+            }
+        );
+
+        let normal_open = issue(401);
+        assert_eq!(normal_open.body, "");
+        assert_eq!(normal_open.author, "carol");
+        assert!(normal_open.assignees.is_empty());
+        assert!(normal_open.comments.is_empty());
+        assert_eq!(normal_open.created_at, 1_797_638_400);
+        assert_eq!(normal_open.updated_at, 1_798_156_800);
+
+        let closed_sweep = issue(502);
+        assert_eq!(closed_sweep.state, "closed");
+        assert_eq!(closed_sweep.author, "");
+        assert_eq!(closed_sweep.assignees, vec!["alice".to_string()]);
+        assert!(closed_sweep.comments.is_empty());
+
+        let closed_normal = issue(402);
+        assert_eq!(closed_normal.state, "closed");
+        assert_eq!(closed_normal.author, "eve");
+        assert!(closed_normal.assignees.is_empty());
+        assert!(closed_normal.comments.is_empty());
+
+        let requests = server.requests();
+        let expected_auth = format!("Bearer {TOKEN}");
+        for request in requests
+            .iter()
+            .filter(|request| request.path != "/app/installations/777/access_tokens")
+        {
+            assert_eq!(
+                request.header("authorization"),
+                Some(expected_auth.as_str())
+            );
+            assert_eq!(
+                request.header("accept"),
+                Some("application/vnd.github+json")
+            );
+            assert_eq!(request.header("x-github-api-version"), Some("2022-11-28"));
+            assert_eq!(
+                request.header("user-agent"),
+                Some("zli-factory-control-plane")
+            );
+        }
+        assert_eq!(
+            server.request_count("POST", "/app/installations/777/access_tokens"),
+            1
+        );
+        assert_eq!(
+            server.request_count("GET", "/repos/octo/demo/commits/release%2F1.0"),
+            1
+        );
+        assert_eq!(
+            server.request_count(
+                "GET",
+                &format!(
+                    "/repos/octo/demo/commits/{SWEEP_MAIN_SHA}/check-runs?per_page=100&page=2"
+                )
+            ),
+            1
+        );
+        assert!(!requests.iter().any(|request| {
+            request
+                .path
+                .contains(&format!("/commits/{SWEEP_MAIN_SHA}/check-runs"))
+                && request.path.ends_with("page=3")
+        }));
+        assert_eq!(
+            server.request_count(
+                "GET",
+                "/repos/octo/demo/pulls?state=open&per_page=100&page=1"
+            ),
+            1
+        );
+        assert!(!requests.iter().any(|request| {
+            request.path.starts_with("/repos/octo/demo/pulls") && request.path.ends_with("page=2")
+        }));
+        assert!(requests.iter().any(|request| {
+            request.path
+                == "/repos/octo/demo/issues?state=all&per_page=100&page=2&sort=updated&direction=desc"
+        }));
+        assert!(!requests.iter().any(|request| {
+            request.path.starts_with("/repos/octo/demo/issues?") && request.path.ends_with("page=3")
+        }));
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| {
+                    request.path.starts_with("/repos/octo/demo/issues/")
+                        && request.path.contains("/comments")
+                })
+                .count(),
+            1
+        );
+        assert_eq!(
+            server.request_count(
+                "GET",
+                "/repos/octo/demo/issues/500/comments?per_page=100&page=1"
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn create_issue_and_comment_issue_use_issue_endpoints_only() {
+        let (pkcs8_pem, _) = test_key_pems();
+        let server =
+            MockServer::start(
+                |request| match (request.method.as_str(), request.path.as_str()) {
+                    ("POST", "/app/installations/777/access_tokens") => MockResponse::json(
+                        200,
+                        json!({"token": TOKEN, "expires_at": "2099-01-01T00:00:00Z"}),
+                    ),
+                    ("POST", "/repos/octo/demo/issues") => {
+                        let body = request.json_body();
+                        if body["title"] == "no-author" {
+                            MockResponse::json(201, json!({"number": 124, "user": null}))
+                        } else {
+                            MockResponse::json(
+                                201,
+                                json!({"number": 123, "user": {"login": "zli-factory[bot]"}}),
+                            )
+                        }
+                    }
+                    ("POST", "/repos/octo/demo/issues/123/comments") => MockResponse::json(
+                        201,
+                        json!({"id": 456, "user": {"login": "zli-factory[bot]"}}),
+                    ),
+                    _ => MockResponse::text(404, "unexpected request"),
+                },
+            );
+        let forge =
+            GitHubForge::new(test_config(&server, pkcs8_pem.clone())).expect("construct forge");
+
+        let created = forge
+            .create_issue(
+                "octo/demo",
+                &NewSweepIssue {
+                    title: "Sweep: red main".to_string(),
+                    body: "details".to_string(),
+                },
+            )
+            .expect("create issue");
+        assert_eq!(
+            created,
+            CreatedSweepIssue {
+                number: 123,
+                author: "zli-factory[bot]".to_string(),
+            }
+        );
+
+        let no_author = forge
+            .create_issue(
+                "octo/demo",
+                &NewSweepIssue {
+                    title: "no-author".to_string(),
+                    body: "body".to_string(),
+                },
+            )
+            .expect("create issue without author");
+        assert_eq!(
+            no_author,
+            CreatedSweepIssue {
+                number: 124,
+                author: String::new(),
+            }
+        );
+
+        let commented = forge
+            .comment_issue("octo/demo", 123, "update body")
+            .expect("comment issue");
+        assert_eq!(
+            commented,
+            CreatedSweepComment {
+                id: 456,
+                author: "zli-factory[bot]".to_string(),
+            }
+        );
+
+        let requests_before_validation = server.requests().len();
+        let valid_issue = NewSweepIssue {
+            title: "title".to_string(),
+            body: "body".to_string(),
+        };
+        let validation_errors: Vec<ForgeError> = vec![
+            forge
+                .create_issue("invalid", &valid_issue)
+                .expect_err("invalid repo"),
+            forge
+                .create_issue("octo/demo/extra", &valid_issue)
+                .expect_err("extra repo segment"),
+            forge
+                .create_issue(
+                    "octo/demo",
+                    &NewSweepIssue {
+                        title: "   ".to_string(),
+                        body: "body".to_string(),
+                    },
+                )
+                .expect_err("empty title"),
+            forge
+                .create_issue(
+                    "octo/demo",
+                    &NewSweepIssue {
+                        title: "a".repeat(257),
+                        body: "body".to_string(),
+                    },
+                )
+                .expect_err("long title"),
+            forge
+                .create_issue(
+                    "octo/demo",
+                    &NewSweepIssue {
+                        title: "title".to_string(),
+                        body: "   ".to_string(),
+                    },
+                )
+                .expect_err("empty body"),
+            forge
+                .comment_issue("invalid", 1, "body")
+                .expect_err("invalid repo"),
+            forge
+                .comment_issue("octo/demo", 0, "body")
+                .expect_err("zero issue number"),
+            forge
+                .comment_issue("octo/demo", 123, "   ")
+                .expect_err("empty comment body"),
+        ];
+        assert_eq!(server.requests().len(), requests_before_validation);
+        for error in &validation_errors {
+            let message = error.to_string();
+            assert!(!message.contains(TOKEN));
+            assert!(!message.contains("PRIVATE KEY"));
+            assert!(!message.contains(&pkcs8_pem));
+        }
+
+        let requests = server.requests();
+        let issue_posts: Vec<&MockRequest> = requests
+            .iter()
+            .filter(|request| request.method == "POST" && request.path == "/repos/octo/demo/issues")
+            .collect();
+        assert_eq!(issue_posts.len(), 2);
+        assert_eq!(
+            issue_posts[0].json_body(),
+            json!({"title": "Sweep: red main", "body": "details"})
+        );
+        assert_eq!(
+            issue_posts[1].json_body(),
+            json!({"title": "no-author", "body": "body"})
+        );
+
+        let comment_posts: Vec<&MockRequest> = requests
+            .iter()
+            .filter(|request| {
+                request.method == "POST" && request.path == "/repos/octo/demo/issues/123/comments"
+            })
+            .collect();
+        assert_eq!(comment_posts.len(), 1);
+        assert_eq!(comment_posts[0].json_body(), json!({"body": "update body"}));
+
+        assert!(
+            requests
+                .iter()
+                .all(|request| !request.path.contains("/pulls/")
+                    && !request.path.contains("/reviews"))
+        );
+        let expected_auth = format!("Bearer {TOKEN}");
+        for request in requests
+            .iter()
+            .filter(|request| request.path != "/app/installations/777/access_tokens")
+        {
+            assert_eq!(
+                request.header("authorization"),
+                Some(expected_auth.as_str())
+            );
+            assert_eq!(
+                request.header("accept"),
+                Some("application/vnd.github+json")
+            );
+            assert_eq!(request.header("x-github-api-version"), Some("2022-11-28"));
+            assert_eq!(
+                request.header("user-agent"),
+                Some("zli-factory-control-plane")
+            );
+        }
+    }
+
+    #[test]
+    fn sweep_errors_do_not_leak_credentials_and_reject_bad_timestamps() {
+        let (pkcs8_pem, _) = test_key_pems();
+        let server =
+            MockServer::start(
+                |request| match (request.method.as_str(), request.path.as_str()) {
+                    ("POST", "/app/installations/777/access_tokens") => MockResponse::json(
+                        200,
+                        json!({
+                            "token": "ghs_sweep_super_secret_token",
+                            "expires_at": "2099-01-01T00:00:00Z",
+                        }),
+                    ),
+                    ("GET", "/repos/octo/demo") => MockResponse::text(
+                        403,
+                        "denied ghs_sweep_super_secret_token -----BEGIN PRIVATE KEY-----",
+                    ),
+                    ("POST", "/repos/octo/demo/issues") => MockResponse::text(
+                        500,
+                        "server error ghs_sweep_super_secret_token -----BEGIN PRIVATE KEY-----",
+                    ),
+                    ("POST", "/repos/octo/demo/issues/5/comments") => MockResponse::text(
+                        403,
+                        "denied ghs_sweep_super_secret_token -----BEGIN PRIVATE KEY-----",
+                    ),
+                    ("GET", "/repos/octo/malformed") => MockResponse::text(
+                        200,
+                        "{\"default_branch\": \"ghs_sweep_super_secret_token",
+                    ),
+                    ("GET", "/repos/octo/timed") => {
+                        MockResponse::json(200, json!({"default_branch": "main"}))
+                    }
+                    ("GET", "/repos/octo/timed/commits/main") => {
+                        MockResponse::json(200, json!({"sha": SWEEP_MAIN_SHA}))
+                    }
+                    ("GET", p)
+                        if p == format!(
+                        "/repos/octo/timed/commits/{SWEEP_MAIN_SHA}/check-runs?per_page=100&page=1"
+                    ) =>
+                    {
+                        MockResponse::json(200, json!({"total_count": 0, "check_runs": []}))
+                    }
+                    ("GET", "/repos/octo/timed/pulls?state=open&per_page=100&page=1") => {
+                        MockResponse::json(
+                            200,
+                            json!([{
+                                "number": 3,
+                                "title": "Bad timestamp",
+                                "user": {"login": "alice"},
+                                "updated_at": "not-a-timestamp",
+                                "head": {"sha": SWEEP_PR_5_SHA},
+                            }]),
+                        )
+                    }
+                    _ => MockResponse::text(404, "not found"),
+                },
+            );
+        let forge =
+            GitHubForge::new(test_config(&server, pkcs8_pem.clone())).expect("construct forge");
+
+        let fetch_error = forge
+            .fetch_sweep_snapshot("octo/demo")
+            .expect_err("403 expected");
+        let issue_error = forge
+            .create_issue(
+                "octo/demo",
+                &NewSweepIssue {
+                    title: "title".to_string(),
+                    body: "body".to_string(),
+                },
+            )
+            .expect_err("500 expected");
+        let comment_error = forge
+            .comment_issue("octo/demo", 5, "body")
+            .expect_err("403 expected");
+        let malformed_error = forge
+            .fetch_sweep_snapshot("octo/malformed")
+            .expect_err("malformed JSON expected");
+        let timestamp_error = forge
+            .fetch_sweep_snapshot("octo/timed")
+            .expect_err("bad timestamp expected");
+
+        assert!(fetch_error.to_string().contains("403"));
+        assert!(issue_error.to_string().contains("500"));
+        assert!(comment_error.to_string().contains("403"));
+        assert!(malformed_error.to_string().contains("解釈できません"));
+        assert!(timestamp_error.to_string().contains("解釈できません"));
+
+        let requests = server.requests();
+        let token_request = requests
+            .iter()
+            .find(|request| request.path == "/app/installations/777/access_tokens")
+            .expect("token request");
+        let jwt = token_request
+            .header("authorization")
+            .expect("jwt header")
+            .strip_prefix("Bearer ")
+            .expect("bearer jwt");
+        assert!(!jwt.is_empty());
+
+        let secret = "ghs_sweep_super_secret_token";
+        for error in [
+            fetch_error,
+            issue_error,
+            comment_error,
+            malformed_error,
+            timestamp_error,
+        ] {
+            let message = error.to_string();
+            assert!(!message.contains(secret));
+            assert!(!message.contains("PRIVATE KEY"));
+            assert!(!message.contains(jwt));
+            assert!(!message.contains(&pkcs8_pem));
+        }
+    }
+}
