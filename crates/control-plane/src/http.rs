@@ -400,7 +400,7 @@ mod tests {
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
     use zli_factory_core::ChangedFile;
-    use zli_factory_worker::TaskFile;
+    use zli_factory_worker::{CiStatus, TaskFile};
 
     fn review() -> ForgeReview {
         ForgeReview {
@@ -423,6 +423,7 @@ mod tests {
                 path: "src/app.js".to_string(),
                 content: b"const ok = true;\n".to_vec(),
             }],
+            ci_status: CiStatus::default(),
         }
     }
 

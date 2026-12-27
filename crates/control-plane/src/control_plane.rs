@@ -483,6 +483,7 @@ impl ControlPlane {
             policy_files: snapshot.policy_files.clone(),
             repo_files: snapshot.repo_files.clone(),
             raw_diff: snapshot.raw_diff.clone(),
+            ci_status: snapshot.ci_status.clone(),
         };
         let (_, files) = build_task_package(input).map_err(map_worker_error)?;
         let mut state = self.state.lock().unwrap();
@@ -494,25 +495,31 @@ impl ControlPlane {
         }) {
             return Ok(task.id.clone());
         }
-        // 新しい head SHA のタスクを作るとき、古い head の queued タスクは破棄する。
-        let stale: Vec<String> = state
+        // 新しい head SHA のタスクを作るとき、古い head のタスクは queued / running を問わず破棄する。
+        // 実行中のワーカーが旧タスクを submit した場合は task が見つからず終了する。
+        let stale: Vec<(String, Option<String>)> = state
             .tasks
             .values()
             .filter(|task| {
                 task.repo == snapshot.repo
                     && task.pull_request == snapshot.pull_request
-                    && task.state == TaskState::Queued
+                    && task.state != TaskState::Posted
                     && task.head_sha != snapshot.head_sha
             })
-            .map(|task| task.id.clone())
+            .map(|task| {
+                (
+                    task.id.clone(),
+                    task.lease.as_ref().map(|lease| lease.worker_id.clone()),
+                )
+            })
             .collect();
         let now = self.now();
-        for task_id in stale {
+        for (task_id, worker_id) in stale {
             state.tasks.remove(&task_id);
             state.audit.push(AuditEvent {
                 at: now,
                 kind: "task_cancelled_stale_head".to_string(),
-                worker_id: None,
+                worker_id,
                 task_id: Some(task_id),
             });
         }
@@ -713,6 +720,19 @@ impl ControlPlane {
             || snapshot.base_sha != base_sha
             || snapshot.merge_base_sha != merge_base_sha
         {
+            // 古い head の結果は投稿できない。再キューで同じ失敗を繰り返さないよう破棄する。
+            let mut state = self.state.lock().unwrap();
+            if let Some(removed) = state.tasks.remove(&request.task_id) {
+                let worker_id = removed.lease.as_ref().map(|lease| lease.worker_id.clone());
+                let now = self.now();
+                state.audit.push(AuditEvent {
+                    at: now,
+                    kind: "task_cancelled_stale_head".to_string(),
+                    worker_id,
+                    task_id: Some(request.task_id.clone()),
+                });
+                self.persist_state(&state)?;
+            }
             return Err(ControlPlaneError::Validation(
                 "pull request snapshot changed".to_string(),
             ));
@@ -1026,7 +1046,7 @@ mod tests {
     use crate::sweep::issue_marker;
     use std::sync::atomic::{AtomicU64, Ordering};
     use zli_factory_core::ChangedFile;
-    use zli_factory_worker::SubmitRequest;
+    use zli_factory_worker::{CiCheck, CiState, CiStatus, SubmitRequest};
 
     struct TestClock(AtomicU64);
 
@@ -1066,6 +1086,10 @@ mod tests {
                 path: "src/app.js".to_string(),
                 content: b"export const ok = true;\n".to_vec(),
             }],
+            ci_status: CiStatus {
+                state: CiState::Success,
+                checks: Vec::new(),
+            },
         }
     }
 
@@ -1767,6 +1791,125 @@ mod tests {
         let report = plane.run_sweep(SWEEP_REPO).unwrap();
         assert_eq!(report.created_issues.len(), 4);
         assert_eq!(forge.created_issues().len(), 4);
+    }
+
+    #[test]
+    fn task_package_includes_ci_status() {
+        let forge = Arc::new(FakeForge::new());
+        let mut snapshot = review(42);
+        snapshot.ci_status = CiStatus {
+            state: CiState::Failure,
+            checks: vec![CiCheck {
+                name: "ci".to_string(),
+                status: "completed".to_string(),
+                conclusion: Some("failure".to_string()),
+            }],
+        };
+        forge.put_review(snapshot);
+        let clock = Arc::new(TestClock::new(1_000));
+        let plane = ControlPlane::with_clock(forge, ControlPlaneConfig::default(), clock);
+        plane
+            .register_worker("alice", "alice-token-123", WorkerLimits::default())
+            .unwrap();
+        plane.enqueue_review("Zli-UoA/zoo2", 42).unwrap();
+        let envelope = plane.next_task("alice-token-123").unwrap().unwrap();
+        let ci_file = envelope
+            .files
+            .iter()
+            .find(|file| file.path == "ci_status.json")
+            .expect("ci_status.json");
+        let ci_json: serde_json::Value = serde_json::from_slice(
+            &base64::engine::general_purpose::STANDARD
+                .decode(ci_file.content_base64.as_bytes())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ci_json["state"], "failure");
+        assert_eq!(ci_json["checks"][0]["name"], "ci");
+        let task_json = envelope
+            .files
+            .iter()
+            .find(|file| file.path == "task.json")
+            .expect("task.json");
+        let task_json: serde_json::Value = serde_json::from_slice(
+            &base64::engine::general_purpose::STANDARD
+                .decode(task_json.content_base64.as_bytes())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(task_json["ci_state"], "failure");
+        let prompt = envelope
+            .files
+            .iter()
+            .find(|file| file.path == "task.md")
+            .expect("task.md");
+        let prompt = String::from_utf8(
+            base64::engine::general_purpose::STANDARD
+                .decode(prompt.content_base64.as_bytes())
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(prompt.contains("ci_status.json"));
+        assert!(prompt.contains("state: failure"));
+    }
+
+    #[test]
+    fn stale_running_task_is_cancelled_when_new_head_is_enqueued() {
+        let (forge, _clock, plane) = setup();
+        let old_task = plane.enqueue_review("Zli-UoA/zoo2", 42).unwrap();
+        let old_envelope = plane.next_task("alice-token-123").unwrap().unwrap();
+        assert_eq!(old_envelope.task_id, old_task);
+
+        let mut updated = review(42);
+        updated.head_sha = "c".repeat(40);
+        forge.replace_review(updated);
+        let new_task = plane.enqueue_review("Zli-UoA/zoo2", 42).unwrap();
+        assert_ne!(new_task, old_task);
+
+        let stale_submit = plane
+            .submit_result(
+                "alice-token-123",
+                submit_request(&old_task, old_envelope.fencing_token, pass_result()),
+            )
+            .unwrap_err();
+        assert!(matches!(stale_submit, ControlPlaneError::NotFound));
+
+        let new_envelope = plane.next_task("alice-token-123").unwrap().unwrap();
+        assert_eq!(new_envelope.task_id, new_task);
+        assert_eq!(new_envelope.head_sha, "c".repeat(40));
+        assert_eq!(
+            plane
+                .audit_events()
+                .iter()
+                .filter(|event| event.kind == "task_cancelled_stale_head")
+                .count(),
+            1
+        );
+        assert!(forge.posts().is_empty());
+    }
+
+    #[test]
+    fn snapshot_change_on_submit_cancels_task_without_requeue() {
+        let (forge, clock, plane) = setup();
+        let task_id = plane.enqueue_review("Zli-UoA/zoo2", 42).unwrap();
+        let envelope = plane.next_task("alice-token-123").unwrap().unwrap();
+        let mut moved = review(42);
+        moved.head_sha = "d".repeat(40);
+        forge.replace_review(moved);
+        let err = plane
+            .submit_result(
+                "alice-token-123",
+                submit_request(&task_id, envelope.fencing_token, pass_result()),
+            )
+            .unwrap_err();
+        assert!(matches!(err, ControlPlaneError::Validation(_)));
+        assert!(forge.posts().is_empty());
+        clock.advance(1_000);
+        assert!(plane.next_task("alice-token-123").unwrap().is_none());
+        assert!(plane
+            .audit_events()
+            .iter()
+            .any(|event| event.kind == "task_cancelled_stale_head"));
     }
 
     #[test]

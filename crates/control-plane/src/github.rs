@@ -18,7 +18,7 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tar::Archive;
 use zli_factory_core::{ChangedFile, MAX_POLICY_FILE_BYTES};
-use zli_factory_worker::TaskFile;
+use zli_factory_worker::{CiCheck, CiState, CiStatus, TaskFile};
 
 const DEFAULT_API_BASE_URL: &str = "https://api.github.com";
 const GITHUB_JSON_ACCEPT: &str = "application/vnd.github+json";
@@ -419,6 +419,16 @@ impl Forge for GitHubForge {
         let tarball_url = format!("{api_base}/repos/{repo}/tarball/{head_sha}");
         let tarball = self.get_bytes(&tarball_url, GITHUB_JSON_ACCEPT, &token)?;
         let repo_files = extract_head_snapshot(&tarball)?;
+        let ci_status = CiStatus::from_checks(
+            self.fetch_check_runs(repo, &head_sha, &token)?
+                .into_iter()
+                .map(|check| CiCheck {
+                    name: check.name,
+                    status: check.status,
+                    conclusion: check.conclusion,
+                })
+                .collect(),
+        );
 
         Ok(ForgeReview {
             repo: repo.to_string(),
@@ -430,6 +440,7 @@ impl Forge for GitHubForge {
             raw_diff,
             policy_files,
             repo_files,
+            ci_status,
         })
     }
 
@@ -1540,6 +1551,22 @@ mod tests {
                     MockResponse::bytes(200, tarball_for_server.clone())
                         .header("Content-Type", "application/gzip")
                 }
+                ("GET", p)
+                    if p == format!(
+                        "/repos/octo/demo/commits/{HEAD_SHA}/check-runs?per_page=100&page=1"
+                    ) =>
+                {
+                    MockResponse::json(
+                        200,
+                        json!({
+                            "total_count": 2,
+                            "check_runs": [
+                                {"name": "ci", "status": "completed", "conclusion": "success"},
+                                {"name": "lint", "status": "in_progress", "conclusion": null}
+                            ]
+                        }),
+                    )
+                }
                 _ => MockResponse::text(404, "unexpected request"),
             }
         });
@@ -1554,6 +1581,9 @@ mod tests {
         assert_eq!(review.head_sha, HEAD_SHA);
         assert_eq!(review.merge_base_sha, MERGE_BASE_SHA);
         assert_eq!(review.raw_diff, RAW_DIFF);
+        assert_eq!(review.ci_status.state, CiState::Pending);
+        assert_eq!(review.ci_status.checks.len(), 2);
+        assert_eq!(review.ci_status.checks[1].name, "lint");
         assert_eq!(review.changed_files.len(), 104);
         assert_eq!(
             review.changed_files[0],

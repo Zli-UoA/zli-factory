@@ -1,3 +1,4 @@
+use crate::ci::CiState;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -14,6 +15,8 @@ pub struct TaskMetadata {
     pub policy_sha: String,
     pub changed_files: Vec<ChangedFile>,
     pub policy_files: Vec<String>,
+    #[serde(default)]
+    pub ci_state: CiState,
     pub diff_truncated: bool,
     pub diff_bytes: usize,
     pub prompt_sha256: String,

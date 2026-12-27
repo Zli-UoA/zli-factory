@@ -1,5 +1,6 @@
 //! ローカル評価・単発 review のタスク契約と結果検証。
 
+pub mod ci;
 pub mod error;
 pub mod fs_safe;
 pub mod protocol;
@@ -10,6 +11,7 @@ pub mod task;
 pub mod task_package;
 pub mod time;
 
+pub use ci::{CiCheck, CiState, CiStatus};
 pub use error::{ErrorKind, Result, WorkerError};
 pub use protocol::{
     ApiError, NextTaskResponse, PostedSummary, SubmitRequest, SubmitResponse, TaskEnvelope,

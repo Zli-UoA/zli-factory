@@ -1,3 +1,4 @@
+use crate::ci::CiStatus;
 use crate::error::{Result, WorkerError};
 use crate::record::TaskMetadata;
 use crate::task_package::render_task_contract_files;
@@ -460,6 +461,7 @@ pub fn create_snapshot(
         &changed_files,
         &policy_files,
         &raw_diff,
+        &CiStatus::unknown(),
     )?;
     for file in task_files {
         fs::write(task_dir.join(&file.path), &file.content)
@@ -564,6 +566,7 @@ mod tests {
             "schema.json",
             "diff.patch",
             "changed_files.json",
+            "ci_status.json",
             "task.json",
             "repo/src/app.js",
             "policy/docs/code-review-policy.md",

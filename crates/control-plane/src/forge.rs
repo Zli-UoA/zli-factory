@@ -2,7 +2,7 @@ use crate::publication::ReviewPublication;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use zli_factory_core::ChangedFile;
-use zli_factory_worker::TaskFile;
+use zli_factory_worker::{CiStatus, TaskFile};
 
 #[derive(Debug, Clone)]
 pub struct ForgeReview {
@@ -15,6 +15,7 @@ pub struct ForgeReview {
     pub raw_diff: Vec<u8>,
     pub policy_files: Vec<TaskFile>,
     pub repo_files: Vec<TaskFile>,
+    pub ci_status: CiStatus,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

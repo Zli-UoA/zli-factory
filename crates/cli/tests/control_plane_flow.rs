@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use zli_factory_control_plane::{ControlPlane, ControlPlaneConfig, FakeForge, ForgeReview};
 use zli_factory_core::ChangedFile;
-use zli_factory_worker::{SubmitResponse, TaskFile, WorkerStatus};
+use zli_factory_worker::{CiStatus, SubmitResponse, TaskFile, WorkerStatus};
 
 const TOKEN: &str = "integration-token-123";
 const REPO: &str = "Zli-UoA/zoo2";
@@ -39,6 +39,7 @@ fn review(pr: u64) -> ForgeReview {
             path: "src/app.js".to_string(),
             content: b"export const ok = true;\n".to_vec(),
         }],
+        ci_status: CiStatus::default(),
     }
 }
 
