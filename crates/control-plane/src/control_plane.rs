@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 use zli_factory_core::validate_review_result;
 use zli_factory_worker::fs_safe::sha256_hex;
 use zli_factory_worker::{
-    build_task_package, SubmitRequest, SubmitResponse, TaskEnvelope, TaskFile, TaskPackageFile,
-    TaskPackageInput, WorkerStatus,
+    build_task_package, CiState, PostedSummary, SubmitRequest, SubmitResponse, TaskEnvelope,
+    TaskFile, TaskPackageFile, TaskPackageInput, WorkerStatus,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -121,11 +121,43 @@ struct Lease {
     expires_at: u64,
 }
 
+/// 投稿済み review の評価・監査用レコード。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewRecord {
+    pub task_id: String,
+    pub repo: String,
+    pub pull_request: u64,
+    pub base_sha: String,
+    pub head_sha: String,
+    pub merge_base_sha: String,
+    pub worker_id: String,
+    pub harness: Option<String>,
+    pub harness_version: Option<String>,
+    pub model: Option<String>,
+    pub prompt_sha256: String,
+    pub schema_sha256: String,
+    pub policy_sha: String,
+    pub ci_state: CiState,
+    pub result_json: String,
+    pub posted: PostedSummary,
+    pub posted_at: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PostedRecord {
     worker_id: String,
     fencing_token: u64,
     response: SubmitResponse,
+    #[serde(default)]
+    result_json: String,
+    #[serde(default)]
+    harness: Option<String>,
+    #[serde(default)]
+    harness_version: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    posted_at: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,6 +168,14 @@ struct TaskRecord {
     base_sha: String,
     head_sha: String,
     merge_base_sha: String,
+    #[serde(default)]
+    prompt_sha256: String,
+    #[serde(default)]
+    schema_sha256: String,
+    #[serde(default)]
+    policy_sha: String,
+    #[serde(default)]
+    ci_state: CiState,
     #[serde(skip)]
     files: Vec<TaskFile>,
     state: TaskState,
@@ -485,7 +525,7 @@ impl ControlPlane {
             raw_diff: snapshot.raw_diff.clone(),
             ci_status: snapshot.ci_status.clone(),
         };
-        let (_, files) = build_task_package(input).map_err(map_worker_error)?;
+        let (metadata, files) = build_task_package(input).map_err(map_worker_error)?;
         let mut state = self.state.lock().unwrap();
         // 同じ PR/head のタスクが同時に作られた場合は既存を返す。
         if let Some(task) = state.tasks.values().find(|task| {
@@ -535,6 +575,10 @@ impl ControlPlane {
             base_sha: snapshot.base_sha,
             head_sha: snapshot.head_sha,
             merge_base_sha: snapshot.merge_base_sha,
+            prompt_sha256: metadata.prompt_sha256,
+            schema_sha256: metadata.schema_sha256,
+            policy_sha: metadata.policy_sha,
+            ci_state: metadata.ci_state,
             files,
             state: TaskState::Queued,
             fence_counter: 0,
@@ -817,6 +861,11 @@ impl ControlPlane {
                     worker_id,
                     fencing_token: request.fencing_token,
                     response: response.clone(),
+                    result_json: request.result_json.clone(),
+                    harness: request.harness.clone(),
+                    harness_version: request.harness_version.clone(),
+                    model: request.model.clone(),
+                    posted_at: now,
                 });
             }
             state.audit.push(AuditEvent {
@@ -990,6 +1039,53 @@ impl ControlPlane {
             }
         }
         Ok(report)
+    }
+
+    /// 投稿済み review の記録を返す。repo / pull_request で絞り込める。
+    pub fn review_records(
+        &self,
+        repo: Option<&str>,
+        pull_request: Option<u64>,
+    ) -> Vec<ReviewRecord> {
+        let state = self.state.lock().unwrap();
+        let mut records: Vec<ReviewRecord> = state
+            .tasks
+            .values()
+            .filter_map(|task| {
+                if repo.is_some_and(|repo| task.repo != repo) {
+                    return None;
+                }
+                if pull_request.is_some_and(|pull_request| task.pull_request != pull_request) {
+                    return None;
+                }
+                let posted = task.posted.as_ref()?;
+                Some(ReviewRecord {
+                    task_id: task.id.clone(),
+                    repo: task.repo.clone(),
+                    pull_request: task.pull_request,
+                    base_sha: task.base_sha.clone(),
+                    head_sha: task.head_sha.clone(),
+                    merge_base_sha: task.merge_base_sha.clone(),
+                    worker_id: posted.worker_id.clone(),
+                    harness: posted.harness.clone(),
+                    harness_version: posted.harness_version.clone(),
+                    model: posted.model.clone(),
+                    prompt_sha256: task.prompt_sha256.clone(),
+                    schema_sha256: task.schema_sha256.clone(),
+                    policy_sha: task.policy_sha.clone(),
+                    ci_state: task.ci_state,
+                    result_json: posted.result_json.clone(),
+                    posted: posted.response.posted.clone(),
+                    posted_at: posted.posted_at,
+                })
+            })
+            .collect();
+        records.sort_by(|a, b| {
+            a.posted_at
+                .cmp(&b.posted_at)
+                .then_with(|| a.task_id.cmp(&b.task_id))
+        });
+        records
     }
 
     pub fn audit_events(&self) -> Vec<AuditEvent> {
@@ -1406,6 +1502,10 @@ mod tests {
         assert!(plane.next_task("alice-token-123").unwrap().is_none());
         let status = plane.worker_status("alice-token-123").unwrap();
         assert_eq!(status.daily_tasks, 1);
+        let records = plane.review_records(None, None);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].harness.as_deref(), Some("opencode"));
+        assert!(records[0].result_json.contains("pass"));
         assert!(plane
             .audit_events()
             .iter()
@@ -1791,6 +1891,54 @@ mod tests {
         let report = plane.run_sweep(SWEEP_REPO).unwrap();
         assert_eq!(report.created_issues.len(), 4);
         assert_eq!(forge.created_issues().len(), 4);
+    }
+
+    #[test]
+    fn review_records_capture_result_agent_and_hashes() {
+        let (forge, _clock, plane) = setup();
+        let task_id = plane.enqueue_review("Zli-UoA/zoo2", 42).unwrap();
+        let envelope = plane.next_task("alice-token-123").unwrap().unwrap();
+        let request = SubmitRequest {
+            task_id: task_id.clone(),
+            fencing_token: envelope.fencing_token,
+            result_json: changes_result(),
+            harness: Some("opencode".to_string()),
+            harness_version: Some("2.5.1".to_string()),
+            model: Some("deepseek-v4.1-flash".to_string()),
+        };
+        let response = plane
+            .submit_result("alice-token-123", request.clone())
+            .unwrap();
+
+        let records = plane.review_records(None, None);
+        assert_eq!(records.len(), 1);
+        let record = &records[0];
+        assert_eq!(record.task_id, task_id);
+        assert_eq!(record.repo, "Zli-UoA/zoo2");
+        assert_eq!(record.pull_request, 42);
+        assert_eq!(record.worker_id, "worker-1");
+        assert_eq!(record.harness.as_deref(), Some("opencode"));
+        assert_eq!(record.harness_version.as_deref(), Some("2.5.1"));
+        assert_eq!(record.model.as_deref(), Some("deepseek-v4.1-flash"));
+        assert!(!record.prompt_sha256.is_empty());
+        assert!(!record.schema_sha256.is_empty());
+        assert_eq!(record.policy_sha, "a".repeat(40));
+        assert_eq!(record.ci_state, CiState::Success);
+        assert!(record.result_json.contains("changes_required"));
+        assert_eq!(record.posted.check_run_id, response.posted.check_run_id);
+        assert_eq!(record.posted_at, 1_000);
+
+        assert_eq!(
+            plane.review_records(Some("Zli-UoA/zoo2"), Some(42)).len(),
+            1
+        );
+        assert!(plane.review_records(Some("Zli-UoA/other"), None).is_empty());
+        assert!(plane.review_records(None, Some(43)).is_empty());
+
+        // 同じ submit の再送は記録を重複させない
+        plane.submit_result("alice-token-123", request).unwrap();
+        assert_eq!(plane.review_records(None, None).len(), 1);
+        assert_eq!(forge.posts().len(), 1);
     }
 
     #[test]

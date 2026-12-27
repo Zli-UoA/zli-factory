@@ -40,7 +40,7 @@ pub struct SubmitRequest {
     pub model: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PostedSummary {
     pub check_name: String,
     pub check_title: String,

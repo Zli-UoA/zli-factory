@@ -13,7 +13,9 @@
 - Phase 1 の最初の垂直スライス（制御盤のタスク API、CLI の login / task next / task wait / task submit / status / pause / resume、lease・上限・再検証・冪等投稿）を実装し、テスト用 Forge と HTTP で確認した
 - 制御盤を SQLite 永続化と standalone サーバーにし、GitHub App アダプター（PR スナップショット取得、check run / `COMMENT` 投稿）、署名検証付き Webhook によるタスク投入、運用者用の worker 登録・review 投入 API を追加した。GitHub アダプターは mock HTTP でテスト済みで、実 GitHub App での接続はこれから
 - 決定的 sweep（red main、止まった PR / CI、更新のない PR、古い未割り当て issue の検出、issue の作成・更新のみ、重複抑止、日次上限、人間のコメント・クローズの尊重、状態の永続化）を実装し、FakeForge と GitHub アダプターの mock HTTP でテストした。制御盤サーバーの定期実行と `POST /api/admin/sweep` から起動できる。実リポジトリでの定期実行はこれから
-- 2 種類以上のハーネス確認、実 GitHub App とテスト用リポジトリでの shadow 運用、評価ラベル付けはこれから
+- review スナップショットに CI 状態を含め、新しい head の投入時と submit 時に古い head のタスクを破棄するよう修正した。制御盤は review 結果・ハーネス / モデル自己申告・タスクのハッシュを保存し、`GET /api/admin/results` で取得できる
+- 実 GitHub App で `Zli-UoA/zli-factory` の PR #2 を zli-factory の review タスクに投入し、OpenCode でレビュー、指摘の修正、再レビューまで dogfooding した。2 種類目ハーネスは #1 で他メンバーに依頼する
+- 2 種類以上のハーネス確認、テスト用リポジトリでの本格 shadow 運用、評価ラベル付けはこれから
 
 ## フェーズ計画
 

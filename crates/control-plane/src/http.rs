@@ -1,7 +1,7 @@
 use crate::control_plane::{ControlPlane, WorkerLimits};
 use crate::error::ControlPlaneError;
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -58,6 +58,14 @@ struct AdminReviewRequest {
 #[derive(Debug, Deserialize)]
 struct AdminSweepRequest {
     repo: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdminResultsQuery {
+    #[serde(default)]
+    repo: Option<String>,
+    #[serde(default)]
+    pull_request: Option<u64>,
 }
 
 fn api_failure(status: StatusCode, code: &str, message: impl Into<String>) -> ApiFailure {
@@ -264,6 +272,20 @@ async fn admin_sweep_handler(
     Ok(Json(report))
 }
 
+async fn admin_results_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<AdminResultsQuery>,
+) -> Result<Json<Vec<crate::control_plane::ReviewRecord>>, ApiFailure> {
+    check_admin_token(&state, &headers)?;
+    let plane = state.plane.clone();
+    let records = run_blocking(move || {
+        Ok::<_, ControlPlaneError>(plane.review_records(query.repo.as_deref(), query.pull_request))
+    })
+    .await?;
+    Ok(Json(records))
+}
+
 async fn github_webhook_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -363,7 +385,8 @@ pub fn router_with_options(plane: Arc<ControlPlane>, options: HttpOptions) -> Ro
         router = router
             .route("/api/admin/workers", post(admin_worker_handler))
             .route("/api/admin/reviews", post(admin_review_handler))
-            .route("/api/admin/sweep", post(admin_sweep_handler));
+            .route("/api/admin/sweep", post(admin_sweep_handler))
+            .route("/api/admin/results", get(admin_results_handler));
     }
     if webhook_enabled {
         router = router.route("/hooks/github", post(github_webhook_handler));
@@ -720,6 +743,91 @@ mod tests {
         assert_eq!(report.created_issues.len(), 1);
         assert_eq!(forge.created_issues().len(), 1);
         assert!(forge.posts().is_empty());
+    }
+
+    #[tokio::test]
+    async fn admin_results_endpoint_returns_recorded_reviews() {
+        let forge = Arc::new(FakeForge::new());
+        forge.put_review(review());
+        let plane = Arc::new(ControlPlane::new(forge, ControlPlaneConfig::default()));
+        plane
+            .register_worker("alice", "alice-token-123", WorkerLimits::default())
+            .unwrap();
+        let task_id = plane.enqueue_review("Zli-UoA/zoo2", 42).unwrap();
+        let app = router_with_options(
+            plane.clone(),
+            HttpOptions {
+                github_webhook_secret: None,
+                admin_token: Some("admin-token-value".to_string()),
+            },
+        );
+        let next = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tasks/next")
+                    .header(header::AUTHORIZATION, "Bearer alice-token-123")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let envelope: zli_factory_worker::NextTaskResponse = response_json(next).await;
+        let task = envelope.task.unwrap();
+        let submit = SubmitRequest {
+            task_id: task_id.clone(),
+            fencing_token: task.fencing_token,
+            result_json: r#"{"verdict":"pass","summary":"ok","findings":[]}"#.to_string(),
+            harness: Some("opencode".to_string()),
+            harness_version: Some("2.5.1".to_string()),
+            model: Some("deepseek-v4.1-flash".to_string()),
+        };
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tasks/submit")
+                    .header(header::AUTHORIZATION, "Bearer alice-token-123")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_vec(&submit).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let denied = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/admin/results?repo=Zli-UoA%2Fzoo2&pull_request=42")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+
+        let results = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/admin/results?repo=Zli-UoA%2Fzoo2&pull_request=42")
+                    .header(header::AUTHORIZATION, "Bearer admin-token-value")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(results.status(), StatusCode::OK);
+        let records: Vec<crate::control_plane::ReviewRecord> = response_json(results).await;
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].task_id, task_id);
+        assert_eq!(records[0].harness.as_deref(), Some("opencode"));
+        assert_eq!(records[0].model.as_deref(), Some("deepseek-v4.1-flash"));
+        assert!(records[0].result_json.contains("\"pass\""));
     }
 
     struct BlockingForge;
