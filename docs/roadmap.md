@@ -1,7 +1,7 @@
 # zli-factory ロードマップ
 
 日付: 2026-12-28
-状態: zli-factory 自身の自律開発に向けて Phase 2 の自律レーンを先行実装中（2026-12-28）
+状態: Phase 2 自律レーン MVP を実装し、zli-factory 自身で dogfooding 中（2026-12-28）
 
 何を作るかは [product.md](product.md)、評価の考え方は [eval/README.md](../eval/README.md) を参照。
 
@@ -16,6 +16,7 @@
 - review スナップショットに CI 状態を含め、新しい head の投入時と submit 時に古い head のタスクを破棄するよう修正した。制御盤は review 結果・ハーネス / モデル自己申告・タスクのハッシュを保存し、`GET /api/admin/results` で取得できる
 - 実 GitHub App で `Zli-UoA/zli-factory` の PR #2 を zli-factory の review タスクに投入し、OpenCode でレビュー、指摘の修正、再レビューまで dogfooding した。2 種類目ハーネスは #1 で他メンバーに依頼する
 - **2026-12-28 の決定**: zli-factory 自身の自律開発を優先するため、Phase 1 の shadow 評価・2 人目メンバー確認と並行して Phase 2 の build / fix・独立レビュー・auto-merge を前倒しする。理由は、オーナーが zli-factory リポジトリでの自動マージを許可し、zli-factory で zli-factory の開発を進める方針にしたため。影響として、Phase 1 の zoo2 shadow と評価の exit criteria は引き続き残るが、zli-factory 自身の自律レーン実装をブロックしない。ポリシー・ゲート・保護パスの変更は引き続き自動マージせず人間の領域に残す
+- Phase 2 自律レーンの MVP（Issue の `plan: approved` / 運用者 API からの build タスク投入、事前ゲート、GitHub App による draft PR 作成、別 worker owner の独立レビュー、base ポリシーと必須チェックに基づく auto-merge 判定・squash merge、管理 API と定期判定）を実装し、zli-factory 自身の `.agents/factory.json` と CI を追加した。zli-factory 自身のドキュメント更新を build タスクとして実行し、独立レビューと auto-merge までを dogfooding する
 - 2 種類以上のハーネス確認、テスト用リポジトリでの本格 shadow 運用、評価ラベル付けはこれから
 
 ## フェーズ計画
