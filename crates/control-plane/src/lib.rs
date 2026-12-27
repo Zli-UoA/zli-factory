@@ -13,7 +13,8 @@ mod sweep;
 
 pub use clock::{Clock, SystemClock};
 pub use control_plane::{
-    AuditEvent, ControlPlane, ControlPlaneConfig, SweepConfig, SweepReport, WorkerLimits,
+    AuditEvent, ControlPlane, ControlPlaneConfig, ReviewRecord, SweepConfig, SweepReport,
+    WorkerLimits,
 };
 pub use error::ControlPlaneError;
 pub use fake::{FakeCreatedIssue, FakeForge, FakeIssueComment};
