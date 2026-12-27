@@ -55,7 +55,7 @@ impl CiStatus {
     pub fn from_checks(checks: Vec<CiCheck>) -> Self {
         let state = if checks.is_empty() {
             CiState::None
-        } else if checks.iter().any(|check| check_failed(check)) {
+        } else if checks.iter().any(check_failed) {
             CiState::Failure
         } else if checks.iter().any(|check| check.status != "completed") {
             CiState::Pending

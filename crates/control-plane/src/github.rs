@@ -18,7 +18,7 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tar::Archive;
 use zli_factory_core::{ChangedFile, MAX_POLICY_FILE_BYTES};
-use zli_factory_worker::{CiCheck, CiState, CiStatus, TaskFile};
+use zli_factory_worker::{CiCheck, CiStatus, TaskFile};
 
 const DEFAULT_API_BASE_URL: &str = "https://api.github.com";
 const GITHUB_JSON_ACCEPT: &str = "application/vnd.github+json";
@@ -1155,6 +1155,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, OnceLock};
     use zli_factory_core::{Finding, ReviewResult, Severity, Verdict};
+    use zli_factory_worker::CiState;
 
     const APP_ID: u64 = 4242;
     const INSTALLATION_ID: u64 = 777;
