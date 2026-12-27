@@ -1,0 +1,1792 @@
+use crate::clock::{Clock, SystemClock};
+use crate::error::ControlPlaneError;
+use crate::forge::{Forge, NewSweepIssue, SweepIssue};
+use crate::publication::build_publication;
+use crate::store::Persistence;
+use crate::sweep::{body_has_marker, detect_problems};
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use zli_factory_core::validate_review_result;
+use zli_factory_worker::fs_safe::sha256_hex;
+use zli_factory_worker::{
+    build_task_package, SubmitRequest, SubmitResponse, TaskEnvelope, TaskFile, TaskPackageFile,
+    TaskPackageInput, WorkerStatus,
+};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerLimits {
+    pub max_concurrent: u32,
+    pub max_tasks_per_day: u32,
+}
+
+impl Default for WorkerLimits {
+    fn default() -> Self {
+        Self {
+            max_concurrent: 1,
+            max_tasks_per_day: 5,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SweepConfig {
+    /// CI が失敗または未完了のままこの秒数更新がない PR を止まった PR とみなす。
+    pub stalled_pr_secs: u64,
+    /// この秒数更新がない PR を更新のない PR とみなす。
+    pub stale_pr_secs: u64,
+    /// この秒数未割り当てのままの open issue を古い未割り当て issue とみなす。
+    pub old_unassigned_issue_secs: u64,
+    /// 1 リポジトリ・1 日あたりに新規作成する issue の上限。
+    pub max_new_issues_per_day: u32,
+    /// 1 リポジトリ・1 日あたりに投稿する更新コメントの上限。
+    pub max_update_comments_per_day: u32,
+}
+
+impl Default for SweepConfig {
+    fn default() -> Self {
+        Self {
+            stalled_pr_secs: 24 * 3600,
+            stale_pr_secs: 7 * 24 * 3600,
+            old_unassigned_issue_secs: 14 * 24 * 3600,
+            max_new_issues_per_day: 5,
+            max_update_comments_per_day: 10,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ControlPlaneConfig {
+    pub task_timeout_secs: u64,
+    pub shadow: bool,
+    pub sweep: SweepConfig,
+}
+
+impl Default for ControlPlaneConfig {
+    fn default() -> Self {
+        Self {
+            task_timeout_secs: 3600,
+            shadow: true,
+            sweep: SweepConfig::default(),
+        }
+    }
+}
+
+/// スイープ 1 回分の結果。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SweepReport {
+    pub repo: String,
+    /// 今回検出した問題の problem key（決定的な順序）。
+    pub detected: Vec<String>,
+    /// 新規作成した issue 番号。
+    pub created_issues: Vec<u64>,
+    /// 更新コメントを追加した issue 番号。
+    pub updated_issues: Vec<u64>,
+    /// 日次上限に達して見送った problem key。
+    pub deferred: Vec<String>,
+    /// 人間のコメント・クローズなどを尊重して操作しなかった problem key。
+    pub suppressed: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditEvent {
+    pub at: u64,
+    pub kind: String,
+    pub worker_id: Option<String>,
+    pub task_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TaskState {
+    Queued,
+    Running,
+    Posted,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WorkerRecord {
+    name: String,
+    paused: bool,
+    limits: WorkerLimits,
+    daily_day: Option<u64>,
+    daily_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Lease {
+    worker_id: String,
+    fencing_token: u64,
+    expires_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PostedRecord {
+    worker_id: String,
+    fencing_token: u64,
+    response: SubmitResponse,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TaskRecord {
+    id: String,
+    repo: String,
+    pull_request: u64,
+    base_sha: String,
+    head_sha: String,
+    merge_base_sha: String,
+    #[serde(skip)]
+    files: Vec<TaskFile>,
+    state: TaskState,
+    fence_counter: u64,
+    lease: Option<Lease>,
+    posted: Option<PostedRecord>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct SweepProblemState {
+    /// この problem key に対して作成済みの issue。クローズ後も重複作成しない。
+    issue_number: Option<u64>,
+    /// 制御盤自身が投稿したコメントの ID。スナップショットにこれ以外のコメントがあれば人間の関与とみなす。
+    #[serde(default)]
+    comment_ids: BTreeSet<u64>,
+    /// 最後に issue を作成または更新コメントした日（Unix 秒 / 86_400）。
+    last_touched_day: Option<u64>,
+    /// 人間がクローズした、またはクローズ済みの issue を観測した。
+    #[serde(default)]
+    dismissed: bool,
+    /// 人間がコメントした。以後の自動更新を止める。
+    #[serde(default)]
+    human_responded: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct SweepRepoState {
+    day: Option<u64>,
+    created_today: u32,
+    updated_today: u32,
+    #[serde(default)]
+    problems: HashMap<String, SweepProblemState>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct State {
+    workers: HashMap<String, WorkerRecord>,
+    token_index: HashMap<String, String>,
+    tasks: HashMap<String, TaskRecord>,
+    queue: VecDeque<String>,
+    next_worker: u64,
+    next_task: u64,
+    audit: Vec<AuditEvent>,
+    #[serde(default)]
+    sweep: HashMap<String, SweepRepoState>,
+}
+
+pub struct ControlPlane {
+    state: Mutex<State>,
+    forge: Arc<dyn Forge>,
+    clock: Arc<dyn Clock>,
+    config: ControlPlaneConfig,
+    persistence: Option<Arc<dyn Persistence>>,
+    sweep_lock: Mutex<()>,
+}
+
+impl ControlPlane {
+    pub fn new(forge: Arc<dyn Forge>, config: ControlPlaneConfig) -> Self {
+        Self::with_clock(forge, config, Arc::new(SystemClock))
+    }
+
+    pub fn with_clock(
+        forge: Arc<dyn Forge>,
+        config: ControlPlaneConfig,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            state: Mutex::new(State::default()),
+            forge,
+            clock,
+            config,
+            persistence: None,
+            sweep_lock: Mutex::new(()),
+        }
+    }
+
+    pub fn with_persistence(
+        forge: Arc<dyn Forge>,
+        config: ControlPlaneConfig,
+        clock: Arc<dyn Clock>,
+        persistence: Arc<dyn Persistence>,
+    ) -> Result<Self, ControlPlaneError> {
+        let state = match persistence.load_state()? {
+            Some(raw) => {
+                let mut state: State = serde_json::from_str(&raw).map_err(|_| {
+                    ControlPlaneError::Internal("stored control-plane state is invalid".to_string())
+                })?;
+                for task in state.tasks.values_mut() {
+                    task.files = persistence.load_task_files(&task.id)?;
+                }
+                state
+            }
+            None => State::default(),
+        };
+        Ok(Self {
+            state: Mutex::new(state),
+            forge,
+            clock,
+            config,
+            persistence: Some(persistence),
+            sweep_lock: Mutex::new(()),
+        })
+    }
+
+    fn persist_state(&self, state: &State) -> Result<(), ControlPlaneError> {
+        if let Some(persistence) = &self.persistence {
+            let json = serde_json::to_string(state).map_err(|_| {
+                ControlPlaneError::Internal("cannot serialize control-plane state".to_string())
+            })?;
+            persistence.save_state(&json)?;
+        }
+        Ok(())
+    }
+
+    fn now(&self) -> u64 {
+        self.clock.now_epoch_secs()
+    }
+
+    fn auth_locked(state: &State, token: &str) -> Result<String, ControlPlaneError> {
+        if token.is_empty() {
+            return Err(ControlPlaneError::Unauthorized);
+        }
+        let hash = sha256_hex(token.as_bytes());
+        state
+            .token_index
+            .get(&hash)
+            .cloned()
+            .ok_or(ControlPlaneError::Unauthorized)
+    }
+
+    fn refresh_daily(worker: &mut WorkerRecord, now: u64) {
+        let day = now / 86_400;
+        if worker.daily_day != Some(day) {
+            worker.daily_day = Some(day);
+            worker.daily_count = 0;
+        }
+    }
+
+    fn active_tasks(state: &State, worker_id: &str) -> u32 {
+        state
+            .tasks
+            .values()
+            .filter(|task| {
+                task.state == TaskState::Running
+                    && task
+                        .lease
+                        .as_ref()
+                        .is_some_and(|lease| lease.worker_id == worker_id)
+            })
+            .count() as u32
+    }
+
+    fn expire_leases_locked(state: &mut State, now: u64) {
+        let expired: Vec<(String, Option<String>)> = state
+            .tasks
+            .values()
+            .filter_map(|task| {
+                if task.state == TaskState::Running
+                    && task
+                        .lease
+                        .as_ref()
+                        .is_some_and(|lease| lease.expires_at <= now)
+                {
+                    Some((
+                        task.id.clone(),
+                        task.lease.as_ref().map(|lease| lease.worker_id.clone()),
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (task_id, worker_id) in expired {
+            if let Some(task) = state.tasks.get_mut(&task_id) {
+                task.state = TaskState::Queued;
+                task.lease = None;
+            }
+            state.queue.push_back(task_id.clone());
+            state.audit.push(AuditEvent {
+                at: now,
+                kind: "lease_expired".to_string(),
+                worker_id,
+                task_id: Some(task_id),
+            });
+        }
+    }
+
+    pub fn register_worker(
+        &self,
+        name: &str,
+        token: &str,
+        limits: WorkerLimits,
+    ) -> Result<String, ControlPlaneError> {
+        let name = name.trim();
+        if name.is_empty()
+            || name.len() > 128
+            || name.chars().any(|ch| ch.is_control())
+            || token.len() < 8
+            || token.chars().any(|ch| ch.is_control())
+        {
+            return Err(ControlPlaneError::InvalidRequest(
+                "invalid worker registration".to_string(),
+            ));
+        }
+        let token_hash = sha256_hex(token.as_bytes());
+        let mut state = self.state.lock().unwrap();
+        if state.token_index.contains_key(&token_hash) {
+            return Err(ControlPlaneError::InvalidRequest(
+                "worker token already registered".to_string(),
+            ));
+        }
+        state.next_worker += 1;
+        let worker_id = format!("worker-{}", state.next_worker);
+        let worker = WorkerRecord {
+            name: name.to_string(),
+            paused: false,
+            limits,
+            daily_day: None,
+            daily_count: 0,
+        };
+        state.workers.insert(worker_id.clone(), worker);
+        state.token_index.insert(token_hash, worker_id.clone());
+        let now = self.now();
+        state.audit.push(AuditEvent {
+            at: now,
+            kind: "worker_registered".to_string(),
+            worker_id: Some(worker_id.clone()),
+            task_id: None,
+        });
+        self.persist_state(&state)?;
+        Ok(worker_id)
+    }
+
+    pub fn authenticate(&self, token: &str) -> Result<String, ControlPlaneError> {
+        let state = self.state.lock().unwrap();
+        Self::auth_locked(&state, token)
+    }
+
+    fn status_locked(
+        state: &mut State,
+        worker_id: &str,
+        now: u64,
+    ) -> Result<WorkerStatus, ControlPlaneError> {
+        Self::expire_leases_locked(state, now);
+        let worker = state
+            .workers
+            .get_mut(worker_id)
+            .ok_or(ControlPlaneError::Unauthorized)?;
+        Self::refresh_daily(worker, now);
+        let limits = worker.limits.clone();
+        let paused = worker.paused;
+        let name = worker.name.clone();
+        let daily_count = worker.daily_count;
+        let active_tasks = Self::active_tasks(state, worker_id);
+        let queued_tasks = state
+            .tasks
+            .values()
+            .filter(|task| task.state == TaskState::Queued)
+            .count();
+        Ok(WorkerStatus {
+            worker_id: worker_id.to_string(),
+            name,
+            paused,
+            active_tasks,
+            daily_tasks: daily_count,
+            max_concurrent: limits.max_concurrent,
+            max_tasks_per_day: limits.max_tasks_per_day,
+            queued_tasks,
+        })
+    }
+
+    pub fn worker_status(&self, token: &str) -> Result<WorkerStatus, ControlPlaneError> {
+        let mut state = self.state.lock().unwrap();
+        let worker_id = Self::auth_locked(&state, token)?;
+        let now = self.now();
+        let status = Self::status_locked(&mut state, &worker_id, now)?;
+        self.persist_state(&state)?;
+        Ok(status)
+    }
+
+    fn set_paused(&self, token: &str, paused: bool) -> Result<WorkerStatus, ControlPlaneError> {
+        let mut state = self.state.lock().unwrap();
+        let worker_id = Self::auth_locked(&state, token)?;
+        let now = self.now();
+        let was_paused = {
+            let worker = state
+                .workers
+                .get_mut(&worker_id)
+                .ok_or(ControlPlaneError::Unauthorized)?;
+            let old = worker.paused;
+            worker.paused = paused;
+            old
+        };
+        if was_paused != paused {
+            state.audit.push(AuditEvent {
+                at: now,
+                kind: if paused { "paused" } else { "resumed" }.to_string(),
+                worker_id: Some(worker_id.clone()),
+                task_id: None,
+            });
+        }
+        let status = Self::status_locked(&mut state, &worker_id, now)?;
+        self.persist_state(&state)?;
+        Ok(status)
+    }
+
+    pub fn pause(&self, token: &str) -> Result<WorkerStatus, ControlPlaneError> {
+        self.set_paused(token, true)
+    }
+
+    pub fn resume(&self, token: &str) -> Result<WorkerStatus, ControlPlaneError> {
+        self.set_paused(token, false)
+    }
+
+    pub fn enqueue_review(
+        &self,
+        repo: &str,
+        pull_request: u64,
+    ) -> Result<String, ControlPlaneError> {
+        if repo.trim().is_empty() || pull_request == 0 {
+            return Err(ControlPlaneError::InvalidRequest(
+                "invalid pull request".to_string(),
+            ));
+        }
+        let snapshot = self
+            .forge
+            .fetch_review(repo, pull_request)
+            .map_err(|err| ControlPlaneError::Forge(err.to_string()))?;
+        {
+            let state = self.state.lock().unwrap();
+            if let Some(task) = state.tasks.values().find(|task| {
+                task.repo == snapshot.repo
+                    && task.pull_request == snapshot.pull_request
+                    && task.head_sha == snapshot.head_sha
+            }) {
+                return Ok(task.id.clone());
+            }
+        }
+        let input = TaskPackageInput {
+            repo: snapshot.repo.clone(),
+            base_sha: snapshot.base_sha.clone(),
+            head_sha: snapshot.head_sha.clone(),
+            merge_base_sha: snapshot.merge_base_sha.clone(),
+            changed_files: snapshot.changed_files.clone(),
+            policy_files: snapshot.policy_files.clone(),
+            repo_files: snapshot.repo_files.clone(),
+            raw_diff: snapshot.raw_diff.clone(),
+        };
+        let (_, files) = build_task_package(input).map_err(map_worker_error)?;
+        let mut state = self.state.lock().unwrap();
+        // 同じ PR/head のタスクが同時に作られた場合は既存を返す。
+        if let Some(task) = state.tasks.values().find(|task| {
+            task.repo == snapshot.repo
+                && task.pull_request == snapshot.pull_request
+                && task.head_sha == snapshot.head_sha
+        }) {
+            return Ok(task.id.clone());
+        }
+        // 新しい head SHA のタスクを作るとき、古い head の queued タスクは破棄する。
+        let stale: Vec<String> = state
+            .tasks
+            .values()
+            .filter(|task| {
+                task.repo == snapshot.repo
+                    && task.pull_request == snapshot.pull_request
+                    && task.state == TaskState::Queued
+                    && task.head_sha != snapshot.head_sha
+            })
+            .map(|task| task.id.clone())
+            .collect();
+        let now = self.now();
+        for task_id in stale {
+            state.tasks.remove(&task_id);
+            state.audit.push(AuditEvent {
+                at: now,
+                kind: "task_cancelled_stale_head".to_string(),
+                worker_id: None,
+                task_id: Some(task_id),
+            });
+        }
+        state.next_task += 1;
+        let task_id = format!("task-{:06}", state.next_task);
+        if let Some(persistence) = &self.persistence {
+            persistence.save_task_files(&task_id, &files)?;
+        }
+        let task = TaskRecord {
+            id: task_id.clone(),
+            repo: snapshot.repo,
+            pull_request: snapshot.pull_request,
+            base_sha: snapshot.base_sha,
+            head_sha: snapshot.head_sha,
+            merge_base_sha: snapshot.merge_base_sha,
+            files,
+            state: TaskState::Queued,
+            fence_counter: 0,
+            lease: None,
+            posted: None,
+        };
+        state.tasks.insert(task_id.clone(), task);
+        state.queue.push_back(task_id.clone());
+        let now = self.now();
+        state.audit.push(AuditEvent {
+            at: now,
+            kind: "task_queued".to_string(),
+            worker_id: None,
+            task_id: Some(task_id.clone()),
+        });
+        self.persist_state(&state)?;
+        Ok(task_id)
+    }
+
+    /// webhook の再送などで同じ PR/head が再度来た場合は既存タスクを返す。
+    pub fn enqueue_review_idempotent(
+        &self,
+        repo: &str,
+        pull_request: u64,
+    ) -> Result<String, ControlPlaneError> {
+        self.enqueue_review(repo, pull_request)
+    }
+
+    pub fn next_task(&self, token: &str) -> Result<Option<TaskEnvelope>, ControlPlaneError> {
+        let mut state = self.state.lock().unwrap();
+        let worker_id = Self::auth_locked(&state, token)?;
+        let now = self.now();
+        Self::expire_leases_locked(&mut state, now);
+        self.persist_state(&state)?;
+        {
+            let worker = state
+                .workers
+                .get_mut(&worker_id)
+                .ok_or(ControlPlaneError::Unauthorized)?;
+            if worker.paused {
+                return Ok(None);
+            }
+            Self::refresh_daily(worker, now);
+        }
+        let limits = state.workers.get(&worker_id).unwrap().limits.clone();
+        if limits.max_concurrent == 0 || limits.max_tasks_per_day == 0 {
+            self.persist_state(&state)?;
+            return Ok(None);
+        }
+        let active = Self::active_tasks(&state, &worker_id);
+        let daily = state.workers.get(&worker_id).unwrap().daily_count;
+        if active >= limits.max_concurrent || daily >= limits.max_tasks_per_day {
+            self.persist_state(&state)?;
+            return Ok(None);
+        }
+
+        let task_id = loop {
+            match state.queue.pop_front() {
+                Some(id)
+                    if state
+                        .tasks
+                        .get(&id)
+                        .is_some_and(|task| task.state == TaskState::Queued) =>
+                {
+                    break id;
+                }
+                Some(_) => continue,
+                None => {
+                    self.persist_state(&state)?;
+                    return Ok(None);
+                }
+            }
+        };
+        let worker_id_for_lease = worker_id.clone();
+        let (envelope, audit_worker) = {
+            let task = state.tasks.get_mut(&task_id).unwrap();
+            task.fence_counter += 1;
+            let fencing_token = task.fence_counter;
+            let expires_at = now.saturating_add(self.config.task_timeout_secs);
+            task.state = TaskState::Running;
+            task.lease = Some(Lease {
+                worker_id: worker_id_for_lease.clone(),
+                fencing_token,
+                expires_at,
+            });
+            let envelope = TaskEnvelope {
+                task_id: task.id.clone(),
+                task_kind: "review".to_string(),
+                repo: task.repo.clone(),
+                pull_request: task.pull_request,
+                base_sha: task.base_sha.clone(),
+                head_sha: task.head_sha.clone(),
+                merge_base_sha: task.merge_base_sha.clone(),
+                fencing_token,
+                lease_expires_at: expires_at,
+                files: task
+                    .files
+                    .iter()
+                    .map(|file| TaskPackageFile {
+                        path: file.path.clone(),
+                        content_base64: base64::engine::general_purpose::STANDARD
+                            .encode(&file.content),
+                    })
+                    .collect(),
+            };
+            (envelope, task_id.clone())
+        };
+        state.workers.get_mut(&worker_id).unwrap().daily_count += 1;
+        state.audit.push(AuditEvent {
+            at: now,
+            kind: "task_claimed".to_string(),
+            worker_id: Some(worker_id),
+            task_id: Some(audit_worker),
+        });
+        self.persist_state(&state)?;
+        Ok(Some(envelope))
+    }
+
+    pub fn submit_result(
+        &self,
+        token: &str,
+        request: SubmitRequest,
+    ) -> Result<SubmitResponse, ControlPlaneError> {
+        validate_agent_field("harness", request.harness.as_deref())?;
+        validate_agent_field("harness_version", request.harness_version.as_deref())?;
+        validate_agent_field("model", request.model.as_deref())?;
+
+        let now = self.now();
+        let (repo, pull_request, head_sha, base_sha, merge_base_sha, expected_worker) = {
+            let mut state = self.state.lock().unwrap();
+            let worker_id = Self::auth_locked(&state, token)?;
+            let task = state
+                .tasks
+                .get(&request.task_id)
+                .ok_or(ControlPlaneError::NotFound)?;
+            if task.state == TaskState::Posted {
+                if let Some(posted) = &task.posted {
+                    if posted.worker_id == worker_id
+                        && posted.fencing_token == request.fencing_token
+                    {
+                        return Ok(posted.response.clone());
+                    }
+                }
+                return Err(ControlPlaneError::LeaseConflict);
+            }
+            Self::expire_leases_locked(&mut state, now);
+            self.persist_state(&state)?;
+            let task = state
+                .tasks
+                .get(&request.task_id)
+                .ok_or(ControlPlaneError::NotFound)?;
+            if task.state != TaskState::Running {
+                return Err(ControlPlaneError::LeaseExpired);
+            }
+            let lease = task
+                .lease
+                .as_ref()
+                .ok_or(ControlPlaneError::LeaseConflict)?;
+            if lease.worker_id != worker_id {
+                return Err(ControlPlaneError::LeaseConflict);
+            }
+            if lease.fencing_token != request.fencing_token {
+                return Err(ControlPlaneError::LeaseConflict);
+            }
+            if lease.expires_at <= now {
+                return Err(ControlPlaneError::LeaseExpired);
+            }
+            (
+                task.repo.clone(),
+                task.pull_request,
+                task.head_sha.clone(),
+                task.base_sha.clone(),
+                task.merge_base_sha.clone(),
+                worker_id,
+            )
+        };
+
+        let snapshot = self
+            .forge
+            .fetch_review(&repo, pull_request)
+            .map_err(|err| ControlPlaneError::Forge(err.to_string()))?;
+        if snapshot.head_sha != head_sha
+            || snapshot.base_sha != base_sha
+            || snapshot.merge_base_sha != merge_base_sha
+        {
+            return Err(ControlPlaneError::Validation(
+                "pull request snapshot changed".to_string(),
+            ));
+        }
+        let changed_paths: BTreeSet<String> = snapshot
+            .changed_files
+            .iter()
+            .flat_map(|file| std::iter::once(file.path.clone()).chain(file.old_path.clone()))
+            .collect();
+        let validation =
+            validate_review_result(request.result_json.as_bytes(), &changed_paths, &[]);
+        if !validation.ok {
+            return Err(ControlPlaneError::Validation(validation.errors.join("; ")));
+        }
+        let result = validation
+            .result
+            .ok_or_else(|| ControlPlaneError::Internal("validated result missing".to_string()))?;
+
+        let mut state = self.state.lock().unwrap();
+        let now = self.now();
+        let worker_id = Self::auth_locked(&state, token)?;
+        if worker_id != expected_worker {
+            return Err(ControlPlaneError::Unauthorized);
+        }
+        Self::expire_leases_locked(&mut state, now);
+        self.persist_state(&state)?;
+        let response = {
+            let task = state
+                .tasks
+                .get(&request.task_id)
+                .ok_or(ControlPlaneError::NotFound)?;
+            if task.state == TaskState::Posted {
+                if let Some(posted) = &task.posted {
+                    if posted.worker_id == worker_id
+                        && posted.fencing_token == request.fencing_token
+                    {
+                        return Ok(posted.response.clone());
+                    }
+                }
+                return Err(ControlPlaneError::LeaseConflict);
+            }
+            if task.state != TaskState::Running {
+                return Err(ControlPlaneError::LeaseExpired);
+            }
+            let lease = task
+                .lease
+                .as_ref()
+                .ok_or(ControlPlaneError::LeaseConflict)?;
+            if lease.worker_id != worker_id || lease.fencing_token != request.fencing_token {
+                return Err(ControlPlaneError::LeaseConflict);
+            }
+            if lease.expires_at <= now {
+                return Err(ControlPlaneError::LeaseExpired);
+            }
+
+            let publication = build_publication(&result, self.config.shadow);
+            let posted = self
+                .forge
+                .post_review(&task.repo, task.pull_request, &task.head_sha, &publication)
+                .map_err(|err| ControlPlaneError::Forge(err.to_string()))?;
+            let check_title = publication.check_title.clone();
+            let check_name = publication.check_name.clone();
+            let check_conclusion = publication.check_conclusion.clone();
+            let comment_posted = posted.comment_id.is_some();
+            let response = SubmitResponse {
+                task_id: task.id.clone(),
+                verdict: result.verdict.as_str().to_string(),
+                posted: zli_factory_worker::PostedSummary {
+                    check_name,
+                    check_title,
+                    check_conclusion,
+                    check_run_id: posted.check_run_id.clone(),
+                    comment_id: posted.comment_id.clone(),
+                    comment_posted,
+                },
+            };
+            let task_id = task.id.clone();
+            if let Some(task) = state.tasks.get_mut(&task_id) {
+                task.state = TaskState::Posted;
+                task.lease = None;
+                task.posted = Some(PostedRecord {
+                    worker_id,
+                    fencing_token: request.fencing_token,
+                    response: response.clone(),
+                });
+            }
+            state.audit.push(AuditEvent {
+                at: now,
+                kind: "task_posted".to_string(),
+                worker_id: Some(expected_worker),
+                task_id: Some(task_id),
+            });
+            response
+        };
+        self.persist_state(&state)?;
+        Ok(response)
+    }
+
+    /// LLM を使わない決定的なスイープを 1 回実行する。
+    ///
+    /// issue の作成と既存 issue へのコメントだけを行い、PR にはコメントしない。
+    /// 重複抑止・日次上限・人間のコメントやクローズの尊重は制御盤の永続状態で判断する。
+    pub fn run_sweep(&self, repo: &str) -> Result<SweepReport, ControlPlaneError> {
+        let repo = repo.trim();
+        if repo.is_empty()
+            || repo.len() > 256
+            || repo
+                .chars()
+                .any(|character| character.is_control() || character.is_whitespace())
+        {
+            return Err(ControlPlaneError::InvalidRequest(
+                "invalid repo".to_string(),
+            ));
+        }
+        let _guard = self
+            .sweep_lock
+            .lock()
+            .map_err(|_| ControlPlaneError::Internal("sweep lock poisoned".to_string()))?;
+        let snapshot = self
+            .forge
+            .fetch_sweep_snapshot(repo)
+            .map_err(|err| ControlPlaneError::Forge(err.to_string()))?;
+        if snapshot.repo != repo {
+            return Err(ControlPlaneError::Forge(
+                "sweep snapshot repo mismatch".to_string(),
+            ));
+        }
+        let now = self.now();
+        let day = now / 86_400;
+        let problems = detect_problems(&snapshot, now, &self.config.sweep);
+        let mut report = SweepReport {
+            repo: repo.to_string(),
+            detected: problems.iter().map(|problem| problem.key.clone()).collect(),
+            ..SweepReport::default()
+        };
+
+        for problem in problems {
+            let existing_issue = find_sweep_issue(&snapshot.issues, &problem.key).cloned();
+            let action = {
+                let mut state = self.state.lock().unwrap();
+                let repo_state = state.sweep.entry(repo.to_string()).or_default();
+                if repo_state.day != Some(day) {
+                    repo_state.day = Some(day);
+                    repo_state.created_today = 0;
+                    repo_state.updated_today = 0;
+                }
+                let created_today = repo_state.created_today;
+                let updated_today = repo_state.updated_today;
+                let max_new = self.config.sweep.max_new_issues_per_day;
+                let max_updates = self.config.sweep.max_update_comments_per_day;
+                let problem_state = repo_state.problems.entry(problem.key.clone()).or_default();
+                let mut persist = false;
+                let action = if let Some(issue) = &existing_issue {
+                    if issue.state != "open" {
+                        problem_state.dismissed = true;
+                        problem_state.issue_number = Some(issue.number);
+                        persist = true;
+                        SweepAction::Suppress
+                    } else if problem_state.dismissed || problem_state.human_responded {
+                        SweepAction::Suppress
+                    } else if issue
+                        .comments
+                        .iter()
+                        .any(|comment| !problem_state.comment_ids.contains(&comment.id))
+                    {
+                        problem_state.human_responded = true;
+                        problem_state.issue_number = Some(issue.number);
+                        persist = true;
+                        SweepAction::Suppress
+                    } else if problem_state.last_touched_day == Some(day) {
+                        SweepAction::AlreadyDone
+                    } else if updated_today >= max_updates {
+                        SweepAction::Defer
+                    } else {
+                        problem_state.issue_number = Some(issue.number);
+                        SweepAction::Comment {
+                            issue_number: issue.number,
+                        }
+                    }
+                } else if problem_state.dismissed
+                    || problem_state.human_responded
+                    || problem_state.issue_number.is_some()
+                {
+                    SweepAction::Suppress
+                } else if created_today >= max_new {
+                    SweepAction::Defer
+                } else {
+                    SweepAction::Create
+                };
+                if persist {
+                    self.persist_state(&state)?;
+                }
+                action
+            };
+
+            match action {
+                SweepAction::Suppress => report.suppressed.push(problem.key),
+                SweepAction::AlreadyDone => {}
+                SweepAction::Defer => report.deferred.push(problem.key),
+                SweepAction::Comment { issue_number } => {
+                    let comment = self
+                        .forge
+                        .comment_issue(repo, issue_number, &problem.update_body)
+                        .map_err(|err| ControlPlaneError::Forge(err.to_string()))?;
+                    let mut state = self.state.lock().unwrap();
+                    let repo_state = state.sweep.entry(repo.to_string()).or_default();
+                    if repo_state.day != Some(day) {
+                        repo_state.day = Some(day);
+                        repo_state.created_today = 0;
+                        repo_state.updated_today = 0;
+                    }
+                    repo_state.updated_today += 1;
+                    let problem_state = repo_state.problems.entry(problem.key.clone()).or_default();
+                    problem_state.issue_number = Some(issue_number);
+                    problem_state.comment_ids.insert(comment.id);
+                    problem_state.last_touched_day = Some(day);
+                    state.audit.push(AuditEvent {
+                        at: now,
+                        kind: "sweep_issue_updated".to_string(),
+                        worker_id: None,
+                        task_id: None,
+                    });
+                    self.persist_state(&state)?;
+                    report.updated_issues.push(issue_number);
+                }
+                SweepAction::Create => {
+                    let issue = NewSweepIssue {
+                        title: problem.title.clone(),
+                        body: problem.body.clone(),
+                    };
+                    let created = self
+                        .forge
+                        .create_issue(repo, &issue)
+                        .map_err(|err| ControlPlaneError::Forge(err.to_string()))?;
+                    let mut state = self.state.lock().unwrap();
+                    let repo_state = state.sweep.entry(repo.to_string()).or_default();
+                    if repo_state.day != Some(day) {
+                        repo_state.day = Some(day);
+                        repo_state.created_today = 0;
+                        repo_state.updated_today = 0;
+                    }
+                    repo_state.created_today += 1;
+                    let problem_state = repo_state.problems.entry(problem.key.clone()).or_default();
+                    problem_state.issue_number = Some(created.number);
+                    problem_state.last_touched_day = Some(day);
+                    state.audit.push(AuditEvent {
+                        at: now,
+                        kind: "sweep_issue_created".to_string(),
+                        worker_id: None,
+                        task_id: None,
+                    });
+                    self.persist_state(&state)?;
+                    report.created_issues.push(created.number);
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    pub fn audit_events(&self) -> Vec<AuditEvent> {
+        self.state.lock().unwrap().audit.clone()
+    }
+}
+
+enum SweepAction {
+    Create,
+    Comment { issue_number: u64 },
+    AlreadyDone,
+    Defer,
+    Suppress,
+}
+
+fn find_sweep_issue<'a>(issues: &'a [SweepIssue], key: &str) -> Option<&'a SweepIssue> {
+    let mut matches: Vec<&SweepIssue> = issues
+        .iter()
+        .filter(|issue| body_has_marker(&issue.body, key))
+        .collect();
+    matches.sort_by_key(|issue| (issue.state != "open", issue.number));
+    matches.first().copied()
+}
+
+fn validate_agent_field(label: &str, value: Option<&str>) -> Result<(), ControlPlaneError> {
+    if let Some(value) = value {
+        if value.trim().is_empty() || value.len() > 256 || value.chars().any(|ch| ch.is_control()) {
+            return Err(ControlPlaneError::InvalidRequest(format!(
+                "invalid {label}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn map_worker_error(err: zli_factory_worker::WorkerError) -> ControlPlaneError {
+    use zli_factory_worker::ErrorKind;
+    match err.kind() {
+        ErrorKind::Config => ControlPlaneError::Config(err.to_string()),
+        ErrorKind::Input => ControlPlaneError::InvalidRequest(err.to_string()),
+        _ => ControlPlaneError::Internal(err.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clock::Clock;
+    use crate::fake::FakeForge;
+    use crate::forge::{
+        ForgeReview, SweepCheck, SweepIssue, SweepIssueComment, SweepPullRequest, SweepSnapshot,
+    };
+    use crate::store::SqlitePersistence;
+    use crate::sweep::issue_marker;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use zli_factory_core::ChangedFile;
+    use zli_factory_worker::SubmitRequest;
+
+    struct TestClock(AtomicU64);
+
+    impl TestClock {
+        fn new(value: u64) -> Self {
+            Self(AtomicU64::new(value))
+        }
+        fn advance(&self, secs: u64) {
+            self.0.fetch_add(secs, Ordering::SeqCst);
+        }
+    }
+
+    impl Clock for TestClock {
+        fn now_epoch_secs(&self) -> u64 {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    fn review(pr: u64) -> ForgeReview {
+        ForgeReview {
+            repo: "Zli-UoA/zoo2".to_string(),
+            pull_request: pr,
+            base_sha: "a".repeat(40),
+            head_sha: "b".repeat(40),
+            merge_base_sha: "a".repeat(40),
+            changed_files: vec![ChangedFile {
+                status: "M".to_string(),
+                path: "src/app.js".to_string(),
+                old_path: None,
+            }],
+            raw_diff: b"diff --git a/src/app.js b/src/app.js\n".to_vec(),
+            policy_files: vec![TaskFile {
+                path: "AGENTS.md".to_string(),
+                content: b"base policy\n".to_vec(),
+            }],
+            repo_files: vec![TaskFile {
+                path: "src/app.js".to_string(),
+                content: b"export const ok = true;\n".to_vec(),
+            }],
+        }
+    }
+
+    fn pass_result() -> String {
+        r#"{"verdict":"pass","summary":"ok","findings":[]}"#.to_string()
+    }
+
+    fn changes_result() -> String {
+        r#"{"verdict":"changes_required","summary":"要修正","findings":[{"severity":"P2","path":"src/app.js","line":1,"summary":"確認してください","rationale":"条件を確認してください"}]}"#.to_string()
+    }
+
+    fn submit_request(task_id: &str, fencing_token: u64, result_json: String) -> SubmitRequest {
+        SubmitRequest {
+            task_id: task_id.to_string(),
+            fencing_token,
+            result_json,
+            harness: Some("opencode".to_string()),
+            harness_version: Some("2.2.7".to_string()),
+            model: Some("deepseek-v4.1-flash".to_string()),
+        }
+    }
+
+    fn setup() -> (Arc<FakeForge>, Arc<TestClock>, ControlPlane) {
+        let forge = Arc::new(FakeForge::new());
+        forge.put_review(review(42));
+        let clock = Arc::new(TestClock::new(1_000));
+        let plane = ControlPlane::with_clock(
+            forge.clone(),
+            ControlPlaneConfig {
+                task_timeout_secs: 100,
+                shadow: true,
+                sweep: SweepConfig::default(),
+            },
+            clock.clone(),
+        );
+        plane
+            .register_worker("alice", "alice-token-123", WorkerLimits::default())
+            .unwrap();
+        (forge, clock, plane)
+    }
+
+    #[test]
+    fn happy_path_claim_validate_post_and_idempotent_submit() {
+        let (forge, _clock, plane) = setup();
+        let task_id = plane.enqueue_review("Zli-UoA/zoo2", 42).unwrap();
+        let envelope = plane.next_task("alice-token-123").unwrap().expect("task");
+        assert_eq!(envelope.task_id, task_id);
+        assert_eq!(envelope.fencing_token, 1);
+        assert_eq!(envelope.head_sha, "b".repeat(40));
+        let task_md = envelope
+            .files
+            .iter()
+            .find(|file| file.path == "task.md")
+            .expect("task.md");
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(task_md.content_base64.as_bytes())
+            .unwrap();
+        assert!(String::from_utf8(decoded).unwrap().contains("result.json"));
+
+        let request = submit_request(&task_id, 1, changes_result());
+        let response = plane
+            .submit_result("alice-token-123", request.clone())
+            .unwrap();
+        assert_eq!(response.verdict, "changes_required");
+        assert_eq!(response.posted.check_name, "zli-factory/review");
+        assert!(response.posted.check_title.starts_with("[shadow]"));
+        assert_eq!(response.posted.check_conclusion, "neutral");
+        assert!(response.posted.comment_posted);
+        assert!(response.posted.comment_id.is_some());
+        assert_eq!(forge.posts().len(), 1);
+        assert_eq!(forge.posts()[0].head_sha, "b".repeat(40));
+        assert!(forge.posts()[0]
+            .publication
+            .comment_body
+            .as_deref()
+            .unwrap()
+            .contains("src/app.js"));
+
+        // 同じ提出の再送は冪等で、二重投稿しない
+        let repeated = plane.submit_result("alice-token-123", request).unwrap();
+        assert_eq!(repeated.posted.check_run_id, response.posted.check_run_id);
+        assert_eq!(forge.posts().len(), 1);
+        assert!(plane.next_task("alice-token-123").unwrap().is_none());
+        let status = plane.worker_status("alice-token-123").unwrap();
+        assert_eq!(status.active_tasks, 0);
+        assert_eq!(status.daily_tasks, 1);
+        assert!(plane
+            .audit_events()
+            .iter()
+            .any(|event| event.kind == "task_posted"));
+    }
+
+    #[test]
+    fn pass_creates_check_without_comment() {
+        let (forge, _clock, plane) = setup();
+        let task_id = plane.enqueue_review("Zli-UoA/zoo2", 42).unwrap();
+        let envelope = plane.next_task("alice-token-123").unwrap().unwrap();
+        let response = plane
+            .submit_result(
+                "alice-token-123",
+                submit_request(&task_id, envelope.fencing_token, pass_result()),
+            )
+            .unwrap();
+        assert!(!response.posted.comment_posted);
+        assert!(response.posted.comment_id.is_none());
+        assert_eq!(forge.posts()[0].publication.comment_body, None);
+    }
+
+    #[test]
+    fn auth_pause_resume_limits_and_daily_reset() {
+        let (forge, clock, plane) = setup();
+        assert!(matches!(
+            plane.next_task("wrong-token"),
+            Err(ControlPlaneError::Unauthorized)
+        ));
+        plane
+            .register_worker(
+                "bob",
+                "bob-token-123",
+                WorkerLimits {
+                    max_concurrent: 1,
+                    max_tasks_per_day: 1,
+                },
+            )
+            .unwrap();
+        forge.put_review(review(43));
+        let task1 = plane.enqueue_review("Zli-UoA/zoo2", 42).unwrap();
+        let task2 = plane.enqueue_review("Zli-UoA/zoo2", 43).unwrap();
+        assert_eq!(
+            plane.worker_status("bob-token-123").unwrap().queued_tasks,
+            2
+        );
+
+        let envelope = plane.next_task("bob-token-123").unwrap().unwrap();
+        assert_eq!(envelope.task_id, task1);
+        assert!(plane.next_task("bob-token-123").unwrap().is_none());
+        plane
+            .submit_result(
+                "bob-token-123",
+                submit_request(&task1, envelope.fencing_token, pass_result()),
+            )
+            .unwrap();
+        // 同時実行は空いたが日次上限 1 に達している
+        assert!(plane.next_task("bob-token-123").unwrap().is_none());
+        clock.advance(86_400);
+        let next = plane.next_task("bob-token-123").unwrap().unwrap();
+        assert_eq!(next.task_id, task2);
+        assert_eq!(next.fencing_token, 1);
+
+        let paused = plane.pause("bob-token-123").unwrap();
+        assert!(paused.paused);
+        assert!(plane.next_task("bob-token-123").unwrap().is_none());
+        let resumed = plane.resume("bob-token-123").unwrap();
+        assert!(!resumed.paused);
+    }
+
+    #[test]
+    fn lease_timeout_requeues_and_old_fence_is_rejected() {
+        let (forge, clock, plane) = setup();
+        let task_id = plane.enqueue_review("Zli-UoA/zoo2", 42).unwrap();
+        let first = plane.next_task("alice-token-123").unwrap().unwrap();
+        assert_eq!(first.fencing_token, 1);
+        clock.advance(101);
+        let second = plane.next_task("alice-token-123").unwrap().unwrap();
+        assert_eq!(second.task_id, task_id);
+        assert_eq!(second.fencing_token, 2);
+
+        let old = plane.submit_result(
+            "alice-token-123",
+            submit_request(&task_id, 1, pass_result()),
+        );
+        assert!(matches!(old, Err(ControlPlaneError::LeaseConflict)));
+        assert!(forge.posts().is_empty());
+
+        let response = plane
+            .submit_result(
+                "alice-token-123",
+                submit_request(&task_id, 2, pass_result()),
+            )
+            .unwrap();
+        assert_eq!(response.verdict, "pass");
+        assert_eq!(forge.posts().len(), 1);
+    }
+
+    #[test]
+    fn submit_revalidates_against_fresh_forge_snapshot() {
+        let (forge, _clock, plane) = setup();
+        let task_id = plane.enqueue_review("Zli-UoA/zoo2", 42).unwrap();
+        let envelope = plane.next_task("alice-token-123").unwrap().unwrap();
+
+        let mut changed = review(42);
+        changed.changed_files[0].path = "src/other.js".to_string();
+        forge.replace_review(changed);
+        let err = plane
+            .submit_result(
+                "alice-token-123",
+                submit_request(&task_id, envelope.fencing_token, changes_result()),
+            )
+            .unwrap_err();
+        assert!(matches!(err, ControlPlaneError::Validation(_)));
+        assert!(forge.posts().is_empty());
+
+        let mut head_changed = review(42);
+        head_changed.head_sha = "c".repeat(40);
+        forge.replace_review(head_changed);
+        let err = plane
+            .submit_result(
+                "alice-token-123",
+                submit_request(&task_id, envelope.fencing_token, changes_result()),
+            )
+            .unwrap_err();
+        assert!(matches!(err, ControlPlaneError::Validation(_)));
+        assert!(forge.posts().is_empty());
+    }
+
+    #[test]
+    fn submit_rejects_secret_invalid_schema_and_wrong_fence() {
+        let (forge, _clock, plane) = setup();
+        let task_id = plane.enqueue_review("Zli-UoA/zoo2", 42).unwrap();
+        let envelope = plane.next_task("alice-token-123").unwrap().unwrap();
+
+        let secret_result = r#"{"verdict":"needs_human","summary":"token ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","findings":[]}"#.to_string();
+        let err = plane
+            .submit_result(
+                "alice-token-123",
+                submit_request(&task_id, envelope.fencing_token, secret_result),
+            )
+            .unwrap_err();
+        assert!(matches!(err, ControlPlaneError::Validation(_)));
+        assert!(!err.to_string().contains("ghp_"));
+        assert!(forge.posts().is_empty());
+
+        let invalid_schema = r#"{"verdict":"pass"}"#.to_string();
+        assert!(matches!(
+            plane.submit_result(
+                "alice-token-123",
+                submit_request(&task_id, envelope.fencing_token, invalid_schema)
+            ),
+            Err(ControlPlaneError::Validation(_))
+        ));
+        assert!(matches!(
+            plane.submit_result(
+                "alice-token-123",
+                submit_request(&task_id, envelope.fencing_token + 1, pass_result())
+            ),
+            Err(ControlPlaneError::LeaseConflict)
+        ));
+        assert!(matches!(
+            plane.submit_result(
+                "wrong-token",
+                submit_request(&task_id, envelope.fencing_token, pass_result())
+            ),
+            Err(ControlPlaneError::Unauthorized)
+        ));
+        assert!(forge.posts().is_empty());
+    }
+
+    #[test]
+    fn sqlite_persistence_restores_task_files_lease_and_posted_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("state.db");
+        let forge = Arc::new(FakeForge::new());
+        forge.put_review(review(42));
+        let clock = Arc::new(TestClock::new(5_000));
+        let config = ControlPlaneConfig {
+            task_timeout_secs: 100,
+            shadow: true,
+            sweep: SweepConfig::default(),
+        };
+
+        let store = Arc::new(SqlitePersistence::open(&db_path).unwrap());
+        let plane =
+            ControlPlane::with_persistence(forge.clone(), config.clone(), clock.clone(), store)
+                .unwrap();
+        let task_id = plane.enqueue_review("Zli-UoA/zoo2", 42).unwrap();
+        plane
+            .register_worker("alice", "alice-token-123", WorkerLimits::default())
+            .unwrap();
+        drop(plane);
+
+        // 再起動後も queued タスクのファイルとワーカー認証が残る
+        let store = Arc::new(SqlitePersistence::open(&db_path).unwrap());
+        let plane =
+            ControlPlane::with_persistence(forge.clone(), config.clone(), clock.clone(), store)
+                .unwrap();
+        let envelope = plane
+            .next_task("alice-token-123")
+            .unwrap()
+            .expect("task persists");
+        assert_eq!(envelope.task_id, task_id);
+        assert_eq!(envelope.fencing_token, 1);
+        assert!(envelope.files.iter().any(|file| file.path == "task.md"));
+        drop(plane);
+
+        // 再起動後も lease/fencing が有効で提出できる
+        let store = Arc::new(SqlitePersistence::open(&db_path).unwrap());
+        let plane =
+            ControlPlane::with_persistence(forge.clone(), config.clone(), clock.clone(), store)
+                .unwrap();
+        let request = submit_request(&task_id, 1, pass_result());
+        let response = plane
+            .submit_result("alice-token-123", request.clone())
+            .unwrap();
+        assert_eq!(response.verdict, "pass");
+        assert_eq!(forge.posts().len(), 1);
+        drop(plane);
+
+        // 再起動後も投稿済み結果と冪等性が残る
+        let store = Arc::new(SqlitePersistence::open(&db_path).unwrap());
+        let plane = ControlPlane::with_persistence(forge.clone(), config, clock, store).unwrap();
+        let repeated = plane.submit_result("alice-token-123", request).unwrap();
+        assert_eq!(repeated.posted.check_run_id, response.posted.check_run_id);
+        assert_eq!(forge.posts().len(), 1);
+        assert!(plane.next_task("alice-token-123").unwrap().is_none());
+        let status = plane.worker_status("alice-token-123").unwrap();
+        assert_eq!(status.daily_tasks, 1);
+        assert!(plane
+            .audit_events()
+            .iter()
+            .any(|event| event.kind == "task_posted"));
+    }
+
+    const SWEEP_REPO: &str = "Zli-UoA/zoo2";
+    const SWEEP_NOW: u64 = 100 * 86_400 + 3_600;
+
+    fn sweep_check(name: &str, status: &str, conclusion: Option<&str>) -> SweepCheck {
+        SweepCheck {
+            name: name.to_string(),
+            status: status.to_string(),
+            conclusion: conclusion.map(str::to_string),
+        }
+    }
+
+    fn sweep_pull_request(
+        number: u64,
+        updated_at: u64,
+        checks: Vec<SweepCheck>,
+        draft: bool,
+    ) -> SweepPullRequest {
+        SweepPullRequest {
+            number,
+            title: format!("PR {number}"),
+            author: "alice".to_string(),
+            draft,
+            updated_at,
+            head_sha: format!("{number:040x}"),
+            checks,
+        }
+    }
+
+    fn sweep_snapshot() -> SweepSnapshot {
+        SweepSnapshot {
+            repo: SWEEP_REPO.to_string(),
+            default_branch: "main".to_string(),
+            main_sha: "a".repeat(40),
+            main_checks: vec![
+                sweep_check("ci", "completed", Some("success")),
+                sweep_check("lint", "completed", Some("failure")),
+            ],
+            pull_requests: vec![
+                sweep_pull_request(
+                    10,
+                    SWEEP_NOW - 2 * 86_400,
+                    vec![sweep_check("ci", "completed", Some("failure"))],
+                    false,
+                ),
+                sweep_pull_request(
+                    11,
+                    SWEEP_NOW - 10 * 86_400,
+                    vec![sweep_check("ci", "completed", Some("success"))],
+                    false,
+                ),
+                sweep_pull_request(
+                    12,
+                    SWEEP_NOW - 3_600,
+                    vec![sweep_check("ci", "completed", Some("success"))],
+                    false,
+                ),
+                sweep_pull_request(
+                    13,
+                    SWEEP_NOW - 30 * 86_400,
+                    vec![sweep_check("ci", "completed", Some("failure"))],
+                    true,
+                ),
+            ],
+            issues: vec![
+                SweepIssue {
+                    number: 1,
+                    title: "old issue".to_string(),
+                    body: String::new(),
+                    state: "open".to_string(),
+                    author: "alice".to_string(),
+                    assignees: Vec::new(),
+                    created_at: SWEEP_NOW - 30 * 86_400,
+                    updated_at: SWEEP_NOW - 30 * 86_400,
+                    comments: Vec::new(),
+                },
+                SweepIssue {
+                    number: 2,
+                    title: "assigned issue".to_string(),
+                    body: String::new(),
+                    state: "open".to_string(),
+                    author: "alice".to_string(),
+                    assignees: vec!["bob".to_string()],
+                    created_at: SWEEP_NOW - 30 * 86_400,
+                    updated_at: SWEEP_NOW - 30 * 86_400,
+                    comments: Vec::new(),
+                },
+                SweepIssue {
+                    number: 3,
+                    title: "closed issue".to_string(),
+                    body: String::new(),
+                    state: "closed".to_string(),
+                    author: "alice".to_string(),
+                    assignees: Vec::new(),
+                    created_at: SWEEP_NOW - 30 * 86_400,
+                    updated_at: SWEEP_NOW - 30 * 86_400,
+                    comments: Vec::new(),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn sweep_creates_issues_dedups_and_updates_once_per_day() {
+        let forge = Arc::new(FakeForge::new());
+        forge.put_sweep_snapshot(sweep_snapshot());
+        let clock = Arc::new(TestClock::new(SWEEP_NOW));
+        let plane =
+            ControlPlane::with_clock(forge.clone(), ControlPlaneConfig::default(), clock.clone());
+
+        let first = plane.run_sweep(SWEEP_REPO).unwrap();
+        assert_eq!(
+            first.detected,
+            vec![
+                "red-main",
+                "stalled-pr-10",
+                "stale-pr-11",
+                "old-unassigned-issues"
+            ]
+        );
+        assert_eq!(first.created_issues.len(), 4);
+        assert!(first.updated_issues.is_empty());
+        assert!(first.deferred.is_empty());
+        assert!(first.suppressed.is_empty());
+        let created = forge.created_issues();
+        assert_eq!(created.len(), 4);
+        assert!(created[0].title.contains("main が red"));
+        assert!(created[0]
+            .body
+            .contains("<!-- zli-factory-sweep:red-main -->"));
+        assert!(created[1]
+            .body
+            .contains("<!-- zli-factory-sweep:stalled-pr-10 -->"));
+        assert!(created[2]
+            .body
+            .contains("<!-- zli-factory-sweep:stale-pr-11 -->"));
+        assert!(created[3]
+            .body
+            .contains("<!-- zli-factory-sweep:old-unassigned-issues -->"));
+        // PR コメントやレビューは一切出さない
+        assert!(forge.posts().is_empty());
+        assert!(forge.issue_comments().is_empty());
+        assert_eq!(
+            plane
+                .audit_events()
+                .iter()
+                .filter(|event| event.kind == "sweep_issue_created")
+                .count(),
+            4
+        );
+
+        // 同じ日の再実行は重複作成も更新もしない
+        let same_day = plane.run_sweep(SWEEP_REPO).unwrap();
+        assert_eq!(same_day.detected, first.detected);
+        assert!(same_day.created_issues.is_empty());
+        assert!(same_day.updated_issues.is_empty());
+        assert_eq!(forge.created_issues().len(), 4);
+        assert!(forge.issue_comments().is_empty());
+
+        // 翌日は既存 issue に 1 回ずつ更新コメントを付ける（同じ日の再実行では増えない）
+        clock.advance(86_400);
+        let next_day = plane.run_sweep(SWEEP_REPO).unwrap();
+        assert!(next_day.created_issues.is_empty());
+        assert_eq!(next_day.updated_issues, first.created_issues);
+        assert_eq!(forge.created_issues().len(), 4);
+        let comments = forge.issue_comments();
+        assert_eq!(comments.len(), 4);
+        assert!(comments
+            .iter()
+            .all(|comment| comment.body.contains("同じ問題が続いています")));
+        let repeated = plane.run_sweep(SWEEP_REPO).unwrap();
+        assert!(repeated.updated_issues.is_empty());
+        assert_eq!(forge.issue_comments().len(), 4);
+        assert!(forge.posts().is_empty());
+        assert_eq!(
+            plane
+                .audit_events()
+                .iter()
+                .filter(|event| event.kind == "sweep_issue_updated")
+                .count(),
+            4
+        );
+    }
+
+    #[test]
+    fn sweep_respects_daily_new_and_update_limits() {
+        let forge = Arc::new(FakeForge::new());
+        let mut snapshot = sweep_snapshot();
+        snapshot.pull_requests = vec![
+            sweep_pull_request(
+                10,
+                SWEEP_NOW - 2 * 86_400,
+                vec![sweep_check("ci", "completed", Some("failure"))],
+                false,
+            ),
+            sweep_pull_request(
+                11,
+                SWEEP_NOW - 2 * 86_400,
+                vec![sweep_check("ci", "in_progress", None)],
+                false,
+            ),
+        ];
+        snapshot.issues.clear();
+        forge.put_sweep_snapshot(snapshot);
+        let clock = Arc::new(TestClock::new(SWEEP_NOW));
+        let config = ControlPlaneConfig {
+            sweep: SweepConfig {
+                max_new_issues_per_day: 2,
+                max_update_comments_per_day: 1,
+                ..SweepConfig::default()
+            },
+            ..ControlPlaneConfig::default()
+        };
+        let plane = ControlPlane::with_clock(forge.clone(), config, clock.clone());
+
+        let day1 = plane.run_sweep(SWEEP_REPO).unwrap();
+        assert_eq!(
+            day1.detected,
+            vec!["red-main", "stalled-pr-10", "stalled-pr-11"]
+        );
+        assert_eq!(day1.created_issues.len(), 2);
+        assert_eq!(day1.deferred, vec!["stalled-pr-11"]);
+        assert_eq!(forge.created_issues().len(), 2);
+
+        clock.advance(86_400);
+        let day2 = plane.run_sweep(SWEEP_REPO).unwrap();
+        // 更新上限 1 なので red-main だけ更新し、stalled-pr-10 は見送る。
+        // 新規上限は翌日に戻るので stalled-pr-11 は作成できる。
+        assert_eq!(day2.updated_issues.len(), 1);
+        assert_eq!(day2.created_issues.len(), 1);
+        assert_eq!(day2.deferred, vec!["stalled-pr-10"]);
+        assert_eq!(forge.created_issues().len(), 3);
+        assert_eq!(forge.issue_comments().len(), 1);
+        assert_eq!(
+            plane
+                .audit_events()
+                .iter()
+                .filter(|event| event.kind == "sweep_issue_created")
+                .count(),
+            3
+        );
+    }
+
+    #[test]
+    fn sweep_respects_human_comments_and_closed_issues() {
+        let forge = Arc::new(FakeForge::new());
+        let mut snapshot = sweep_snapshot();
+        snapshot.pull_requests.clear();
+        snapshot.issues = vec![
+            SweepIssue {
+                number: 50,
+                title: "[sweep] main が red".to_string(),
+                body: format!("{}\n", issue_marker("red-main")),
+                state: "open".to_string(),
+                author: "zli-factory[bot]".to_string(),
+                assignees: Vec::new(),
+                created_at: SWEEP_NOW - 2 * 86_400,
+                updated_at: SWEEP_NOW - 2 * 86_400,
+                comments: vec![SweepIssueComment {
+                    id: 900,
+                    author: "alice".to_string(),
+                    body: "確認中です".to_string(),
+                    created_at: SWEEP_NOW - 86_400,
+                }],
+            },
+            SweepIssue {
+                number: 51,
+                title: "[sweep] 未割り当ての古い issue".to_string(),
+                body: format!("{}\n", issue_marker("old-unassigned-issues")),
+                state: "closed".to_string(),
+                author: "zli-factory[bot]".to_string(),
+                assignees: Vec::new(),
+                created_at: SWEEP_NOW - 20 * 86_400,
+                updated_at: SWEEP_NOW - 2 * 86_400,
+                comments: Vec::new(),
+            },
+            SweepIssue {
+                number: 1,
+                title: "old issue".to_string(),
+                body: String::new(),
+                state: "open".to_string(),
+                author: "alice".to_string(),
+                assignees: Vec::new(),
+                created_at: SWEEP_NOW - 20 * 86_400,
+                updated_at: SWEEP_NOW - 20 * 86_400,
+                comments: Vec::new(),
+            },
+        ];
+        forge.put_sweep_snapshot(snapshot);
+        let clock = Arc::new(TestClock::new(SWEEP_NOW));
+        let plane =
+            ControlPlane::with_clock(forge.clone(), ControlPlaneConfig::default(), clock.clone());
+
+        let first = plane.run_sweep(SWEEP_REPO).unwrap();
+        assert_eq!(first.detected, vec!["red-main", "old-unassigned-issues"]);
+        assert!(first.created_issues.is_empty());
+        assert!(first.updated_issues.is_empty());
+        assert_eq!(first.suppressed, vec!["red-main", "old-unassigned-issues"]);
+        assert!(forge.created_issues().is_empty());
+        assert!(forge.issue_comments().is_empty());
+
+        // 翌日も人間コメント・クローズを尊重して再作成・更新しない
+        clock.advance(86_400);
+        let second = plane.run_sweep(SWEEP_REPO).unwrap();
+        assert!(second.created_issues.is_empty());
+        assert!(second.updated_issues.is_empty());
+        assert_eq!(second.suppressed, vec!["red-main", "old-unassigned-issues"]);
+        assert!(forge.created_issues().is_empty());
+        assert!(forge.issue_comments().is_empty());
+
+        // クローズ済み issue がスナップショットから消えても dismissed を尊重する
+        let mut without_closed = forge.sweep_snapshot(SWEEP_REPO).unwrap();
+        without_closed.issues.retain(|issue| issue.number != 51);
+        forge.put_sweep_snapshot(without_closed);
+        clock.advance(86_400);
+        let third = plane.run_sweep(SWEEP_REPO).unwrap();
+        assert!(third.created_issues.is_empty());
+        assert!(third.updated_issues.is_empty());
+        assert!(third
+            .suppressed
+            .contains(&"old-unassigned-issues".to_string()));
+        assert!(third.suppressed.contains(&"red-main".to_string()));
+        assert!(forge.created_issues().is_empty());
+        assert!(forge.issue_comments().is_empty());
+    }
+
+    #[test]
+    fn sweep_state_persists_across_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("state.db");
+        let forge = Arc::new(FakeForge::new());
+        forge.put_sweep_snapshot(sweep_snapshot());
+        let clock = Arc::new(TestClock::new(SWEEP_NOW));
+        let config = ControlPlaneConfig::default();
+
+        let store = Arc::new(SqlitePersistence::open(&db_path).unwrap());
+        let plane =
+            ControlPlane::with_persistence(forge.clone(), config.clone(), clock.clone(), store)
+                .unwrap();
+        let first = plane.run_sweep(SWEEP_REPO).unwrap();
+        assert_eq!(first.created_issues.len(), 4);
+        drop(plane);
+
+        // 再起動後も同じ日の再実行で重複作成・更新をしない
+        let store = Arc::new(SqlitePersistence::open(&db_path).unwrap());
+        let plane =
+            ControlPlane::with_persistence(forge.clone(), config.clone(), clock.clone(), store)
+                .unwrap();
+        let restarted = plane.run_sweep(SWEEP_REPO).unwrap();
+        assert!(restarted.created_issues.is_empty());
+        assert!(restarted.updated_issues.is_empty());
+        assert_eq!(forge.created_issues().len(), 4);
+
+        // 翌日は状態が残っているので既存 issue を更新できる
+        clock.advance(86_400);
+        let next_day = plane.run_sweep(SWEEP_REPO).unwrap();
+        assert_eq!(next_day.updated_issues.len(), 4);
+        assert_eq!(forge.created_issues().len(), 4);
+    }
+
+    #[test]
+    fn sweep_forge_failure_does_not_consume_state_or_create_duplicates() {
+        let forge = Arc::new(FakeForge::new());
+        forge.put_sweep_snapshot(sweep_snapshot());
+        let clock = Arc::new(TestClock::new(SWEEP_NOW));
+        let plane = ControlPlane::with_clock(forge.clone(), ControlPlaneConfig::default(), clock);
+
+        assert!(matches!(
+            plane.run_sweep(" "),
+            Err(ControlPlaneError::InvalidRequest(_))
+        ));
+        forge.set_fail_issue_creates(true);
+        let err = plane.run_sweep(SWEEP_REPO).unwrap_err();
+        assert!(matches!(err, ControlPlaneError::Forge(_)));
+        assert!(forge.created_issues().is_empty());
+
+        forge.set_fail_issue_creates(false);
+        let report = plane.run_sweep(SWEEP_REPO).unwrap();
+        assert_eq!(report.created_issues.len(), 4);
+        assert_eq!(forge.created_issues().len(), 4);
+    }
+
+    #[test]
+    fn forge_post_failure_keeps_lease_and_can_retry() {
+        let (forge, _clock, plane) = setup();
+        let task_id = plane.enqueue_review("Zli-UoA/zoo2", 42).unwrap();
+        let envelope = plane.next_task("alice-token-123").unwrap().unwrap();
+        forge.set_fail_posts(true);
+        let request = submit_request(&task_id, envelope.fencing_token, pass_result());
+        assert!(matches!(
+            plane.submit_result("alice-token-123", request.clone()),
+            Err(ControlPlaneError::Forge(_))
+        ));
+        assert_eq!(
+            plane.worker_status("alice-token-123").unwrap().active_tasks,
+            1
+        );
+        forge.set_fail_posts(false);
+        let response = plane.submit_result("alice-token-123", request).unwrap();
+        assert_eq!(response.verdict, "pass");
+        assert_eq!(forge.posts().len(), 1);
+    }
+}

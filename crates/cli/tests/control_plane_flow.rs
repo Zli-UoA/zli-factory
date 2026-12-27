@@ -1,0 +1,381 @@
+use serde_json::Value;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::process::{Command, Output};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+use zli_factory_control_plane::{ControlPlane, ControlPlaneConfig, FakeForge, ForgeReview};
+use zli_factory_core::ChangedFile;
+use zli_factory_worker::{SubmitResponse, TaskFile, WorkerStatus};
+
+const TOKEN: &str = "integration-token-123";
+const REPO: &str = "Zli-UoA/zoo2";
+
+fn review(pr: u64) -> ForgeReview {
+    ForgeReview {
+        repo: REPO.to_string(),
+        pull_request: pr,
+        base_sha: "a".repeat(40),
+        head_sha: "b".repeat(40),
+        merge_base_sha: "a".repeat(40),
+        changed_files: vec![ChangedFile {
+            status: "M".to_string(),
+            path: "src/app.js".to_string(),
+            old_path: None,
+        }],
+        raw_diff: b"diff --git a/src/app.js b/src/app.js\n".to_vec(),
+        policy_files: vec![
+            TaskFile {
+                path: ".agents/factory.json".to_string(),
+                content: br#"{"version":1,"agents":{"review":true}}"#.to_vec(),
+            },
+            TaskFile {
+                path: "AGENTS.md".to_string(),
+                content: b"base policy\n".to_vec(),
+            },
+        ],
+        repo_files: vec![TaskFile {
+            path: "src/app.js".to_string(),
+            content: b"export const ok = true;\n".to_vec(),
+        }],
+    }
+}
+
+struct TestServer {
+    runtime: tokio::runtime::Runtime,
+    addr: SocketAddr,
+    forge: Arc<FakeForge>,
+}
+
+fn start_server(prs: &[u64]) -> TestServer {
+    let forge = Arc::new(FakeForge::new());
+    for pr in prs {
+        forge.put_review(review(*pr));
+    }
+    let plane = Arc::new(ControlPlane::new(
+        forge.clone(),
+        ControlPlaneConfig::default(),
+    ));
+    plane
+        .register_worker("alice", TOKEN, Default::default())
+        .unwrap();
+    for pr in prs {
+        plane.enqueue_review(REPO, *pr).unwrap();
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    std_listener.set_nonblocking(true).unwrap();
+    let addr = std_listener.local_addr().unwrap();
+    let listener =
+        runtime.block_on(async { tokio::net::TcpListener::from_std(std_listener).unwrap() });
+    runtime.spawn(async move {
+        let _ = zli_factory_control_plane::serve(listener, plane).await;
+    });
+    wait_for_server(addr);
+    TestServer {
+        runtime,
+        addr,
+        forge,
+    }
+}
+
+fn wait_for_server(addr: SocketAddr) {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_millis(300))
+        .build()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok(response) = client
+            .get(format!("http://{addr}/api/status"))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .send()
+        {
+            if response.status().is_success() {
+                return;
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    panic!("control plane test server did not start");
+}
+
+fn run_cli(config_dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_zli-factory"))
+        .args(args)
+        .env("ZLI_FACTORY_CONFIG_DIR", config_dir)
+        .env_remove("XDG_CONFIG_HOME")
+        .output()
+        .unwrap()
+}
+
+fn stdout_json(output: &Output) -> Value {
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
+        panic!(
+            "invalid stdout JSON: {err}\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })
+}
+
+fn assert_success(output: &Output) -> Value {
+    assert!(
+        output.status.success(),
+        "CLI failed: status={:?}\nstdout: {}\nstderr: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    stdout_json(output)
+}
+
+#[test]
+fn cli_task_flow_through_control_plane_http_api() {
+    let server = start_server(&[42]);
+    let temp = tempfile::tempdir().unwrap();
+    let config_dir = temp.path().join("config");
+    let task_dir = temp.path().join("task");
+    let server_url = format!("http://{}", server.addr);
+
+    let login = run_cli(
+        &config_dir,
+        &["login", "--server", &server_url, "--token", TOKEN, "--json"],
+    );
+    assert!(!String::from_utf8_lossy(&login.stdout).contains(TOKEN));
+    assert!(!String::from_utf8_lossy(&login.stderr).contains(TOKEN));
+    let status: WorkerStatus = serde_json::from_value(assert_success(&login)).unwrap();
+    assert_eq!(status.name, "alice");
+    assert_eq!(status.queued_tasks, 1);
+    let config_file = config_dir.join("config.json");
+    assert!(config_file.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            config_file.metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    let next = run_cli(
+        &config_dir,
+        &[
+            "task",
+            "next",
+            "--task-dir",
+            task_dir.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    let next = assert_success(&next);
+    let task = &next["task"];
+    let task_id = task["task_id"].as_str().unwrap().to_string();
+    assert_eq!(task["repo"], REPO);
+    assert_eq!(task["pull_request"], 42);
+    assert_eq!(task["head_sha"], "b".repeat(40));
+    assert!(task_dir.join("task.md").is_file());
+    assert!(task_dir.join("schema.json").is_file());
+    assert!(task_dir.join("policy/AGENTS.md").is_file());
+    assert!(task_dir.join("repo/src/app.js").is_file());
+    assert!(!task_dir.join("result.json").exists());
+    let lease_path = task_dir.join(".zli-factory-lease.json");
+    assert!(lease_path.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            lease_path.metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    assert!(std::fs::read_to_string(&lease_path)
+        .unwrap()
+        .contains(&task_id));
+
+    let result_json = serde_json::json!({
+        "verdict": "changes_required",
+        "summary": "修正が必要です",
+        "findings": [{
+            "severity": "P2",
+            "path": "src/app.js",
+            "line": 1,
+            "summary": "値の変更を確認してください",
+            "rationale": "定数が true に変わっています。"
+        }]
+    });
+    std::fs::write(task_dir.join("result.json"), result_json.to_string()).unwrap();
+    let submit_args = [
+        "task",
+        "submit",
+        "--task-dir",
+        task_dir.to_str().unwrap(),
+        "--harness",
+        "opencode",
+        "--harness-version",
+        "2.2.7",
+        "--model",
+        "deepseek-v4.1-flash",
+        "--json",
+    ];
+    let submitted = run_cli(&config_dir, &submit_args);
+    let response: SubmitResponse = serde_json::from_value(assert_success(&submitted)).unwrap();
+    assert_eq!(response.task_id, task_id);
+    assert_eq!(response.verdict, "changes_required");
+    assert_eq!(response.posted.check_name, "zli-factory/review");
+    assert!(response.posted.check_title.starts_with("[shadow]"));
+    assert_eq!(response.posted.check_conclusion, "neutral");
+    assert!(response.posted.comment_posted);
+    assert!(response.posted.comment_id.is_some());
+    assert_eq!(server.forge.posts().len(), 1);
+    assert_eq!(
+        server.forge.posts()[0].publication.check_conclusion,
+        "neutral"
+    );
+
+    // 再送しても提出は冪等で、二重投稿しない
+    let repeated = run_cli(&config_dir, &submit_args);
+    let repeated: SubmitResponse = serde_json::from_value(assert_success(&repeated)).unwrap();
+    assert_eq!(repeated.posted.check_run_id, response.posted.check_run_id);
+    assert_eq!(server.forge.posts().len(), 1);
+
+    let after = run_cli(&config_dir, &["status", "--json"]);
+    let after: WorkerStatus = serde_json::from_value(assert_success(&after)).unwrap();
+    assert_eq!(after.active_tasks, 0);
+    assert_eq!(after.daily_tasks, 1);
+
+    let no_task = run_cli(&config_dir, &["task", "next", "--json"]);
+    let no_task = assert_success(&no_task);
+    assert!(no_task["task"].is_null());
+
+    let paused = run_cli(&config_dir, &["pause", "--json"]);
+    let paused: WorkerStatus = serde_json::from_value(assert_success(&paused)).unwrap();
+    assert!(paused.paused);
+    let resumed = run_cli(&config_dir, &["resume", "--json"]);
+    let resumed: WorkerStatus = serde_json::from_value(assert_success(&resumed)).unwrap();
+    assert!(!resumed.paused);
+
+    server.runtime.shutdown_background();
+}
+
+#[test]
+fn cli_rejects_bad_login_secret_result_wrong_fence_and_wait_timeout() {
+    let server = start_server(&[43]);
+    let temp = tempfile::tempdir().unwrap();
+    let config_dir = temp.path().join("config");
+    let task_dir = temp.path().join("task");
+    let server_url = format!("http://{}", server.addr);
+
+    let wrong_login = run_cli(
+        &config_dir,
+        &[
+            "login",
+            "--server",
+            &server_url,
+            "--token",
+            "wrong-token-123",
+            "--json",
+        ],
+    );
+    assert_eq!(wrong_login.status.code(), Some(3));
+    assert!(!config_dir.join("config.json").exists());
+
+    let login = run_cli(
+        &config_dir,
+        &["login", "--server", &server_url, "--token", TOKEN, "--json"],
+    );
+    assert_success(&login);
+
+    let next = assert_success(&run_cli(
+        &config_dir,
+        &[
+            "task",
+            "next",
+            "--task-dir",
+            task_dir.to_str().unwrap(),
+            "--json",
+        ],
+    ));
+    let task_id = next["task"]["task_id"].as_str().unwrap().to_string();
+
+    // Secret を含む結果は制御盤で拒否され、保存・投稿されない
+    let secret_token = format!("ghp_{}", "A".repeat(36));
+    std::fs::write(
+        task_dir.join("result.json"),
+        serde_json::json!({
+            "verdict": "needs_human",
+            "summary": format!("found {secret_token}"),
+            "findings": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let rejected = run_cli(
+        &config_dir,
+        &[
+            "task",
+            "submit",
+            "--task-dir",
+            task_dir.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(rejected.status.code(), Some(6));
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&rejected.stdout),
+        String::from_utf8_lossy(&rejected.stderr)
+    );
+    assert!(!combined.contains(&secret_token));
+    assert!(combined.contains("secret detected"));
+    assert!(server.forge.posts().is_empty());
+
+    // 古い fencing token は拒否される
+    let lease_path = task_dir.join(".zli-factory-lease.json");
+    let mut lease: Value = serde_json::from_slice(&std::fs::read(&lease_path).unwrap()).unwrap();
+    assert_eq!(lease["task_id"], task_id);
+    let old_token = lease["fencing_token"].as_u64().unwrap();
+    lease["fencing_token"] = serde_json::json!(old_token + 1);
+    std::fs::write(&lease_path, serde_json::to_vec(&lease).unwrap()).unwrap();
+    std::fs::write(
+        task_dir.join("result.json"),
+        r#"{"verdict":"pass","summary":"ok","findings":[]}"#,
+    )
+    .unwrap();
+    let conflict = run_cli(
+        &config_dir,
+        &[
+            "task",
+            "submit",
+            "--task-dir",
+            task_dir.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(conflict.status.code(), Some(5));
+    assert!(server.forge.posts().is_empty());
+
+    // タスク待機はタイムアウトでタスクなしの成功になる
+    let wait_started = Instant::now();
+    let wait = run_cli(
+        &config_dir,
+        &[
+            "task",
+            "wait",
+            "--timeout-seconds",
+            "1",
+            "--interval-ms",
+            "50",
+            "--json",
+        ],
+    );
+    let wait = assert_success(&wait);
+    assert!(wait["task"].is_null());
+    assert!(wait_started.elapsed() >= Duration::from_millis(900));
+
+    server.runtime.shutdown_background();
+}
