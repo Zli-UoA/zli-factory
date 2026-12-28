@@ -56,6 +56,17 @@ pub struct SweepIssueComment {
     pub created_at: u64,
 }
 
+/// open な Issue をラベルで取得したときの項目。PR は含めない。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgeIssue {
+    pub number: u64,
+    pub title: String,
+    pub body: String,
+    /// `open` / `closed`。
+    pub state: String,
+    pub labels: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SweepIssue {
     pub number: u64,
@@ -218,6 +229,18 @@ pub trait Forge: Send + Sync {
         issue_number: u64,
         body: &str,
     ) -> Result<CreatedSweepComment, ForgeError>;
+
+    /// 指定ラベルが付いた open な Issue を取得する。pull request は含めない。
+    fn fetch_open_issues_with_label(
+        &self,
+        repo: &str,
+        label: &str,
+    ) -> Result<Vec<ForgeIssue>, ForgeError> {
+        let _ = (repo, label);
+        Err(ForgeError(
+            "fetch_open_issues_with_label はこの Forge では利用できません".to_string(),
+        ))
+    }
 
     /// build の起点になる base ブランチとそのスナップショットを取得する。
     fn fetch_build_base(&self, repo: &str, base_branch: &str) -> Result<BuildBase, ForgeError> {
