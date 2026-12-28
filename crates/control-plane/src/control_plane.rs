@@ -1967,7 +1967,7 @@ impl ControlPlane {
         Ok(response)
     }
 
-    /// build タスクの実装結果と差分を検証し、事前ゲート通過時だけ draft PR を作る。
+    /// build タスクの実装結果と差分を検証し、事前ゲート通過時だけ PR を作る。
     pub fn submit_build_result(
         &self,
         token: &str,
@@ -2142,7 +2142,7 @@ impl ControlPlane {
                     ControlPlaneError::Internal("fix task is missing parent_head_sha".to_string())
                 })?;
                 self.forge
-                    .update_draft_pull_request(&UpdatePullRequest {
+                    .update_pull_request(&UpdatePullRequest {
                         repo: repo.clone(),
                         pull_request,
                         parent_sha,
@@ -2153,7 +2153,7 @@ impl ControlPlane {
                     .map_err(|err| ControlPlaneError::Forge(err.to_string()))?
             } else {
                 self.forge
-                    .create_draft_pull_request(&NewPullRequest {
+                    .create_pull_request(&NewPullRequest {
                         repo: repo.clone(),
                         base_sha: base_sha.clone(),
                         base_branch: build.base_branch.clone(),
@@ -2233,7 +2233,7 @@ impl ControlPlane {
         Ok(response)
     }
 
-    /// 1 つの build PR の auto-merge 適格性を判定し、適格なら draft を ready にして squash merge する。
+    /// 1 つの build PR の auto-merge 適格性を判定し、適格なら squash merge する。
     pub fn auto_merge_pull_request(
         &self,
         repo: &str,
@@ -3071,7 +3071,7 @@ fn build_pr_body(
     request: &BuildSubmitRequest,
 ) -> String {
     let mut lines = vec![
-        "zli-factory の承認済み build タスクによる draft PR です。".to_string(),
+        "zli-factory の承認済み build タスクによる PR です。".to_string(),
         String::new(),
         format!("- Task: `{task_id}`"),
         format!("- Repo: `{repo}`"),
@@ -4973,7 +4973,7 @@ mod tests {
     }
 
     #[test]
-    fn build_task_creates_draft_pr_and_excludes_builder_from_review() {
+    fn build_task_creates_pr_and_excludes_builder_from_review() {
         let (forge, _clock, plane) = setup_build();
         let task_id = plane
             .enqueue_build(
@@ -5011,6 +5011,7 @@ mod tests {
         assert_eq!(created.request.title, "Implement value 2");
         assert!(created.request.body.contains(&task_id));
         assert!(created.request.body.contains("zli-factory"));
+        assert!(!created.request.body.contains("draft"));
 
         // 冪等 submit は PR を重複作成しない
         let repeated = plane

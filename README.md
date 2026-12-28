@@ -8,7 +8,7 @@ Zli-UoA の複数リポジトリ（zoo2、zeee、AuthZ、emoji、oki、zoo2-infr
 - ハーネス（OpenCode、Codex、Claude Code など）が主。メンバーマシン上の個人契約のログイン済み環境で通常実行され、空いたら CLI で次のタスクを取って処理する
 - `zli-factory` CLI は従の操作窓口。login、タスク取得・待機・提出、状態確認、一時停止、ローカル評価を担い、LLM の認証情報や GitHub の読み書き資格情報を持たない
 - 制御盤はタスクキュー・lease・上限、GitHub からのスナップショット取得、結果検証、GitHub App による投稿を担う。LLM の API キーを持たず、アカウント共有・トークン集約をしない
-- fix round: review が `changes_required` または必須 CI が失敗したとき、base ポリシーの `max_fix_rounds` の範囲で同じ draft PR の head ブランチを更新する fix タスクを自動投入し、再レビューと CI 成功後に auto-merge する。`needs_human` / `abstain`、check pending、保護パス・Secret・許可外パス違反などは自動修正せず人間へエスカレーションする
+- fix round: review が `changes_required` または必須 CI が失敗したとき、base ポリシーの `max_fix_rounds` の範囲で同じ PR の head ブランチを更新する fix タスクを自動投入し、再レビューと CI 成功後に auto-merge する。`needs_human` / `abstain`、check pending、保護パス・Secret・許可外パス違反などは自動修正せず人間へエスカレーションする
 - ハーネスはメンバーの通常のマシンで動く。コンテナ隔離・通信制限・読み取り専用強制・固定イメージは保証せず、安全な運用はメンバー責任（推奨事項として専用ユーザー / 一時 HOME、機密ファイルを置かない、権限を絞る）
 - AI レビューは中立の判定を check run とコメントで返し、`APPROVE` は使わない。AI の判定を人間の承認として扱わない
 - 操作面は GitHub と CLI。専用 Web UI は現時点では作らない
@@ -32,9 +32,9 @@ Zli-UoA の複数リポジトリ（zoo2、zeee、AuthZ、emoji、oki、zoo2-infr
 
 - Issue に `plan: approved` ラベルを付けると、制御盤が定期ポーリングして build タスクを作成する
 - タスク種別は `task:code` / `task:docs` / `task:tests` で指定でき、無指定時は `code` になる
-- build タスクは常駐ワーカーが CLI で取得し、`repo/` を実装して結果を提出する。制御盤の検証を通った候補は draft PR になる
+- build タスクは常駐ワーカーが CLI で取得し、`repo/` を実装して結果を提出する。制御盤の検証を通った候補は PR になる
 - 常駐ワーカーは `task next` / `task wait` に `--kind build` / `--kind review` を指定して取得するタスク種別を絞り込める。無指定時は build / review の両方を処理する
-- draft PR は別 worker による独立レビューと CI が成功すると auto-merge される
+- PR は別 worker による独立レビューと CI が成功すると auto-merge される
 - Issue が close されたり `plan: approved` が外れたりすると、その Issue の未実行（queued / running）の build タスクはポーリング時にキャンセルされ、PR は作られない。作成済みの PR は自動で閉じない
 - 運用者は運用者 API または CLI（`zli-factory admin task cancel`）で queued / running の build・review タスクをキャンセルできる
 - 失敗や人間の判断が必要な場合は自動マージせず、人間へエスカレーションされる

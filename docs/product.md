@@ -26,7 +26,7 @@ zoo2 は 2026 年 12 月だけで 100 件以上マージされ、個人が LLM �
 - **レビュー**: PR の変更をハーネスがレビューし、中立の判定と指摘を制御盤が GitHub の check run とコメントで返す。Phase 1 は shadow 運用で、必須チェックにはしない
 - **スイープ**: LLM を使わない決定的な定期検査で、red main、止まった PR / CI、更新のない PR、古い未割り当て issue を見つけ、issue の作成・更新だけを行う。PR コメントは出さない
 - **トリアージと計画**: issue を分類し、direction からタスクボードを作る。`plan: approved` は人間だけが付ける
-- **ビルドと修正**: 承認済みタスクをハーネスがタスク作業ツリーで実装し、差分を提出する。制御盤が検証を通った候補だけを draft PR にする。1 タスク 1 PR、失敗試行では PR を作らない
+- **ビルドと修正**: 承認済みタスクをハーネスがタスク作業ツリーで実装し、差分を提出する。制御盤が検証を通った候補だけを PR にする。1 タスク 1 PR、失敗試行では PR を作らない
 - **自律マージ**: 人間が base ポリシーで事前承認した範囲と条件を満たす変更は、per-PR の人間承認なしで自動マージする
 - **フィードバック**: 利用者やエージェントの改善報告を GitHub issue に集約する
 - **複数リポジトリ**: 同じルールと観測で複数リポジトリを扱う
@@ -95,14 +95,14 @@ zoo2 は 2026 年 12 月だけで 100 件以上マージされ、個人が LLM �
 - Issue が close された、または `plan: approved` ラベルが外れた場合、その Issue に紐づく未実行（queued / running）の build タスクは不要になったものとして扱う。制御盤は Issue ポーリング時（および issues webhook の closed / `plan: approved` unlabeled 通知時）にそれらのタスクをキャンセルし、キャンセル済みタスクの提出は拒否する。close だけでなくラベルを外した場合も対象とし、すでに PR を作成・更新した build タスクと投稿済み review はキャンセルもロールバックもせず、作成済み PR は人間が扱う。キャンセル済みの build タスクがある Issue は、同じ Issue 番号で自動再投入しない
 - 運用者は運用者 API `POST /api/admin/tasks/cancel`（`{"task_id":"..."}`、および `POST /api/admin/tasks/{task_id}/cancel`）と CLI `zli-factory admin task cancel` で、queued / running の build・review タスクをキャンセルできる。キャンセルされたタスクはワーカーへ渡されず、実行中のワーカーが提出しても拒否され、PR の作成・更新や check run / コメント投稿は行わない。投稿済みのタスクはキャンセルできない。同じタスクへのキャンセル再送は成功として扱う
 - 制御盤はビルドタスクの作業ツリー（base スナップショット、base ポリシー、依頼内容）を配布する。ハーネスは作業ツリーで実装し、要約の `result.json` と差分を CLI で提出する
-- 制御盤が事前ゲート（結果スキーマ、変更パスが許可範囲内、保護パスなし、変更上限、Secret 検査、対象タスク種別）を通した候補だけを GitHub App で draft PR にする。失敗試行では PR を開かない
-- 1 タスク 1 PR。fix round は新しい PR を作らず、同じ draft PR の head ブランチに現在の head を親とするコミットを追加して更新する
+- 制御盤が事前ゲート（結果スキーマ、変更パスが許可範囲内、保護パスなし、変更上限、Secret 検査、対象タスク種別）を通した候補だけを GitHub App で PR にする。失敗試行では PR を開かない
+- 1 タスク 1 PR。fix round は新しい PR を作らず、同じ PR の head ブランチに現在の head を親とするコミットを追加して更新する
 - review の verdict が `changes_required` の場合、または必須 CI check が完了して失敗した場合は、base ポリシーの `limits.max_fix_rounds` の範囲で fix build タスクを制御盤が自動投入する。fix タスクの依頼内容には元の依頼と review の findings / summary（または失敗した必須 CI check）を含め、最新の PR head の repo snapshot と base ポリシーを配布する
 - 同じ PR に対する fix タスクが待機中または実行中のとき、および上限に達したときは重複投入しない。`needs_human` / `abstain`、CI 未完了、review 未記録、保護パス・Secret・許可外パス違反は fix タスクを投入せず人間へエスカレーションする
-- fix タスクの提出も事前ゲートを通し、失敗した場合はブランチを更新しない。更新後は新しい head に対して独立レビューを自動投入し、build を担当した worker はその review タスクを取得できない。再レビューが pass で必須 check が成功すれば既存の auto-merge ゲートで draft を ready にして squash merge する
+- fix タスクの提出も事前ゲートを通し、失敗した場合はブランチを更新しない。更新後は新しい head に対して独立レビューを自動投入し、build を担当した worker はその review タスクを取得できない。再レビューが pass で必須 check が成功すれば既存の auto-merge ゲートで squash merge する
 - PR 本文にタスクと検証内容を記録する
-- draft PR の独立レビューは build と別の worker owner が行う。制御盤は build を担当した worker が同じ PR の review タスクを取得・提出できないようにする
-- 自動マージ適格性は、product.md の条件に加えて base ポリシーの許可パス・許可タスク種別・変更上限・必須チェックを満たすかで決める。適格なら draft を ready にして squash merge し、不適格なら理由を記録して PR を残し人間へエスカレーションする
+- PR の独立レビューは build と別の worker owner が行う。制御盤は build を担当した worker が同じ PR の review タスクを取得・提出できないようにする
+- 自動マージ適格性は、product.md の条件に加えて base ポリシーの許可パス・許可タスク種別・変更上限・必須チェックを満たすかで決める。適格なら squash merge し、不適格なら理由を記録して PR を残し人間へエスカレーションする
 - auto-merge の定期判定では、同じ PR に複数の build タスクがある場合、最新の build タスク（fix_round が最大、同じなら task_id が新しい方）の outcome が merged の PR は対象外とし、ログも出さない。最新の build タスクが未マージなら従来どおり判定対象にする
 - auto-merge の定期判定・一括判定は PR ごとに独立して評価し、1 つの PR の判定やマージが失敗しても、その PR に理由を記録して後続の PR の判定を続ける。マージできない PR は自動マージせず人間へエスカレーションする
 - auto-merge の定期判定ログは PR ごとに直前の内容（eligible / merged / reasons）を保持し、初回・内容の変化時・マージ時だけ出す。同じ内容が連続する間はログを出さず、定期判定の戻り値は従来どおり全対象を返す
