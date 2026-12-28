@@ -27,7 +27,7 @@
 - Issue #18 の要望を受けて、Issue 起票 → plan タスクによる計画提示 → 自動承認または人間の `plan: approved` → build の最小フローを実装した。Issue に最初から `plan: approved` を付ける必要をなくし、計画は Issue コメントとして提示する。自動承認は AI の判断ではなく base ポリシーの事前承認範囲（`auto_merge.enabled`、`allowed_task_types`、`allow_paths`、保護パス、`max_changed_files`）で決め、範囲外は人間に残す。plan は base ポリシーの `agents.plan` が有効なリポジトリだけで動く。Phase 3 の本格的な triage / タスクボードを先回りせず、Issue 駆動の垂直スライスとして Phase 2 に前倒しした
 - 2 種類以上のハーネス確認、テスト用リポジトリでの本格 shadow 運用、評価ラベル付けはこれから
 - Phase 2 強化 Wave 1 を実装した。コンフリクト時の base 追従 fix build タスク、評価・計測 API / CLI（`/api/admin/metrics`、`admin metrics`）、ハーネス非依存のタスク契約適合テストと 2 種類目ハーネス向け手順、脅威モデルと提出検証の Secret 検査強化を追加した
-- Wave 2 として、独立検証タスク（`verify`）と `checks.verify.required` ゲート、plan 契約 v2 と相談 / 設計 / 実装依頼の分離、GitHub API の一時失敗リトライとタスク滞留の検知・周期ログの重複抑制を進める
+- Phase 2 強化 Wave 2 を実装した。`checks.verify.required` による独立検証タスク（`verify`、builder とは別 worker 必須、check run `zli-factory/verify`、`changes_required` の fix 連携）、plan 契約 v2（受け入れ条件・テスト方針・リスク・タスク分割・確認点）と `request:consult` / `request:design` / `request:implement` の分離・`plan: rejected` / `plan: replan`、GitHub API の一時失敗リトライ、待機 / 長時間 running の滞留検知と周期ログ重複抑制を追加した
 
 ## フェーズ計画
 
