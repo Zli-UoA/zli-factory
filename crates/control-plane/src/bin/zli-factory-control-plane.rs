@@ -4,8 +4,8 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use zli_factory_control_plane::{
-    serve_with_options, ControlPlane, ControlPlaneConfig, GitHubAppConfig, GitHubForge,
-    HttpOptions, SqlitePersistence, SweepConfig, SystemClock,
+    serve_with_options, AutoMergeLogTracker, ControlPlane, ControlPlaneConfig, GitHubAppConfig,
+    GitHubForge, HttpOptions, SqlitePersistence, SweepConfig, SystemClock,
 };
 
 const MAX_SECRET_FILE_BYTES: u64 = 64 * 1024;
@@ -193,6 +193,7 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
         let auto_merge_repos = sweep_repos.clone();
         let interval_secs = args.auto_merge_interval_seconds;
         tokio::spawn(async move {
+            let mut log_tracker = AutoMergeLogTracker::new();
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(interval_secs)).await;
                 for repo in &auto_merge_repos {
@@ -202,15 +203,10 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
                         tokio::task::spawn_blocking(move || plane.run_auto_merge(&repo)).await;
                     match result {
                         Ok(Ok(reports)) => {
-                            for report in reports {
-                                eprintln!(
-                                    "auto-merge {}#{}: eligible={} merged={} reasons={}",
-                                    report.repo,
-                                    report.pull_request,
-                                    report.eligible,
-                                    report.merged,
-                                    report.reasons.join("; ")
-                                );
+                            for report in &reports {
+                                if let Some(line) = log_tracker.observe(report) {
+                                    eprintln!("{line}");
+                                }
                             }
                         }
                         Ok(Err(err)) => eprintln!("auto-merge failed: {err}"),

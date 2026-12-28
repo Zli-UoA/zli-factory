@@ -1,5 +1,6 @@
 //! zli-factory 制御盤のタスク API・検証・投稿・スイープ・自律 build レーン。
 
+mod auto_merge_log;
 pub mod clock;
 pub mod control_plane;
 pub mod error;
@@ -12,6 +13,7 @@ pub mod publication;
 pub mod store;
 mod sweep;
 
+pub use auto_merge_log::AutoMergeLogTracker;
 pub use clock::{Clock, SystemClock};
 pub use control_plane::{
     AuditEvent, AutoMergeReport, BuildRecord, ControlPlane, ControlPlaneConfig, ReviewRecord,
