@@ -131,6 +131,7 @@ struct LoginArgs {
 enum TaskKindArg {
     Build,
     Review,
+    Plan,
 }
 
 impl TaskKindArg {
@@ -138,6 +139,7 @@ impl TaskKindArg {
         match self {
             TaskKindArg::Build => "build",
             TaskKindArg::Review => "review",
+            TaskKindArg::Plan => "plan",
         }
     }
 }
@@ -147,7 +149,7 @@ struct NextTaskArgs {
     /// タスクを展開するディレクトリ。省略時は一時ディレクトリを作る
     #[arg(long)]
     task_dir: Option<PathBuf>,
-    /// 取得するタスク種別（build / review）。省略時は両方を対象にする
+    /// 取得するタスク種別（build / review / plan）。省略時はすべてを対象にする
     #[arg(long, value_enum)]
     kind: Option<TaskKindArg>,
     /// 機械可読な JSON で出力する
@@ -160,7 +162,7 @@ struct WaitTaskArgs {
     /// タスクを展開するディレクトリ。省略時は一時ディレクトリを作る
     #[arg(long)]
     task_dir: Option<PathBuf>,
-    /// 取得するタスク種別（build / review）。省略時は両方を対象にする
+    /// 取得するタスク種別（build / review / plan）。省略時はすべてを対象にする
     #[arg(long, value_enum)]
     kind: Option<TaskKindArg>,
     /// 待機する最大秒数

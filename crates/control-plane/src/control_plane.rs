@@ -206,6 +206,7 @@ impl TaskKind {
         match value.trim() {
             "review" => Some(TaskKind::Review),
             "build" => Some(TaskKind::Build),
+            "plan" => Some(TaskKind::Plan),
             _ => None,
         }
     }
@@ -1590,7 +1591,17 @@ impl ControlPlane {
     ) -> Result<Vec<String>, ControlPlaneError> {
         let mut state = self.state.lock().unwrap();
         let now = self.now();
-        let auto_approved_builds = auto_approved_build_task_ids(&state);
+        let auto_approved_issues = auto_approved_plan_issue_numbers(&state);
+        let in_flight_plan_issues: BTreeSet<u64> = state
+            .tasks
+            .values()
+            .filter(|task| {
+                task.task_kind == TaskKind::Plan
+                    && task.repo == repo
+                    && task.state == TaskState::Running
+            })
+            .filter_map(|task| task.plan.as_ref().and_then(|plan| plan.issue_number))
+            .collect();
         let issue_numbers: BTreeSet<u64> = state
             .tasks
             .values()
@@ -1607,7 +1618,9 @@ impl ControlPlane {
                 if !open_issues.contains(&issue_number) {
                     return true;
                 }
-                !approved_issues.contains(&issue_number) && !auto_approved_builds.contains(&task.id)
+                !approved_issues.contains(&issue_number)
+                    && !auto_approved_issues.contains(&issue_number)
+                    && !in_flight_plan_issues.contains(&issue_number)
             })
             .filter_map(|task| task.build.as_ref().and_then(|build| build.issue_number))
             .collect();
@@ -1648,15 +1661,14 @@ impl ControlPlane {
             ));
         }
         let mut state = self.state.lock().unwrap();
-        let auto_approved_builds = auto_approved_build_task_ids(&state);
-        let has_auto_approved = state.tasks.values().any(|task| {
-            task.task_kind == TaskKind::Build
+        let auto_approved_issues = auto_approved_plan_issue_numbers(&state);
+        let plan_in_flight = state.tasks.values().any(|task| {
+            task.task_kind == TaskKind::Plan
                 && task.repo == repo
-                && matches!(task.state, TaskState::Queued | TaskState::Running)
-                && task.build.as_ref().and_then(|build| build.issue_number) == Some(issue_number)
-                && auto_approved_builds.contains(&task.id)
+                && task.state == TaskState::Running
+                && task.plan.as_ref().and_then(|plan| plan.issue_number) == Some(issue_number)
         });
-        if has_auto_approved {
+        if auto_approved_issues.contains(&issue_number) || plan_in_flight {
             return Ok(Vec::new());
         }
         let now = self.now();
@@ -2071,7 +2083,9 @@ impl ControlPlane {
         let worker_id = Self::auth_locked(&state, token)?;
         let requested_kind = match kind {
             Some(value) => Some(TaskKind::parse(value).ok_or_else(|| {
-                ControlPlaneError::InvalidRequest("task kind must be build or review".to_string())
+                ControlPlaneError::InvalidRequest(
+                    "task kind must be build, review, or plan".to_string(),
+                )
             })?),
             None => None,
         };
@@ -2759,8 +2773,8 @@ impl ControlPlane {
             self.persist_state(&state)?;
         }
 
-        // build タスクの投入結果を確定させてから、コメント内容と保存する状態を決める。
         let mut build_task_id: Option<String> = None;
+        let mut created_build_task = false;
         if auto_eligible {
             match self.enqueue_build_inner(BuildEnqueueRequest {
                 repo: &repo,
@@ -2771,7 +2785,10 @@ impl ControlPlane {
                 task_type: Some(&plan.task_type),
                 plan_context: Some((&result.summary, &result.paths)),
             }) {
-                Ok((task_id, _)) => build_task_id = Some(task_id),
+                Ok((task_id, was_created)) => {
+                    created_build_task = was_created;
+                    build_task_id = Some(task_id);
+                }
                 Err(err) => {
                     reasons.push(format!("build task enqueue failed: {err}"));
                 }
@@ -2785,7 +2802,7 @@ impl ControlPlane {
         let comment_body = plan_comment_body(&result, build_task_id.is_some());
 
         let now = self.now();
-        let response = {
+        let outcome_result: Result<PlanSubmitResponse, ControlPlaneError> = (|| {
             let mut state = self.state.lock().unwrap();
             let worker_now = Self::auth_locked(&state, token)?;
             if worker_now != worker_id {
@@ -2885,9 +2902,30 @@ impl ControlPlane {
                 plan_outcome_response(&request.task_id, Some(issue_number), outcome)
             };
             self.persist_state(&state)?;
-            response
-        };
-        Ok(response)
+            Ok(response)
+        })();
+        if outcome_result.is_err() && created_build_task {
+            if let Some(build_task_id) = build_task_id.as_deref() {
+                self.rollback_build_task(build_task_id)?;
+            }
+        }
+        outcome_result
+    }
+
+    fn rollback_build_task(&self, task_id: &str) -> Result<(), ControlPlaneError> {
+        let mut state = self.state.lock().unwrap();
+        if state.tasks.remove(task_id).is_some() {
+            state.queue.retain(|id| id != task_id);
+            let now = self.now();
+            state.audit.push(AuditEvent {
+                at: now,
+                kind: "build_task_rolled_back".to_string(),
+                worker_id: None,
+                task_id: Some(task_id.to_string()),
+            });
+            self.persist_state(&state)?;
+        }
+        Ok(())
     }
 
     /// 1 つの build PR の auto-merge 適格性を判定し、適格なら squash merge する。
@@ -3686,16 +3724,17 @@ impl ControlPlane {
     }
 }
 
-fn auto_approved_build_task_ids(state: &State) -> BTreeSet<String> {
+fn auto_approved_plan_issue_numbers(state: &State) -> BTreeSet<u64> {
     state
         .tasks
         .values()
         .filter_map(|task| {
-            let outcome = task.plan.as_ref()?.outcome.as_ref()?;
+            let plan = task.plan.as_ref()?;
+            let outcome = plan.outcome.as_ref()?;
             if outcome.status != "auto_approved" {
                 return None;
             }
-            outcome.build_task_id.clone()
+            plan.issue_number
         })
         .collect()
 }
@@ -7166,6 +7205,30 @@ mod tests {
     }
 
     #[test]
+    fn task_kind_parse_supports_plan_and_worker_can_select_plan_kind() {
+        assert_eq!(TaskKind::parse("plan"), Some(TaskKind::Plan));
+        assert_eq!(TaskKind::parse("build"), Some(TaskKind::Build));
+        assert_eq!(TaskKind::parse("review"), Some(TaskKind::Review));
+        assert_eq!(TaskKind::parse("fix"), None);
+
+        let (forge, _clock, plane) = setup_build_with_policy(plan_policy());
+        forge.put_issue(
+            "Zli-UoA/zoo2",
+            approved_issue(9, "Plan me", "body", &["task:code"]),
+        );
+        plane.poll_issues("Zli-UoA/zoo2").unwrap();
+        assert!(plane
+            .next_task_with_kind("builder-token-123", Some("build"))
+            .unwrap()
+            .is_none());
+        let plan_task = plane
+            .next_task_with_kind("builder-token-123", Some("plan"))
+            .unwrap()
+            .expect("plan task");
+        assert_eq!(plan_task.task_kind, "plan");
+    }
+
+    #[test]
     fn plan_task_auto_approves_within_policy_and_feeds_plan_to_build() {
         let (forge, _clock, plane) = setup_build_with_policy(plan_policy());
         forge.put_issue(
@@ -7330,6 +7393,7 @@ mod tests {
             plane.plan_records(Some("Zli-UoA/zoo2"))[0].status,
             "running"
         );
+        assert!(plane.build_records(Some("Zli-UoA/zoo2")).is_empty());
 
         forge.set_fail_issue_comments(false);
         let response = plane
