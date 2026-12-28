@@ -14,14 +14,14 @@ pub mod task_package;
 pub mod time;
 
 pub use build_task::{
-    build_result_schema, collect_worktree_changes, validate_build_result, BuildResult,
-    BuildTaskInput, BuildTaskSpec, WorktreeChange,
+    build_result_schema, collect_worktree_changes, validate_build_result,
+    validate_build_result_with_secrets, BuildResult, BuildTaskInput, BuildTaskSpec, WorktreeChange,
 };
 pub use ci::{CiCheck, CiState, CiStatus};
 pub use error::{ErrorKind, Result, WorkerError};
 pub use plan_task::{
-    build_plan_task_package, plan_result_schema, validate_plan_result, PlanResult, PlanTaskInput,
-    PlanTaskSpec,
+    build_plan_task_package, plan_result_schema, validate_plan_result,
+    validate_plan_result_with_secrets, PlanResult, PlanTaskInput, PlanTaskSpec,
 };
 pub use protocol::{
     ApiError, AutoMergeMetrics, BuildMetrics, BuildSubmitRequest, BuildSubmitResponse,

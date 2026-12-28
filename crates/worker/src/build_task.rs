@@ -250,18 +250,18 @@ pub fn build_task_package(input: BuildTaskInput) -> Result<(TaskMetadata, Vec<Ta
     Ok((metadata, files))
 }
 
-fn secret_labels(value: &serde_json::Value, labels: &mut BTreeSet<String>) {
+fn secret_labels(value: &serde_json::Value, secrets: &[String], labels: &mut BTreeSet<String>) {
     match value {
-        serde_json::Value::String(text) => labels.extend(scan_text(text, &[])),
+        serde_json::Value::String(text) => labels.extend(scan_text(text, secrets)),
         serde_json::Value::Array(items) => {
             for item in items {
-                secret_labels(item, labels);
+                secret_labels(item, secrets, labels);
             }
         }
         serde_json::Value::Object(map) => {
             for (key, child) in map {
-                labels.extend(scan_text(key, &[]));
-                secret_labels(child, labels);
+                labels.extend(scan_text(key, secrets));
+                secret_labels(child, secrets, labels);
             }
         }
         _ => {}
@@ -280,16 +280,21 @@ fn reject_secrets(labels: &BTreeSet<String>) -> Result<()> {
 
 /// build タスクの `result.json` を検証する。Secret の値はエラーに含めない。
 pub fn validate_build_result(bytes: &[u8]) -> Result<BuildResult> {
+    validate_build_result_with_secrets(bytes, &[])
+}
+
+/// 既知の Secret（制御盤の auth トークンなど）も含めて build 結果を検証する。
+pub fn validate_build_result_with_secrets(bytes: &[u8], secrets: &[String]) -> Result<BuildResult> {
     if bytes.len() > zli_factory_core::MAX_RESULT_BYTES {
         return Err(WorkerError::input("build result is too large"));
     }
     let text = std::str::from_utf8(bytes)
         .map_err(|_| WorkerError::input("build result is not valid UTF-8"))?;
 
-    let mut secret_hits: BTreeSet<String> = scan_text(text, &[]).into_iter().collect();
+    let mut secret_hits: BTreeSet<String> = scan_text(text, secrets).into_iter().collect();
     let value: serde_json::Value = serde_json::from_str(text)
         .map_err(|_| WorkerError::input("build result is not valid JSON"))?;
-    secret_labels(&value, &mut secret_hits);
+    secret_labels(&value, secrets, &mut secret_hits);
     reject_secrets(&secret_hits)?;
 
     let Some(object) = value.as_object() else {
@@ -694,6 +699,25 @@ mod tests {
         let err = validate_build_result(raw.as_bytes()).unwrap_err();
         assert_eq!(err.kind(), crate::error::ErrorKind::Input);
         assert!(!err.to_string().contains(&token));
+    }
+
+    #[test]
+    fn rejects_known_token_in_build_result_without_echoing_value() {
+        let token = "poc-worker-token-value";
+        let raw = serde_json::json!({"summary": format!("leaked {token}")}).to_string();
+        let err =
+            validate_build_result_with_secrets(raw.as_bytes(), &[token.to_string()]).unwrap_err();
+        assert_eq!(err.kind(), crate::error::ErrorKind::Input);
+        assert!(err.to_string().contains("secret detected"));
+        assert!(err.to_string().contains("known-auth-secret"));
+        assert!(!err.to_string().contains(token));
+
+        // JSON の Unicode エスケープでもパース後の値で検出する
+        let escaped = r#"{"summary":"leaked \u0070oc-worker-token-value"}"#;
+        let err = validate_build_result_with_secrets(escaped.as_bytes(), &[token.to_string()])
+            .unwrap_err();
+        assert_eq!(err.kind(), crate::error::ErrorKind::Input);
+        assert!(!err.to_string().contains(token));
     }
 
     fn unpacked_task() -> (tempfile::TempDir, std::path::PathBuf) {
