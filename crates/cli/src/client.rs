@@ -4,7 +4,7 @@ use reqwest::Method;
 use serde::de::DeserializeOwned;
 use std::time::Duration;
 use zli_factory_worker::{
-    ApiError, BuildSubmitResponse, CancelTaskResponse, ErrorKind, NextTaskResponse,
+    ApiError, BuildSubmitResponse, CancelTaskResponse, ErrorKind, MetricsReport, NextTaskResponse,
     PlanSubmitResponse, Result, SubmitBuildRequest, SubmitRequest, SubmitResponse,
     TaskActionRequest, TaskActionResponse, WorkerError, WorkerStatus,
 };
@@ -127,6 +127,27 @@ impl ApiClient {
             .map_err(|_| WorkerError::internal("cannot encode plan submit request"))?;
         self.request(Method::POST, "/api/tasks/submit-plan", Some(body))
     }
+
+    pub fn metrics(&self, repo: Option<&str>) -> Result<MetricsReport> {
+        let path = match repo {
+            Some(repo) => format!("/api/admin/metrics?repo={}", encode_query_value(repo)),
+            None => "/api/admin/metrics".to_string(),
+        };
+        self.request(Method::GET, &path, None)
+    }
+}
+
+fn encode_query_value(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+    encoded
 }
 
 fn handle_response<T: DeserializeOwned>(
@@ -442,6 +463,74 @@ mod tests {
         assert_eq!(sent["task_id"], "task-1");
         assert_eq!(sent["fencing_token"], 8);
         assert_eq!(sent["result_json"], request.result_json);
+    }
+
+    #[test]
+    fn admin_metrics_requests_admin_endpoint_with_optional_repo_filter() {
+        let body = r#"{
+            "repo": "Zli-UoA/zoo2",
+            "generated_at": 1234,
+            "audit_events": 2,
+            "audit_event_kinds": {"task_queued": 1, "task_claimed": 1},
+            "first_event_at": 1200,
+            "last_event_at": 1300,
+            "builds": {
+                "total": 1, "merged": 0, "escalated": 0, "pr_created": 1,
+                "pr_updated": 0, "queued": 0, "running": 0, "failed": 0,
+                "cancelled": 0, "by_status": {"pr_created": 1},
+                "fix_rounds_total": 0, "fix_tasks": 0
+            },
+            "plans": {
+                "total": 0, "auto_approved": 0, "awaiting_human": 0, "running": 0,
+                "queued": 0, "failed": 0, "cancelled": 0, "by_status": {}
+            },
+            "reviews": {
+                "total": 1, "pass": 1, "changes_required": 0, "needs_human": 0,
+                "abstain": 0, "by_verdict": {"pass": 1},
+                "first_posted_at": 1200, "last_posted_at": 1200
+            },
+            "auto_merge": {"merged": 0, "escalated": 0, "pending": 1, "other": 0},
+            "queue": {
+                "queued": 1, "running": 0, "waiting_for_worker_limit": 1,
+                "waiting_reasons": {"worker_daily_limit": 1}
+            },
+            "workers": {
+                "total": 2, "active_workers": 0, "active_tasks": 0, "paused": 0,
+                "limit_blocked": 1, "daily_limit_reached": 1,
+                "concurrent_limit_reached": 0
+            }
+        }"#;
+        let (url, handle) = mock_server("200 OK", body);
+        let client = ApiClient::new(&url, "admin-token-value").unwrap();
+        let report = client.metrics(Some("Zli-UoA/zoo2")).unwrap();
+        assert_eq!(report.repo.as_deref(), Some("Zli-UoA/zoo2"));
+        assert_eq!(report.builds.total, 1);
+        assert_eq!(report.builds.pr_created, 1);
+        assert_eq!(report.reviews.pass, 1);
+        assert_eq!(
+            report.queue.waiting_reasons.get("worker_daily_limit"),
+            Some(&1)
+        );
+        assert_eq!(report.workers.total, 2);
+        let raw = handle.join().unwrap();
+        let (head, _) = raw.split_once("\r\n\r\n").unwrap();
+        assert_eq!(
+            head.lines().next().unwrap(),
+            "GET /api/admin/metrics?repo=Zli-UoA%2Fzoo2 HTTP/1.1"
+        );
+        let lower = head.to_ascii_lowercase();
+        assert!(lower.contains("authorization: bearer admin-token-value"));
+
+        let (url, handle) = mock_server("200 OK", body);
+        let client = ApiClient::new(&url, "admin-token-value").unwrap();
+        let report = client.metrics(None).unwrap();
+        assert_eq!(report.builds.total, 1);
+        let raw = handle.join().unwrap();
+        let (head, _) = raw.split_once("\r\n\r\n").unwrap();
+        assert_eq!(
+            head.lines().next().unwrap(),
+            "GET /api/admin/metrics HTTP/1.1"
+        );
     }
 
     #[test]

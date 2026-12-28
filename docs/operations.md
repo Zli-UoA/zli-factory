@@ -38,6 +38,29 @@
   - キュー内の各タスクについて、取得可能なら `waiting_reason: null`、上限待ちなら `worker_daily_limit` / `worker_concurrent_limit` / `worker_limits`、停止中なら `all_workers_paused`、対象ワーカーがいなければ `no_eligible_worker` を返す
   - `detail` に該当ワーカーの日次カウントや並列使用状況を表示する
 
+## 評価・計測（メトリクス）
+
+常駐運用の評価のため、build・plan・review・auto-merge・fix round・キュー・ワーカーの状態を集計したレポートを取得できる。
+
+- 管理 API: `GET /api/admin/metrics`
+  - 認証は他の管理 API と同じく `Authorization: Bearer <admin token>` を使う
+  - 任意の `repo` クエリ（例: `GET /api/admin/metrics?repo=Zli-UoA%2Fzoo2`）で対象リポジトリに絞る。省略時は全リポジトリ
+  - `repo` 指定時は build / plan / review / queue / 監査イベントをそのリポジトリのタスクに絞る。ワーカーの状態はリポジトリに紐づかないため制御盤全体の値を返す
+- CLI: `zli-factory admin metrics`
+  - 例: `zli-factory admin metrics --admin-token <admin token> --repo Zli-UoA/zoo2 --json`
+  - `--server` を省略すると `login` 済みの server を使う
+  - `--json` を付けると機械可読な JSON を出力する
+
+取得できる項目の概要:
+
+- `builds`: build の総数とステータス内訳（`merged` / `escalated` / `pr_created` / `pr_updated` / `queued` / `running` / `failed` / `cancelled`）、fix round の合計と fix タスク数
+- `plans`: plan の総数とステータス内訳（`auto_approved` / `awaiting_human` / `running` / `queued` / `failed` / `cancelled`）
+- `reviews`: 投稿済み review の総数と verdict 内訳（`pass` / `changes_required` / `needs_human` / `abstain`）、最初と最後の投稿時刻
+- `auto_merge`: build outcome から集計した auto-merge の成否（`merged` / `escalated` / 判定待ち / その他）
+- `queue`: キューの `queued` / `running`、上限待ち件数、待機理由ごとの件数
+- `workers`: ワーカー数、実行中タスクを持つワーカー数と active タスク数、一時停止中、日次・並列上限で待機中のワーカー数
+- `audit_events` / `audit_event_kinds`: 監査イベントの件数と種別内訳、最初と最後のイベント時刻（`repo` 指定時はそのリポジトリのタスクに紐づくイベント）
+
 ## ワーカー側の status とログ
 
 - CLI の `status`（および `login` / `pause` / `resume`）は自分の上限、当日カウント、`daily_reset_at`、実行中タスク ID、上限到達フラグ、待機理由、上限待ちのキュー件数を表示する

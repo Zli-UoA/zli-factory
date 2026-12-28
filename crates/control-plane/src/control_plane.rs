@@ -12,7 +12,7 @@ use crate::store::Persistence;
 use crate::sweep::{body_has_marker, detect_problems};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use zli_factory_core::{
@@ -25,6 +25,10 @@ use zli_factory_worker::{
     BuildSubmitRequest, BuildSubmitResponse, BuildTaskInput, BuildTaskSpec, CiState, PlanResult,
     PlanSubmitResponse, PlanTaskInput, PlanTaskSpec, PostedSummary, SubmitRequest, SubmitResponse,
     TaskActionResponse, TaskEnvelope, TaskFile, TaskPackageFile, TaskPackageInput, WorkerStatus,
+};
+pub use zli_factory_worker::{
+    AutoMergeMetrics, BuildMetrics, MetricsReport, PlanMetrics, QueueMetrics, ReviewMetrics,
+    WorkerMetrics,
 };
 
 /// PR 作成・更新直後は GitHub API が古い head を返すことがあるため、
@@ -98,7 +102,7 @@ pub struct QueuedTaskInfo {
 }
 
 /// 制御盤のキュー状態と上限待ちの可視化。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueStatus {
     pub queued_tasks: usize,
     pub running_tasks: usize,
@@ -3793,6 +3797,195 @@ impl ControlPlane {
 
     pub fn audit_events(&self) -> Vec<AuditEvent> {
         self.state.lock().unwrap().audit.clone()
+    }
+
+    /// 評価・計測用に、build / plan / review / auto-merge / キュー / ワーカーの集計を返す。
+    /// `repo` を指定すると、そのリポジトリのタスクに紐づく集計に絞る。
+    pub fn metrics(&self, repo: Option<&str>) -> MetricsReport {
+        let builds = self.build_records(repo);
+        let plans = self.plan_records(repo);
+        let reviews = self.review_records(repo, None);
+        let queue_status = self.queue_status().unwrap_or_default();
+        let workers = self.list_workers().unwrap_or_default();
+        let audit_events = self.audit_events();
+        let (repo_task_ids, repo_running) = match repo {
+            Some(repo) => {
+                let state = self.state.lock().unwrap();
+                let ids: BTreeSet<String> = state
+                    .tasks
+                    .values()
+                    .filter(|task| task.repo == repo)
+                    .map(|task| task.id.clone())
+                    .collect();
+                let running = state
+                    .tasks
+                    .values()
+                    .filter(|task| task.repo == repo && task.state == TaskState::Running)
+                    .count();
+                (Some(ids), Some(running))
+            }
+            None => (None, None),
+        };
+
+        let mut builds_metrics = BuildMetrics::default();
+        let mut auto_merge = AutoMergeMetrics::default();
+        for record in &builds {
+            builds_metrics.total += 1;
+            *builds_metrics
+                .by_status
+                .entry(record.status.clone())
+                .or_insert(0) += 1;
+            match record.status.as_str() {
+                "merged" => builds_metrics.merged += 1,
+                "escalated" => builds_metrics.escalated += 1,
+                "pr_created" => builds_metrics.pr_created += 1,
+                "pr_updated" => builds_metrics.pr_updated += 1,
+                "queued" => builds_metrics.queued += 1,
+                "running" => builds_metrics.running += 1,
+                "failed" => builds_metrics.failed += 1,
+                "cancelled" => builds_metrics.cancelled += 1,
+                _ => {}
+            }
+            builds_metrics.fix_rounds_total += u64::from(record.fix_round);
+            if record.fix_round > 0 {
+                builds_metrics.fix_tasks += 1;
+            }
+            match record.status.as_str() {
+                "merged" => auto_merge.merged += 1,
+                "escalated" => auto_merge.escalated += 1,
+                "pr_created" | "pr_updated" => auto_merge.pending += 1,
+                _ => auto_merge.other += 1,
+            }
+        }
+
+        let mut plans_metrics = PlanMetrics::default();
+        for record in &plans {
+            plans_metrics.total += 1;
+            *plans_metrics
+                .by_status
+                .entry(record.status.clone())
+                .or_insert(0) += 1;
+            match record.status.as_str() {
+                "auto_approved" => plans_metrics.auto_approved += 1,
+                "awaiting_human" => plans_metrics.awaiting_human += 1,
+                "running" => plans_metrics.running += 1,
+                "queued" => plans_metrics.queued += 1,
+                "failed" => plans_metrics.failed += 1,
+                "cancelled" => plans_metrics.cancelled += 1,
+                _ => {}
+            }
+        }
+
+        let mut reviews_metrics = ReviewMetrics::default();
+        for record in &reviews {
+            reviews_metrics.total += 1;
+            let verdict = serde_json::from_str::<serde_json::Value>(&record.result_json)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("verdict")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| "unknown".to_string());
+            *reviews_metrics
+                .by_verdict
+                .entry(verdict.clone())
+                .or_insert(0) += 1;
+            match verdict.as_str() {
+                "pass" => reviews_metrics.pass += 1,
+                "changes_required" => reviews_metrics.changes_required += 1,
+                "needs_human" => reviews_metrics.needs_human += 1,
+                "abstain" => reviews_metrics.abstain += 1,
+                _ => {}
+            }
+            reviews_metrics.first_posted_at = Some(
+                reviews_metrics
+                    .first_posted_at
+                    .map_or(record.posted_at, |first| first.min(record.posted_at)),
+            );
+            reviews_metrics.last_posted_at = Some(
+                reviews_metrics
+                    .last_posted_at
+                    .map_or(record.posted_at, |last| last.max(record.posted_at)),
+            );
+        }
+
+        let mut queue_metrics = QueueMetrics {
+            running: repo_running.unwrap_or(queue_status.running_tasks),
+            ..QueueMetrics::default()
+        };
+        for task in &queue_status.tasks {
+            if repo.is_some_and(|repo| task.repo != repo) {
+                continue;
+            }
+            queue_metrics.queued += 1;
+            if let Some(reason) = &task.waiting_reason {
+                *queue_metrics
+                    .waiting_reasons
+                    .entry(reason.clone())
+                    .or_insert(0) += 1;
+                if reason.starts_with("worker_") {
+                    queue_metrics.waiting_for_worker_limit += 1;
+                }
+            }
+        }
+
+        let mut worker_metrics = WorkerMetrics::default();
+        for worker in &workers {
+            worker_metrics.total += 1;
+            worker_metrics.active_tasks += worker.active_tasks as usize;
+            if worker.active_tasks > 0 {
+                worker_metrics.active_workers += 1;
+            }
+            if worker.paused {
+                worker_metrics.paused += 1;
+            }
+            if worker.limit_blocked {
+                worker_metrics.limit_blocked += 1;
+            }
+            if worker.daily_limit_reached {
+                worker_metrics.daily_limit_reached += 1;
+            }
+            if worker.concurrent_limit_reached {
+                worker_metrics.concurrent_limit_reached += 1;
+            }
+        }
+
+        let mut audit_event_kinds: BTreeMap<String, usize> = BTreeMap::new();
+        let mut audit_event_count = 0usize;
+        let mut first_event_at: Option<u64> = None;
+        let mut last_event_at: Option<u64> = None;
+        for event in &audit_events {
+            if let Some(ids) = &repo_task_ids {
+                if event
+                    .task_id
+                    .as_ref()
+                    .is_none_or(|task_id| !ids.contains(task_id))
+                {
+                    continue;
+                }
+            }
+            audit_event_count += 1;
+            *audit_event_kinds.entry(event.kind.clone()).or_insert(0) += 1;
+            first_event_at = Some(first_event_at.map_or(event.at, |first| first.min(event.at)));
+            last_event_at = Some(last_event_at.map_or(event.at, |last| last.max(event.at)));
+        }
+
+        MetricsReport {
+            repo: repo.map(str::to_string),
+            generated_at: self.now(),
+            audit_events: audit_event_count,
+            audit_event_kinds,
+            first_event_at,
+            last_event_at,
+            builds: builds_metrics,
+            plans: plans_metrics,
+            reviews: reviews_metrics,
+            auto_merge,
+            queue: queue_metrics,
+            workers: worker_metrics,
+        }
     }
 }
 
@@ -7934,5 +8127,493 @@ mod tests {
         let response = plane.submit_result("alice-token-123", request).unwrap();
         assert_eq!(response.verdict, "pass");
         assert_eq!(forge.posts().len(), 1);
+    }
+
+    #[test]
+    fn metrics_empty_state_reports_zeroes_for_all_and_scoped_repo() {
+        let forge = Arc::new(FakeForge::new());
+        let clock = Arc::new(TestClock::new(1_234));
+        let plane = ControlPlane::with_clock(forge, ControlPlaneConfig::default(), clock);
+
+        let all = plane.metrics(None);
+        assert_eq!(all.repo, None);
+        assert_eq!(all.generated_at, 1_234);
+        assert_eq!(all.audit_events, 0);
+        assert!(all.audit_event_kinds.is_empty());
+        assert_eq!(all.first_event_at, None);
+        assert_eq!(all.last_event_at, None);
+        assert_eq!(all.builds, BuildMetrics::default());
+        assert_eq!(all.plans, PlanMetrics::default());
+        assert_eq!(all.reviews, ReviewMetrics::default());
+        assert_eq!(all.auto_merge, AutoMergeMetrics::default());
+        assert_eq!(all.queue, QueueMetrics::default());
+        assert_eq!(all.workers, WorkerMetrics::default());
+
+        let scoped = plane.metrics(Some("Zli-UoA/zoo2"));
+        assert_eq!(scoped.repo.as_deref(), Some("Zli-UoA/zoo2"));
+        assert_eq!(scoped.builds.total, 0);
+        assert_eq!(scoped.plans.total, 0);
+        assert_eq!(scoped.reviews.total, 0);
+        assert_eq!(scoped.queue.queued, 0);
+        assert_eq!(scoped.workers.total, 0);
+        assert_eq!(scoped.audit_events, 0);
+    }
+
+    #[test]
+    fn metrics_aggregates_builds_reviews_auto_merge_queue_workers_and_filters_repo() {
+        let forge = Arc::new(FakeForge::new());
+        let policy = build_policy_with_fix(2);
+        let zoo2_base = build_base_with_policy(policy.clone());
+        forge.put_build_base(zoo2_base);
+        let mut other_base = build_base_with_policy(policy);
+        other_base.repo = "Zli-UoA/other".to_string();
+        forge.put_build_base(other_base);
+        let clock = Arc::new(TestClock::new(10_000));
+        let plane = ControlPlane::with_clock(
+            forge.clone(),
+            ControlPlaneConfig {
+                task_timeout_secs: 1000,
+                shadow: false,
+                sweep: SweepConfig::default(),
+            },
+            clock.clone(),
+        );
+        plane
+            .register_worker(
+                "builder",
+                "builder-token-123",
+                WorkerLimits {
+                    max_concurrent: 1,
+                    max_tasks_per_day: 5,
+                },
+            )
+            .unwrap();
+        plane
+            .register_worker(
+                "reviewer",
+                "reviewer-token-123",
+                WorkerLimits {
+                    max_concurrent: 1,
+                    max_tasks_per_day: 4,
+                },
+            )
+            .unwrap();
+
+        // 初回 build -> changes_required -> fix -> 再レビュー pass -> auto-merge
+        let build1 = plane
+            .enqueue_build(
+                "Zli-UoA/zoo2",
+                "main",
+                "Change value",
+                "Make it 2",
+                Some(1),
+                Some("code"),
+            )
+            .unwrap();
+        let build_task = plane
+            .next_task_with_kind("builder-token-123", Some("build"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(build_task.task_id, build1);
+        let response = plane
+            .submit_build_result(
+                "builder-token-123",
+                build_submit_request(
+                    &build1,
+                    build_task.fencing_token,
+                    vec![change(
+                        "crates/app/src/lib.rs",
+                        "M",
+                        Some("pub fn value() -> i32 { 2 }\n"),
+                    )],
+                ),
+            )
+            .unwrap();
+        assert_eq!(response.status, "pr_created");
+        let review1 = plane
+            .next_task_with_kind("reviewer-token-123", Some("review"))
+            .unwrap()
+            .unwrap();
+        plane
+            .submit_result(
+                "reviewer-token-123",
+                submit_request(
+                    &review1.task_id,
+                    review1.fencing_token,
+                    build_changes_result(),
+                ),
+            )
+            .unwrap();
+        clock.advance(10);
+        let escalated = plane.auto_merge_pull_request("Zli-UoA/zoo2", 100).unwrap();
+        assert!(!escalated.merged);
+        assert!(escalated
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("fix task queued")));
+
+        let fix_task = plane
+            .next_task_with_kind("builder-token-123", Some("build"))
+            .unwrap()
+            .unwrap();
+        let fix_response = plane
+            .submit_build_result(
+                "builder-token-123",
+                build_submit_request(
+                    &fix_task.task_id,
+                    fix_task.fencing_token,
+                    vec![change(
+                        "crates/app/src/lib.rs",
+                        "M",
+                        Some("pub fn value() -> i32 { 3 }\n"),
+                    )],
+                ),
+            )
+            .unwrap();
+        assert_eq!(fix_response.status, "pr_updated");
+        let new_head = fix_response.head_sha.clone().unwrap();
+        clock.advance(10);
+        let review2 = plane
+            .next_task_with_kind("reviewer-token-123", Some("review"))
+            .unwrap()
+            .unwrap();
+        plane
+            .submit_result(
+                "reviewer-token-123",
+                submit_request(&review2.task_id, review2.fencing_token, pass_result()),
+            )
+            .unwrap();
+        let mut merged_snapshot = build_pr_snapshot(&new_head, true);
+        merged_snapshot.repo_files[0].content = b"pub fn value() -> i32 { 3 }\n".to_vec();
+        forge.replace_review(merged_snapshot);
+        let merged = plane.auto_merge_pull_request("Zli-UoA/zoo2", 100).unwrap();
+        assert!(merged.merged);
+
+        // zoo2 の追加 review: needs_human / abstain
+        forge.put_review(review(42));
+        let task_id = plane.enqueue_review("Zli-UoA/zoo2", 42).unwrap();
+        let review_task = plane
+            .next_task_with_kind("reviewer-token-123", Some("review"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(review_task.task_id, task_id);
+        clock.advance(5);
+        plane
+            .submit_result(
+                "reviewer-token-123",
+                submit_request(
+                    &review_task.task_id,
+                    review_task.fencing_token,
+                    needs_human_result(),
+                ),
+            )
+            .unwrap();
+
+        forge.put_review(review(43));
+        let task_id = plane.enqueue_review("Zli-UoA/zoo2", 43).unwrap();
+        let review_task = plane
+            .next_task_with_kind("reviewer-token-123", Some("review"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(review_task.task_id, task_id);
+        clock.advance(5);
+        plane
+            .submit_result(
+                "reviewer-token-123",
+                submit_request(
+                    &review_task.task_id,
+                    review_task.fencing_token,
+                    abstain_result(),
+                ),
+            )
+            .unwrap();
+
+        // 別 repo の build は pr_created、review タスクは reviewer の日次上限で待機する
+        let other_build = plane
+            .enqueue_build(
+                "Zli-UoA/other",
+                "main",
+                "Other change",
+                "Body",
+                Some(9),
+                Some("code"),
+            )
+            .unwrap();
+        let other_task = plane
+            .next_task_with_kind("builder-token-123", Some("build"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(other_task.task_id, other_build);
+        let other_response = plane
+            .submit_build_result(
+                "builder-token-123",
+                build_submit_request(
+                    &other_build,
+                    other_task.fencing_token,
+                    vec![change(
+                        "crates/app/src/lib.rs",
+                        "M",
+                        Some("pub fn value() -> i32 { 4 }\n"),
+                    )],
+                ),
+            )
+            .unwrap();
+        assert_eq!(other_response.status, "pr_created");
+
+        // zoo2 の build を running にして active / running を計測する
+        let running_build = plane
+            .enqueue_build(
+                "Zli-UoA/zoo2",
+                "main",
+                "Running change",
+                "Body",
+                Some(2),
+                Some("code"),
+            )
+            .unwrap();
+        let running_task = plane
+            .next_task_with_kind("builder-token-123", Some("build"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(running_task.task_id, running_build);
+
+        let all = plane.metrics(None);
+        assert_eq!(all.repo, None);
+        assert_eq!(all.generated_at, 10_030);
+        assert_eq!(all.builds.total, 4);
+        assert_eq!(all.builds.merged, 1);
+        assert_eq!(all.builds.escalated, 1);
+        assert_eq!(all.builds.pr_created, 1);
+        assert_eq!(all.builds.pr_updated, 0);
+        assert_eq!(all.builds.queued, 0);
+        assert_eq!(all.builds.running, 1);
+        assert_eq!(all.builds.failed, 0);
+        assert_eq!(all.builds.cancelled, 0);
+        assert_eq!(all.builds.by_status.get("merged"), Some(&1));
+        assert_eq!(all.builds.by_status.get("escalated"), Some(&1));
+        assert_eq!(all.builds.by_status.get("pr_created"), Some(&1));
+        assert_eq!(all.builds.by_status.get("running"), Some(&1));
+        assert_eq!(all.builds.fix_rounds_total, 1);
+        assert_eq!(all.builds.fix_tasks, 1);
+
+        assert_eq!(all.plans.total, 0);
+        assert_eq!(all.reviews.total, 4);
+        assert_eq!(all.reviews.pass, 1);
+        assert_eq!(all.reviews.changes_required, 1);
+        assert_eq!(all.reviews.needs_human, 1);
+        assert_eq!(all.reviews.abstain, 1);
+        assert_eq!(all.reviews.by_verdict.len(), 4);
+        assert_eq!(all.reviews.first_posted_at, Some(10_000));
+        assert_eq!(all.reviews.last_posted_at, Some(10_030));
+
+        assert_eq!(all.auto_merge.merged, 1);
+        assert_eq!(all.auto_merge.escalated, 1);
+        assert_eq!(all.auto_merge.pending, 1);
+        assert_eq!(all.auto_merge.other, 1);
+
+        assert_eq!(all.queue.queued, 1);
+        assert_eq!(all.queue.running, 1);
+        assert_eq!(all.queue.waiting_for_worker_limit, 1);
+        assert_eq!(
+            all.queue.waiting_reasons.get("worker_daily_limit"),
+            Some(&1)
+        );
+
+        assert_eq!(all.workers.total, 2);
+        assert_eq!(all.workers.active_workers, 1);
+        assert_eq!(all.workers.active_tasks, 1);
+        assert_eq!(all.workers.paused, 0);
+        assert_eq!(all.workers.limit_blocked, 2);
+        assert_eq!(all.workers.daily_limit_reached, 1);
+        assert_eq!(all.workers.concurrent_limit_reached, 1);
+
+        let zoo2 = plane.metrics(Some("Zli-UoA/zoo2"));
+        assert_eq!(zoo2.repo.as_deref(), Some("Zli-UoA/zoo2"));
+        assert_eq!(zoo2.builds.total, 3);
+        assert_eq!(zoo2.builds.merged, 1);
+        assert_eq!(zoo2.builds.escalated, 1);
+        assert_eq!(zoo2.builds.running, 1);
+        assert_eq!(zoo2.builds.fix_rounds_total, 1);
+        assert_eq!(zoo2.plans.total, 0);
+        assert_eq!(zoo2.reviews.total, 4);
+        assert_eq!(zoo2.auto_merge.merged, 1);
+        assert_eq!(zoo2.auto_merge.escalated, 1);
+        assert_eq!(zoo2.auto_merge.pending, 0);
+        assert_eq!(zoo2.auto_merge.other, 1);
+        assert_eq!(zoo2.queue.queued, 0);
+        assert_eq!(zoo2.queue.running, 1);
+        assert_eq!(zoo2.queue.waiting_for_worker_limit, 0);
+        assert!(zoo2.queue.waiting_reasons.is_empty());
+        assert_eq!(zoo2.workers, all.workers);
+        assert!(zoo2.audit_events > 0);
+
+        let other = plane.metrics(Some("Zli-UoA/other"));
+        assert_eq!(other.repo.as_deref(), Some("Zli-UoA/other"));
+        assert_eq!(other.builds.total, 1);
+        assert_eq!(other.builds.pr_created, 1);
+        assert_eq!(other.builds.fix_rounds_total, 0);
+        assert_eq!(other.reviews.total, 0);
+        assert_eq!(other.auto_merge.pending, 1);
+        assert_eq!(other.queue.queued, 1);
+        assert_eq!(other.queue.running, 0);
+        assert_eq!(other.queue.waiting_for_worker_limit, 1);
+        assert_eq!(
+            other.queue.waiting_reasons.get("worker_daily_limit"),
+            Some(&1)
+        );
+        assert!(other.audit_events > 0);
+        assert_eq!(all.audit_events, zoo2.audit_events + other.audit_events + 2);
+        assert_eq!(
+            all.audit_event_kinds.values().sum::<usize>(),
+            all.audit_events
+        );
+        assert_eq!(all.first_event_at, Some(10_000));
+        assert_eq!(all.last_event_at, Some(10_030));
+    }
+
+    #[test]
+    fn metrics_aggregates_plan_statuses_and_filters_by_repo() {
+        let forge = Arc::new(FakeForge::new());
+        let zoo2_base = build_base_with_policy(plan_policy());
+        forge.put_build_base(zoo2_base);
+        let mut other_base = build_base_with_policy(plan_policy());
+        other_base.repo = "Zli-UoA/other".to_string();
+        forge.put_build_base(other_base);
+        for issue in 1..=4 {
+            forge.put_issue(
+                "Zli-UoA/zoo2",
+                approved_issue(issue, &format!("Plan {issue}"), "body", &["task:code"]),
+            );
+        }
+        forge.put_issue(
+            "Zli-UoA/other",
+            approved_issue(9, "Other plan", "body", &["task:code"]),
+        );
+        let clock = Arc::new(TestClock::new(20_000));
+        let plane = ControlPlane::with_clock(
+            forge,
+            ControlPlaneConfig {
+                task_timeout_secs: 1000,
+                shadow: false,
+                sweep: SweepConfig::default(),
+            },
+            clock,
+        );
+        plane
+            .register_worker("builder", "builder-token-123", WorkerLimits::default())
+            .unwrap();
+        plane.poll_issues("Zli-UoA/zoo2").unwrap();
+        plane.poll_issues("Zli-UoA/other").unwrap();
+
+        let p1 = plane
+            .next_task_with_kind("builder-token-123", Some("plan"))
+            .unwrap()
+            .unwrap();
+        let auto = plane
+            .submit_plan_result(
+                "builder-token-123",
+                plan_result_request(
+                    &p1.task_id,
+                    p1.fencing_token,
+                    r#"{"summary":"plan","paths":["crates/app/src/lib.rs"]}"#,
+                ),
+            )
+            .unwrap();
+        assert_eq!(auto.status, "auto_approved");
+
+        let p2 = plane
+            .next_task_with_kind("builder-token-123", Some("plan"))
+            .unwrap()
+            .unwrap();
+        let awaiting = plane
+            .submit_plan_result(
+                "builder-token-123",
+                plan_result_request(
+                    &p2.task_id,
+                    p2.fencing_token,
+                    r#"{"summary":"out","paths":["elsewhere/file.txt"]}"#,
+                ),
+            )
+            .unwrap();
+        assert_eq!(awaiting.status, "awaiting_human");
+
+        let p3 = plane
+            .next_task_with_kind("builder-token-123", Some("plan"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(plane.cancel_task(&p3.task_id).unwrap().status, "cancelled");
+
+        let p4 = plane
+            .next_task_with_kind("builder-token-123", Some("plan"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            plane
+                .fail_task("builder-token-123", &p4.task_id, p4.fencing_token)
+                .unwrap()
+                .status,
+            "failed"
+        );
+
+        // 別 repo の plan を取得して running のまま残す
+        let running = plane
+            .next_task_with_kind("builder-token-123", Some("plan"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(running.repo, "Zli-UoA/other");
+
+        let all = plane.metrics(None);
+        assert_eq!(all.plans.total, 5);
+        assert_eq!(all.plans.auto_approved, 1);
+        assert_eq!(all.plans.awaiting_human, 1);
+        assert_eq!(all.plans.running, 1);
+        assert_eq!(all.plans.queued, 0);
+        assert_eq!(all.plans.failed, 1);
+        assert_eq!(all.plans.cancelled, 1);
+        assert_eq!(all.plans.by_status.get("auto_approved"), Some(&1));
+        assert_eq!(all.plans.by_status.get("awaiting_human"), Some(&1));
+        assert_eq!(all.plans.by_status.get("running"), Some(&1));
+        assert_eq!(all.plans.by_status.get("failed"), Some(&1));
+        assert_eq!(all.plans.by_status.get("cancelled"), Some(&1));
+
+        // 自動承認された plan が作った build は queued で、worker の日次上限待ちになる
+        assert_eq!(all.builds.total, 1);
+        assert_eq!(all.builds.queued, 1);
+        assert_eq!(all.auto_merge.other, 1);
+        assert_eq!(all.queue.queued, 1);
+        assert_eq!(all.queue.running, 1);
+        assert_eq!(all.queue.waiting_for_worker_limit, 1);
+        assert_eq!(
+            all.queue.waiting_reasons.get("worker_daily_limit"),
+            Some(&1)
+        );
+        assert_eq!(all.workers.total, 1);
+        assert_eq!(all.workers.active_workers, 1);
+        assert_eq!(all.workers.active_tasks, 1);
+        assert_eq!(all.workers.limit_blocked, 1);
+        assert_eq!(all.workers.daily_limit_reached, 1);
+        assert_eq!(all.workers.concurrent_limit_reached, 1);
+        assert_eq!(all.reviews.total, 0);
+
+        let zoo2 = plane.metrics(Some("Zli-UoA/zoo2"));
+        assert_eq!(zoo2.plans.total, 4);
+        assert_eq!(zoo2.plans.auto_approved, 1);
+        assert_eq!(zoo2.plans.awaiting_human, 1);
+        assert_eq!(zoo2.plans.running, 0);
+        assert_eq!(zoo2.plans.failed, 1);
+        assert_eq!(zoo2.plans.cancelled, 1);
+        assert_eq!(zoo2.builds.total, 1);
+        assert_eq!(zoo2.builds.queued, 1);
+        assert_eq!(zoo2.queue.queued, 1);
+        assert_eq!(zoo2.queue.running, 0);
+        assert_eq!(zoo2.queue.waiting_for_worker_limit, 1);
+
+        let other = plane.metrics(Some("Zli-UoA/other"));
+        assert_eq!(other.plans.total, 1);
+        assert_eq!(other.plans.running, 1);
+        assert_eq!(other.builds.total, 0);
+        assert_eq!(other.queue.queued, 0);
+        assert_eq!(other.queue.running, 1);
+        assert_eq!(other.queue.waiting_for_worker_limit, 0);
     }
 }

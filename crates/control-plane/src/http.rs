@@ -420,6 +420,19 @@ async fn admin_queue_handler(
     Ok(Json(status))
 }
 
+async fn admin_metrics_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<AdminBuildsQuery>,
+) -> Result<Json<crate::control_plane::MetricsReport>, ApiFailure> {
+    check_admin_token(&state, &headers)?;
+    let plane = state.plane.clone();
+    let report =
+        run_blocking(move || Ok::<_, ControlPlaneError>(plane.metrics(query.repo.as_deref())))
+            .await?;
+    Ok(Json(report))
+}
+
 async fn admin_review_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -813,6 +826,7 @@ pub fn router_with_options(plane: Arc<ControlPlane>, options: HttpOptions) -> Ro
                 post(admin_worker_update_handler),
             )
             .route("/api/admin/queue", get(admin_queue_handler))
+            .route("/api/admin/metrics", get(admin_metrics_handler))
             .route("/api/admin/reviews", post(admin_review_handler))
             .route("/api/admin/sweep", post(admin_sweep_handler))
             .route("/api/admin/issues/poll", post(admin_issue_poll_handler))
@@ -2571,5 +2585,107 @@ mod tests {
         assert_eq!(status_of(&closed_task), "cancelled");
         assert_eq!(status_of(&unlabeled_task), "cancelled");
         assert_eq!(status_of(&kept_task), "queued");
+    }
+
+    #[tokio::test]
+    async fn admin_metrics_endpoint_requires_admin_and_filters_by_repo() {
+        let forge = Arc::new(FakeForge::new());
+        forge.put_review(review());
+        let mut other_review = review();
+        other_review.repo = "Zli-UoA/other".to_string();
+        other_review.pull_request = 7;
+        forge.put_review(other_review);
+        let plane = Arc::new(ControlPlane::new(forge, ControlPlaneConfig::default()));
+        plane.enqueue_review("Zli-UoA/zoo2", 42).unwrap();
+        plane.enqueue_review("Zli-UoA/other", 7).unwrap();
+
+        let disabled = router(plane.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/api/admin/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(disabled.status(), StatusCode::NOT_FOUND);
+
+        let app = router_with_options(
+            plane.clone(),
+            HttpOptions {
+                github_webhook_secret: None,
+                admin_token: Some("admin-token-value".to_string()),
+            },
+        );
+
+        let unauthorized = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/admin/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+        let error: zli_factory_worker::ApiError = response_json(unauthorized).await;
+        assert_eq!(error.code, "unauthorized");
+
+        let wrong_token = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/admin/metrics")
+                    .header(header::AUTHORIZATION, "Bearer wrong-admin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong_token.status(), StatusCode::UNAUTHORIZED);
+
+        let all = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/admin/metrics")
+                    .header(header::AUTHORIZATION, "Bearer admin-token-value")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(all.status(), StatusCode::OK);
+        let all: crate::control_plane::MetricsReport = response_json(all).await;
+        assert_eq!(all.repo, None);
+        assert_eq!(all.queue.queued, 2);
+        assert_eq!(
+            all.queue.waiting_reasons.get("no_eligible_worker"),
+            Some(&2)
+        );
+        let all_audit = all.audit_events;
+        assert!(all_audit > 0);
+
+        let filtered = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/admin/metrics?repo=Zli-UoA%2Fzoo2")
+                    .header(header::AUTHORIZATION, "Bearer admin-token-value")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(filtered.status(), StatusCode::OK);
+        let filtered: crate::control_plane::MetricsReport = response_json(filtered).await;
+        assert_eq!(filtered.repo.as_deref(), Some("Zli-UoA/zoo2"));
+        assert_eq!(filtered.queue.queued, 1);
+        assert_eq!(
+            filtered.queue.waiting_reasons.get("no_eligible_worker"),
+            Some(&1)
+        );
+        assert!(filtered.audit_events > 0);
+        assert!(filtered.audit_events < all_audit);
     }
 }
