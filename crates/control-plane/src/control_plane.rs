@@ -386,6 +386,9 @@ struct BuildInfo {
     /// fix タスクを投入した理由。
     #[serde(default)]
     fix_reason: Option<String>,
+    /// plan タスクの自動承認から作成された build（およびその fix）か。
+    #[serde(default)]
+    auto_approved_plan: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1605,16 +1608,6 @@ impl ControlPlane {
         let mut state = self.state.lock().unwrap();
         let now = self.now();
         let auto_approved_issues = auto_approved_plan_issue_numbers(&state, repo);
-        let in_flight_plan_issues: BTreeSet<u64> = state
-            .tasks
-            .values()
-            .filter(|task| {
-                task.task_kind == TaskKind::Plan
-                    && task.repo == repo
-                    && task.state == TaskState::Running
-            })
-            .filter_map(|task| task.plan.as_ref().and_then(|plan| plan.issue_number))
-            .collect();
         let issue_numbers: BTreeSet<u64> = state
             .tasks
             .values()
@@ -1633,7 +1626,6 @@ impl ControlPlane {
                 }
                 !approved_issues.contains(&issue_number)
                     && !auto_approved_issues.contains(&issue_number)
-                    && !in_flight_plan_issues.contains(&issue_number)
             })
             .filter_map(|task| task.build.as_ref().and_then(|build| build.issue_number))
             .collect();
@@ -1697,13 +1689,7 @@ impl ControlPlane {
         }
         let mut state = self.state.lock().unwrap();
         let auto_approved_issues = auto_approved_plan_issue_numbers(&state, repo);
-        let plan_in_flight = state.tasks.values().any(|task| {
-            task.task_kind == TaskKind::Plan
-                && task.repo == repo
-                && task.state == TaskState::Running
-                && task.plan.as_ref().and_then(|plan| plan.issue_number) == Some(issue_number)
-        });
-        if auto_approved_issues.contains(&issue_number) || plan_in_flight {
+        if auto_approved_issues.contains(&issue_number) {
             return Ok(Vec::new());
         }
         let now = self.now();
@@ -1943,6 +1929,7 @@ impl ControlPlane {
             task_type,
             plan_context,
         } = request;
+        let auto_approved_plan = plan_context.is_some();
         let repo = repo.trim();
         if repo.is_empty()
             || repo.len() > 256
@@ -2075,6 +2062,7 @@ impl ControlPlane {
                 fix_round: 0,
                 source_build_task_id: None,
                 fix_reason: None,
+                auto_approved_plan,
             }),
             files,
             state: TaskState::Queued,
@@ -2708,6 +2696,9 @@ impl ControlPlane {
                     "task is not a plan task".to_string(),
                 ));
             }
+            if task.state == TaskState::Cancelled {
+                return Err(ControlPlaneError::TaskCancelled);
+            }
             if task.state == TaskState::Posted {
                 if let Some(outcome) = task.plan.as_ref().and_then(|plan| plan.outcome.as_ref()) {
                     if outcome.worker_id == worker_id
@@ -2788,6 +2779,9 @@ impl ControlPlane {
                     "task is not a plan task".to_string(),
                 ));
             }
+            if task.state == TaskState::Cancelled {
+                return Err(ControlPlaneError::TaskCancelled);
+            }
             if task.state == TaskState::Posted {
                 if let Some(outcome) = task.plan.as_ref().and_then(|plan| plan.outcome.as_ref()) {
                     if outcome.worker_id == worker_id
@@ -2831,8 +2825,18 @@ impl ControlPlane {
                 plan_context: Some((&result.summary, &result.paths)),
             }) {
                 Ok((task_id, was_created)) => {
-                    created_build_task = was_created;
-                    build_task_id = Some(task_id);
+                    let reusable = was_created || {
+                        let state = self.state.lock().unwrap();
+                        state.tasks.get(&task_id).is_some_and(|task| {
+                            matches!(task.state, TaskState::Queued | TaskState::Running)
+                        })
+                    };
+                    if reusable {
+                        created_build_task = was_created;
+                        build_task_id = Some(task_id);
+                    } else {
+                        reasons.push(format!("existing build task is not active: {task_id}"));
+                    }
                 }
                 Err(err) => {
                     reasons.push(format!("build task enqueue failed: {err}"));
@@ -2862,6 +2866,9 @@ impl ControlPlane {
                 return Err(ControlPlaneError::InvalidRequest(
                     "task is not a plan task".to_string(),
                 ));
+            }
+            if task.state == TaskState::Cancelled {
+                return Err(ControlPlaneError::TaskCancelled);
             }
             if task.state == TaskState::Posted {
                 if let Some(outcome) = task.plan.as_ref().and_then(|plan| plan.outcome.as_ref()) {
@@ -3266,6 +3273,7 @@ impl ControlPlane {
                                             fix_round: next_round,
                                             source_build_task_id: Some(task_id.clone()),
                                             fix_reason: Some(trigger_reason.clone()),
+                                            auto_approved_plan: build.auto_approved_plan,
                                         };
                                         let fix_task = TaskRecord {
                                             id: new_fix_task_id.clone(),
@@ -3794,12 +3802,11 @@ fn auto_approved_plan_issue_numbers(state: &State, repo: &str) -> BTreeSet<u64> 
         .values()
         .filter(|task| task.repo == repo)
         .filter_map(|task| {
-            let plan = task.plan.as_ref()?;
-            let outcome = plan.outcome.as_ref()?;
-            if outcome.status != "auto_approved" {
+            let build = task.build.as_ref()?;
+            if !build.auto_approved_plan {
                 return None;
             }
-            plan.issue_number
+            build.issue_number
         })
         .collect()
 }
