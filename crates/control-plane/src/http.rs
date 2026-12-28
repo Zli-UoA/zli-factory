@@ -634,8 +634,15 @@ async fn github_webhook_handler(
                     )
                 })?;
             let plane = state.plane.clone();
-            let cancelled =
-                run_blocking(move || plane.cancel_issue_tasks(&repo, issue_number)).await?;
+            let closed = action == "closed";
+            let cancelled = run_blocking(move || {
+                if closed {
+                    plane.cancel_issue_tasks(&repo, issue_number)
+                } else {
+                    plane.cancel_unapproved_issue_tasks_for_issue(&repo, issue_number)
+                }
+            })
+            .await?;
             return Ok((
                 StatusCode::ACCEPTED,
                 Json(serde_json::json!({ "cancelled_task_ids": cancelled })),

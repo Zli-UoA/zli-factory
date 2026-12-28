@@ -39,6 +39,17 @@ pub const DEFAULT_BUILD_BASE_BRANCH: &str = "main";
 /// 計画コメントに付けるマーカー。
 const PLAN_COMMENT_MARKER: &str = "<!-- zli-factory-plan -->";
 
+/// `enqueue_build_inner` へ渡す build タスク投入の入力。
+struct BuildEnqueueRequest<'a> {
+    repo: &'a str,
+    base_branch: &'a str,
+    title: &'a str,
+    body: &'a str,
+    issue_number: Option<u64>,
+    task_type: Option<&'a str>,
+    plan_context: Option<(&'a str, &'a [String])>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerLimits {
     pub max_concurrent: u32,
@@ -1390,6 +1401,11 @@ impl ControlPlane {
             .forge
             .fetch_open_issues(repo)
             .map_err(|err| ControlPlaneError::Forge(err.to_string()))?;
+        let open_issues: BTreeSet<u64> = issues
+            .iter()
+            .filter(|issue| issue.state == "open")
+            .map(|issue| issue.number)
+            .collect();
         let approved_issues: BTreeSet<u64> = issues
             .iter()
             .filter(|issue| {
@@ -1402,7 +1418,8 @@ impl ControlPlane {
             .map(|issue| issue.number)
             .collect();
         // close や plan: approved ラベル削除で承認が外れた Issue の未実行 build タスクを止める。
-        let cancelled = self.cancel_unapproved_issue_tasks(repo, &approved_issues)?;
+        // plan タスクの自動承認で作られた build タスクはラベルなしでも有効なので残す。
+        let cancelled = self.cancel_unapproved_issue_tasks(repo, &open_issues, &approved_issues)?;
         if !cancelled.is_empty() {
             eprintln!(
                 "issue-poll {repo}: cancelled={} task_ids={}",
@@ -1453,15 +1470,15 @@ impl ControlPlane {
             let branch = base_branch.as_deref().unwrap_or(DEFAULT_BUILD_BASE_BRANCH);
             let task_type = issue_task_type(&issue.labels);
             if approved {
-                match self.enqueue_build_inner(
+                match self.enqueue_build_inner(BuildEnqueueRequest {
                     repo,
-                    branch,
-                    &issue.title,
-                    &issue.body,
-                    Some(issue.number),
-                    Some(task_type),
-                    None,
-                ) {
+                    base_branch: branch,
+                    title: &issue.title,
+                    body: &issue.body,
+                    issue_number: Some(issue.number),
+                    task_type: Some(task_type),
+                    plan_context: None,
+                }) {
                     Ok((task_id, was_created)) => {
                         if was_created {
                             created.push(task_id);
@@ -1568,10 +1585,12 @@ impl ControlPlane {
     fn cancel_unapproved_issue_tasks(
         &self,
         repo: &str,
+        open_issues: &BTreeSet<u64>,
         approved_issues: &BTreeSet<u64>,
     ) -> Result<Vec<String>, ControlPlaneError> {
         let mut state = self.state.lock().unwrap();
         let now = self.now();
+        let auto_approved_builds = auto_approved_build_task_ids(&state);
         let issue_numbers: BTreeSet<u64> = state
             .tasks
             .values()
@@ -1580,8 +1599,17 @@ impl ControlPlane {
                     && task.repo == repo
                     && matches!(task.state, TaskState::Queued | TaskState::Running)
             })
+            .filter(|task| {
+                let Some(issue_number) = task.build.as_ref().and_then(|build| build.issue_number)
+                else {
+                    return false;
+                };
+                if !open_issues.contains(&issue_number) {
+                    return true;
+                }
+                !approved_issues.contains(&issue_number) && !auto_approved_builds.contains(&task.id)
+            })
             .filter_map(|task| task.build.as_ref().and_then(|build| build.issue_number))
-            .filter(|issue_number| !approved_issues.contains(issue_number))
             .collect();
         let mut cancelled = Vec::new();
         for issue_number in issue_numbers {
@@ -1597,6 +1625,51 @@ impl ControlPlane {
             self.persist_state(&state)?;
         }
         cancelled.sort();
+        Ok(cancelled)
+    }
+
+    /// `plan: approved` ラベルが外れた Issue の未実行 build タスクをキャンセルする。
+    /// plan タスクの自動承認で作られた build タスクはラベル不要なので残す。
+    pub fn cancel_unapproved_issue_tasks_for_issue(
+        &self,
+        repo: &str,
+        issue_number: u64,
+    ) -> Result<Vec<String>, ControlPlaneError> {
+        let repo = repo.trim();
+        if repo.is_empty()
+            || repo.len() > 256
+            || issue_number == 0
+            || repo
+                .chars()
+                .any(|character| character.is_control() || character.is_whitespace())
+        {
+            return Err(ControlPlaneError::InvalidRequest(
+                "invalid issue task target".to_string(),
+            ));
+        }
+        let mut state = self.state.lock().unwrap();
+        let auto_approved_builds = auto_approved_build_task_ids(&state);
+        let has_auto_approved = state.tasks.values().any(|task| {
+            task.task_kind == TaskKind::Build
+                && task.repo == repo
+                && matches!(task.state, TaskState::Queued | TaskState::Running)
+                && task.build.as_ref().and_then(|build| build.issue_number) == Some(issue_number)
+                && auto_approved_builds.contains(&task.id)
+        });
+        if has_auto_approved {
+            return Ok(Vec::new());
+        }
+        let now = self.now();
+        let cancelled = cancel_issue_tasks_locked(
+            &mut state,
+            repo,
+            issue_number,
+            now,
+            "task_cancelled_issue_unapproved",
+        );
+        if !cancelled.is_empty() {
+            self.persist_state(&state)?;
+        }
         Ok(cancelled)
     }
 
@@ -1797,28 +1870,31 @@ impl ControlPlane {
         issue_number: Option<u64>,
         task_type: Option<&str>,
     ) -> Result<String, ControlPlaneError> {
-        self.enqueue_build_inner(
+        self.enqueue_build_inner(BuildEnqueueRequest {
             repo,
             base_branch,
             title,
             body,
             issue_number,
             task_type,
-            None,
-        )
+            plan_context: None,
+        })
         .map(|(task_id, _)| task_id)
     }
 
     fn enqueue_build_inner(
         &self,
-        repo: &str,
-        base_branch: &str,
-        title: &str,
-        body: &str,
-        issue_number: Option<u64>,
-        task_type: Option<&str>,
-        plan_context: Option<(&str, &[String])>,
+        request: BuildEnqueueRequest<'_>,
     ) -> Result<(String, bool), ControlPlaneError> {
+        let BuildEnqueueRequest {
+            repo,
+            base_branch,
+            title,
+            body,
+            issue_number,
+            task_type,
+            plan_context,
+        } = request;
         let repo = repo.trim();
         if repo.is_empty()
             || repo.len() > 256
@@ -2686,15 +2762,15 @@ impl ControlPlane {
         // build タスクの投入結果を確定させてから、コメント内容と保存する状態を決める。
         let mut build_task_id: Option<String> = None;
         if auto_eligible {
-            match self.enqueue_build_inner(
-                &repo,
-                &plan.base_branch,
-                &plan.title,
-                &plan.body,
-                Some(issue_number),
-                Some(&plan.task_type),
-                Some((&result.summary, &result.paths)),
-            ) {
+            match self.enqueue_build_inner(BuildEnqueueRequest {
+                repo: &repo,
+                base_branch: &plan.base_branch,
+                title: &plan.title,
+                body: &plan.body,
+                issue_number: Some(issue_number),
+                task_type: Some(&plan.task_type),
+                plan_context: Some((&result.summary, &result.paths)),
+            }) {
                 Ok((task_id, _)) => build_task_id = Some(task_id),
                 Err(err) => {
                     reasons.push(format!("build task enqueue failed: {err}"));
@@ -3610,6 +3686,20 @@ impl ControlPlane {
     }
 }
 
+fn auto_approved_build_task_ids(state: &State) -> BTreeSet<String> {
+    state
+        .tasks
+        .values()
+        .filter_map(|task| {
+            let outcome = task.plan.as_ref()?.outcome.as_ref()?;
+            if outcome.status != "auto_approved" {
+                return None;
+            }
+            outcome.build_task_id.clone()
+        })
+        .collect()
+}
+
 fn cancel_issue_tasks_locked(
     state: &mut State,
     repo: &str,
@@ -3740,19 +3830,69 @@ fn plan_outcome_response(
     }
 }
 
-fn body_with_plan(issue_body: &str, summary: &str, paths: &[String]) -> String {
-    let mut body = issue_body.trim_end().to_string();
-    if !body.is_empty() {
-        body.push_str("\n\n");
+/// build タスクへ渡す Issue 本文のバイト上限（`enqueue_build_inner` の検証と同じ）。
+const MAX_BUILD_BODY_BYTES: usize = 64 * 1024;
+/// build タスクの `task.md` に含める本文の文字数上限（`build_task::MAX_ISSUE_BODY_CHARS` と同じ）。
+const MAX_BUILD_PROMPT_BODY_CHARS: usize = 16_000;
+
+fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
     }
-    body.push_str("## zli-factory の計画（承認済み）\n\n");
-    body.push_str(summary.trim());
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// 計画セクションを先頭に置き、Issue 本文を残りの予算に収まるよう切り詰める。
+///
+/// `build_prompt` は本文を先頭 16,000 文字で切り詰めるため、計画を末尾に追記すると
+/// 長い Issue 本文で計画が失われる。また、追記後の本文が 64 KiB を超えないようにする。
+fn body_with_plan(issue_body: &str, summary: &str, paths: &[String]) -> String {
+    let mut plan = String::from("## zli-factory の計画（承認済み）\n\n");
+    plan.push_str(summary.trim());
     if !paths.is_empty() {
-        body.push_str("\n\n### 変更予定パス\n");
+        plan.push_str("\n\n### 変更予定パス\n");
         for path in paths {
-            body.push_str(&format!("- `{path}`\n"));
+            plan.push_str(&format!("- `{path}`\n"));
         }
     }
+
+    // 計画セクション自体が上限を超える極端なケースでも build 投入を失敗させない。
+    if plan.len() >= MAX_BUILD_BODY_BYTES {
+        return truncate_utf8_bytes(&plan, MAX_BUILD_BODY_BYTES).to_string();
+    }
+    let plan_chars = plan.chars().count();
+    let issue_body = issue_body.trim();
+    if issue_body.is_empty() || plan_chars >= MAX_BUILD_PROMPT_BODY_CHARS {
+        return plan;
+    }
+
+    let separator = "\n\n";
+    let remaining_chars =
+        MAX_BUILD_PROMPT_BODY_CHARS.saturating_sub(plan_chars + separator.chars().count());
+    let remaining_bytes = MAX_BUILD_BODY_BYTES.saturating_sub(plan.len() + separator.len());
+    let mut end = issue_body
+        .char_indices()
+        .take(remaining_chars)
+        .map(|(index, character)| index + character.len_utf8())
+        .last()
+        .unwrap_or(0);
+    while end > 0 && end > remaining_bytes {
+        let mut previous = end - 1;
+        while previous > 0 && !issue_body.is_char_boundary(previous) {
+            previous -= 1;
+        }
+        end = previous;
+    }
+    if end == 0 {
+        return plan;
+    }
+    let mut body = plan;
+    body.push_str(separator);
+    body.push_str(&issue_body[..end]);
     body
 }
 
@@ -7251,6 +7391,67 @@ mod tests {
         assert!(build_md.contains("out of scope plan"));
         assert!(build_md.contains("elsewhere/file.txt"));
         assert_eq!(forge.issue_comments().len(), 1);
+    }
+
+    #[test]
+    fn long_issue_body_still_enqueues_build_with_plan_and_fits_limits() {
+        // 自動承認: 本文が長くても build 投入が成功し、task.md に計画が含まれる
+        let (forge, _clock, plane) = setup_build_with_policy(plan_policy());
+        let long_body = "x".repeat(64 * 1024);
+        forge.put_issue(
+            "Zli-UoA/zoo2",
+            approved_issue(7, "Long issue", &long_body, &["task:code"]),
+        );
+        assert_eq!(plane.poll_issues("Zli-UoA/zoo2").unwrap().len(), 1);
+        let plan_task = plane.next_task("builder-token-123").unwrap().unwrap();
+        let result =
+            r#"{"summary":"value を 2 に変更する計画です","paths":["crates/app/src/lib.rs"]}"#;
+        let response = plane
+            .submit_plan_result(
+                "builder-token-123",
+                plan_result_request(&plan_task.task_id, plan_task.fencing_token, result),
+            )
+            .unwrap();
+        assert_eq!(response.status, "auto_approved");
+        assert!(response.reasons.is_empty());
+        assert!(response.build_task_id.is_some());
+
+        let build_task = plane.next_task("builder-token-123").unwrap().unwrap();
+        assert_eq!(build_task.task_kind, "build");
+        let build_md = task_file_text(&build_task, "task.md");
+        assert!(build_md.contains("value を 2 に変更する計画です"));
+        assert!(build_md.contains("crates/app/src/lib.rs"));
+        assert!(build_md.contains("## zli-factory の計画（承認済み）"));
+        assert!(build_md.contains("xxxx"));
+
+        // 人間承認: 範囲外の計画でも、長い本文のまま build 投入が成功する
+        let (forge, _clock, plane) = setup_build_with_policy(plan_policy());
+        forge.put_issue(
+            "Zli-UoA/zoo2",
+            approved_issue(8, "Long issue human", &long_body, &["task:code"]),
+        );
+        assert_eq!(plane.poll_issues("Zli-UoA/zoo2").unwrap().len(), 1);
+        let plan_task = plane.next_task("builder-token-123").unwrap().unwrap();
+        let result = r#"{"summary":"out of scope plan","paths":["elsewhere/file.txt"]}"#;
+        let response = plane
+            .submit_plan_result(
+                "builder-token-123",
+                plan_result_request(&plan_task.task_id, plan_task.fencing_token, result),
+            )
+            .unwrap();
+        assert_eq!(response.status, "awaiting_human");
+        forge.set_issue_labels(
+            "Zli-UoA/zoo2",
+            8,
+            vec!["plan: approved".to_string(), "task:code".to_string()],
+        );
+        assert_eq!(plane.poll_issues("Zli-UoA/zoo2").unwrap().len(), 1);
+        let build_task = plane.next_task("builder-token-123").unwrap().unwrap();
+        assert_eq!(build_task.task_kind, "build");
+        let build_md = task_file_text(&build_task, "task.md");
+        assert!(build_md.contains("out of scope plan"));
+        assert!(build_md.contains("elsewhere/file.txt"));
+        assert!(build_md.contains("xxxx"));
     }
 
     #[test]
