@@ -12,7 +12,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 use zli_factory_worker::{
     create_temp_task_dir, prepare_review_task, submit_local_review, AgentInfo, BuildSubmitResponse,
-    PreparedTask, ReviewOutcome, SubmitResponse, TaskActionResponse, WorkerError, WorkerStatus,
+    PlanSubmitResponse, PreparedTask, ReviewOutcome, SubmitResponse, TaskActionResponse,
+    WorkerError, WorkerStatus,
 };
 
 #[derive(Debug, Parser)]
@@ -130,6 +131,7 @@ struct LoginArgs {
 enum TaskKindArg {
     Build,
     Review,
+    Plan,
 }
 
 impl TaskKindArg {
@@ -137,6 +139,7 @@ impl TaskKindArg {
         match self {
             TaskKindArg::Build => "build",
             TaskKindArg::Review => "review",
+            TaskKindArg::Plan => "plan",
         }
     }
 }
@@ -146,7 +149,7 @@ struct NextTaskArgs {
     /// タスクを展開するディレクトリ。省略時は一時ディレクトリを作る
     #[arg(long)]
     task_dir: Option<PathBuf>,
-    /// 取得するタスク種別（build / review）。省略時は両方を対象にする
+    /// 取得するタスク種別（build / review / plan）。省略時はすべてを対象にする
     #[arg(long, value_enum)]
     kind: Option<TaskKindArg>,
     /// 機械可読な JSON で出力する
@@ -159,7 +162,7 @@ struct WaitTaskArgs {
     /// タスクを展開するディレクトリ。省略時は一時ディレクトリを作る
     #[arg(long)]
     task_dir: Option<PathBuf>,
-    /// 取得するタスク種別（build / review）。省略時は両方を対象にする
+    /// 取得するタスク種別（build / review / plan）。省略時はすべてを対象にする
     #[arg(long, value_enum)]
     kind: Option<TaskKindArg>,
     /// 待機する最大秒数
@@ -445,6 +448,35 @@ fn print_build_submit(response: &BuildSubmitResponse, json: bool) -> Result<(), 
     Ok(())
 }
 
+fn print_plan_submit(response: &PlanSubmitResponse, json: bool) -> Result<(), WorkerError> {
+    if json {
+        return print_json(response);
+    }
+    println!("task_id: {}", response.task_id);
+    println!("status: {}", response.status);
+    match response.issue_number {
+        Some(issue_number) => println!("issue_number: #{issue_number}"),
+        None => println!("issue_number: none"),
+    }
+    match &response.comment_id {
+        Some(comment_id) => println!("comment_id: {comment_id}"),
+        None => println!("comment_id: none"),
+    }
+    match &response.build_task_id {
+        Some(build_task_id) => println!("build_task_id: {build_task_id}"),
+        None => println!("build_task_id: none"),
+    }
+    if response.reasons.is_empty() {
+        println!("reasons: none");
+    } else {
+        println!("reasons:");
+        for reason in &response.reasons {
+            println!("  - {reason}");
+        }
+    }
+    Ok(())
+}
+
 fn load_client() -> Result<ApiClient, WorkerError> {
     let cfg = config::load_config()?;
     ApiClient::new(&cfg.server_url, &cfg.token)
@@ -645,6 +677,10 @@ fn run(args: Cli) -> Result<(), WorkerError> {
                     remote::TaskSubmitRequest::Build(request) => {
                         let response = client.submit_build_task(&request)?;
                         print_build_submit(&response, json)
+                    }
+                    remote::TaskSubmitRequest::Plan(request) => {
+                        let response = client.submit_plan_task(&request)?;
+                        print_plan_submit(&response, json)
                     }
                 }
             }

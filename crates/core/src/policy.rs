@@ -130,6 +130,8 @@ pub enum PolicyError {
     ReviewDisabled,
     #[error("build is disabled by base .agents/factory.json")]
     BuildDisabled,
+    #[error("plan is disabled by base .agents/factory.json")]
+    PlanDisabled,
     #[error("auto_merge is disabled by base .agents/factory.json")]
     AutoMergeDisabled,
 }
@@ -169,6 +171,20 @@ pub fn validate_build_config(raw: Option<&[u8]>) -> Result<FactoryConfig, Policy
     let config = FactoryConfig::from_slice(raw)?;
     if !config.agents.build {
         return Err(PolicyError::BuildDisabled);
+    }
+    Ok(config)
+}
+
+/// base から取得した設定を検証し、plan を実行してよいか返す。
+///
+/// 設定が必須。不正・未知フィールド・バージョン違い・plan 無効なら fail closed。
+pub fn validate_plan_config(raw: Option<&[u8]>) -> Result<FactoryConfig, PolicyError> {
+    let Some(raw) = raw else {
+        return Err(PolicyError::ConfigMissing);
+    };
+    let config = FactoryConfig::from_slice(raw)?;
+    if !config.agents.plan {
+        return Err(PolicyError::PlanDisabled);
     }
     Ok(config)
 }
@@ -368,6 +384,29 @@ mod tests {
             validate_build_config(Some(br#"{"version":1,"agents":{"build":true}}"#)).unwrap();
         assert!(config.agents.build);
         assert_eq!(config.limits.max_changed_files, 20);
+    }
+
+    #[test]
+    fn validate_plan_config_fails_closed() {
+        assert!(matches!(
+            validate_plan_config(None),
+            Err(PolicyError::ConfigMissing)
+        ));
+        assert!(matches!(
+            validate_plan_config(Some(b"{")),
+            Err(PolicyError::Invalid(_))
+        ));
+        assert!(matches!(
+            validate_plan_config(Some(br#"{"version":1}"#)),
+            Err(PolicyError::PlanDisabled)
+        ));
+        assert!(matches!(
+            validate_plan_config(Some(br#"{"version":1,"agents":{"plan":false}}"#)),
+            Err(PolicyError::PlanDisabled)
+        ));
+        let config =
+            validate_plan_config(Some(br#"{"version":1,"agents":{"plan":true}}"#)).unwrap();
+        assert!(config.agents.plan);
     }
 
     #[test]

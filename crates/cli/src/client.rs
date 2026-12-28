@@ -4,9 +4,9 @@ use reqwest::Method;
 use serde::de::DeserializeOwned;
 use std::time::Duration;
 use zli_factory_worker::{
-    ApiError, BuildSubmitResponse, CancelTaskResponse, ErrorKind, NextTaskResponse, Result,
-    SubmitBuildRequest, SubmitRequest, SubmitResponse, TaskActionRequest, TaskActionResponse,
-    WorkerError, WorkerStatus,
+    ApiError, BuildSubmitResponse, CancelTaskResponse, ErrorKind, NextTaskResponse,
+    PlanSubmitResponse, Result, SubmitBuildRequest, SubmitRequest, SubmitResponse,
+    TaskActionRequest, TaskActionResponse, WorkerError, WorkerStatus,
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -120,6 +120,12 @@ impl ApiClient {
             "/api/admin/tasks/cancel",
             Some(serde_json::json!({ "task_id": task_id })),
         )
+    }
+
+    pub fn submit_plan_task(&self, request: &SubmitRequest) -> Result<PlanSubmitResponse> {
+        let body = serde_json::to_value(request)
+            .map_err(|_| WorkerError::internal("cannot encode plan submit request"))?;
+        self.request(Method::POST, "/api/tasks/submit-plan", Some(body))
     }
 }
 
@@ -403,6 +409,39 @@ mod tests {
         assert!(lower.contains("content-type: application/json"));
         let sent: serde_json::Value = serde_json::from_str(request_body).unwrap();
         assert_eq!(sent["task_id"], "task-000001");
+    }
+
+    #[test]
+    fn submit_plan_task_posts_to_plan_endpoint_with_bearer_and_json_body() {
+        let body = r#"{"task_id":"task-1","status":"awaiting_human","issue_number":7,"comment_id":"12","build_task_id":null,"reasons":["path is outside allowed paths: x"]}"#;
+        let (url, handle) = mock_server("200 OK", body);
+        let client = ApiClient::new(&url, "secret-token").unwrap();
+        let request = SubmitRequest {
+            task_id: "task-1".to_string(),
+            fencing_token: 8,
+            result_json: "{\"summary\":\"plan\",\"paths\":[\"docs/a.md\"]}".to_string(),
+            harness: Some("opencode".to_string()),
+            harness_version: None,
+            model: None,
+        };
+        let response = client.submit_plan_task(&request).unwrap();
+        let raw = handle.join().unwrap();
+        assert_eq!(response.task_id, "task-1");
+        assert_eq!(response.status, "awaiting_human");
+        assert_eq!(response.issue_number, Some(7));
+        assert_eq!(response.comment_id.as_deref(), Some("12"));
+        assert!(response.build_task_id.is_none());
+        let (head, request_body) = raw.split_once("\r\n\r\n").unwrap();
+        assert_eq!(
+            head.lines().next().unwrap(),
+            "POST /api/tasks/submit-plan HTTP/1.1"
+        );
+        let lower = head.to_ascii_lowercase();
+        assert!(lower.contains("authorization: bearer secret-token"));
+        let sent: serde_json::Value = serde_json::from_str(request_body).unwrap();
+        assert_eq!(sent["task_id"], "task-1");
+        assert_eq!(sent["fencing_token"], 8);
+        assert_eq!(sent["result_json"], request.result_json);
     }
 
     #[test]

@@ -22,8 +22,9 @@
 - Phase 2 の fix round を実装した。review の verdict が `changes_required`、または必須 CI check が完了して失敗した場合に、base ポリシーの `limits.max_fix_rounds` の範囲で同じ PR の head ブランチを更新する fix build タスクを制御盤が自動投入し、事前ゲート通過後に現在の head を親とするコミットを追加する。未完了・重複中の fix は投入せず、`needs_human` / `abstain`、CI 未完了、review 未記録、保護パス・Secret・許可外パス違反、上限超過は人間へエスカレーションする。fix 後は新しい head で独立レビューを再実行し、pass と必須 CI 成功後に auto-merge する
 - Issue 駆動の自律フロー（`plan: approved` Issue のポーリング → 常駐ビルダーによる build → PR → 常駐レビュアーによる独立レビュー → CI → auto-merge）が、実 Issue で人手なしに完走した（Issue #10 → PR #11、Issue #13 → PR #14）
 - 常駐ワーカー（ビルダー / レビュアー）と制御盤の定期処理（Issue ポーリング、auto-merge 判定）の運用を開始した。auto-merge の定期判定はマージ済みの PR を対象外にし、PR ごとに直前の内容を保持して初回・変化時・マージ時だけログを出す
-- 専用ワーカーが `task next` / `task wait` の `--kind build` / `--kind review` で取得するタスク種別を指定できるようにした。無指定時は両方を対象とし、種別不一致のタスクはキューに残す。独立レビュー除外・上限・lease の挙動は種別指定時も維持する
+- 専用ワーカーが `task next` / `task wait` の `--kind build` / `--kind review` / `--kind plan` で取得するタスク種別を指定できるようにした。無指定時は build / review / plan のすべてを対象とし、種別不一致のタスクはキューに残す。独立レビュー除外・上限・lease の挙動は種別指定時も維持する
 - ワーカーの状態確認・上限変更・日次カウントの調整・停止を管理 API から行えるようにし、ワーカー status とキュー状態に上限待ちの理由と次の UTC 日次リセット時刻を表示するようにした。常駐運用の上限の推奨値と設定方法は [operations.md](operations.md) に記載した
+- Issue #18 の要望を受けて、Issue 起票 → plan タスクによる計画提示 → 自動承認または人間の `plan: approved` → build の最小フローを実装した。Issue に最初から `plan: approved` を付ける必要をなくし、計画は Issue コメントとして提示する。自動承認は AI の判断ではなく base ポリシーの事前承認範囲（`auto_merge.enabled`、`allowed_task_types`、`allow_paths`、保護パス、`max_changed_files`）で決め、範囲外は人間に残す。plan は base ポリシーの `agents.plan` が有効なリポジトリだけで動く。Phase 3 の本格的な triage / タスクボードを先回りせず、Issue 駆動の垂直スライスとして Phase 2 に前倒しした
 - 2 種類以上のハーネス確認、テスト用リポジトリでの本格 shadow 運用、評価ラベル付けはこれから
 
 ## フェーズ計画
@@ -104,7 +105,7 @@ exit criteria:
 
 目的: 人間がすべての PR をレビュー・マージする運用から離れ、承認済みタスクの低リスク変更を自動検証・自動マージする。
 
-- 人間は base ポリシーと方向・計画を承認する。Phase 2 のタスク投入は Issue（`plan: approved`）や運用者 API などの最小経路でよい（本格的なボードは Phase 3）
+- 人間は base ポリシーと方向・計画を承認する。Phase 2 のタスク投入は Issue の計画提示（base ポリシー内の自動承認または人間の `plan: approved`）や運用者 API などの最小経路でよい（本格的なボードは Phase 3）
 - 承認済みタスクを対象に、ハーネスがタスク作業ツリーで実装し、差分を CLI で提出する。制御盤が検証し、GitHub App が PR を作成する
 - 事前ゲート（範囲・保護パス・スキーマ・Secret 検査・対象検査・上限）を通った候補だけを PR にする。失敗試行では PR を作らない。1 タスク 1 PR、fix round は同じ PR の head ブランチを更新する
 - CI と独立レビュー（build と別 worker owner。必要に応じて別ハーネス / モデルも条件にできる）を実行する
@@ -125,7 +126,7 @@ exit criteria:
 ### Phase 3: 自律範囲の拡大 ＋ triage / plan / プラグイン / フィードバック（目安 4〜6 週間）
 
 - 自律レーンの対象を通常の bugfix / feature の許可パスへ広げる。リスクに応じて独立レビューの複数化、別ハーネス / モデルの必須化、テスト・サイズ上限などを base ポリシーで設定する。保護パス、Secret、認証、DB マイグレーション、クラスタ、ポリシー / ゲート自身は自動マージしない
-- issue の triage と direction からのタスクボード。`plan: approved` は人間だけが付ける
+- issue の triage と direction からのタスクボード。`plan: approved` ラベルは人間だけが付ける。base ポリシー内の計画自動承認と人間承認の境界を拡張する
 - 対象リポジトリの拡張機構（プラグイン）を許可制・条件付き信頼で導入する
 - 構造化フィードバック（CLI / API → GitHub issue、Secret 検査、件数上限、重複抑止）とフィードバック issue の triage
 - 増分レビュー、`/review`、追加のハーネス、private リポジトリの権限確認と opt-in

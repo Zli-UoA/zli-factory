@@ -2,7 +2,7 @@
 
 Zli-UoA の複数リポジトリ（zoo2、zeee、AuthZ、emoji、oki、zoo2-infra など）を、人間が方向・ポリシー・例外・監査に集中できるソフトウェア工場にするプロジェクトです。
 
-- 状態: 通常実行方式へ移行し、ローカル review タスク契約、制御盤タスク API、SQLite 永続化、GitHub App アダプター、署名検証付き Webhook、決定的 sweep、Phase 2 の自律 build / 独立レビュー / auto-merge レーンまで実装・確認済み（2026-12-28）。Issue 駆動の自律フロー（`plan: approved` Issue → ポーリング → 常駐ビルダー → 独立レビュー → CI → auto-merge）が実 Issue（Issue #10 → PR #11、Issue #13 → PR #14）で人手なしに完走し、稼働中
+- 状態: 通常実行方式へ移行し、ローカル review タスク契約、制御盤タスク API、SQLite 永続化、GitHub App アダプター、署名検証付き Webhook、決定的 sweep、Phase 2 の自律 build / 独立レビュー / auto-merge レーンまで実装・確認済み（2026-12-28）。Issue 駆動の自律フロー（Issue 起票 → plan タスクによる計画提示 → base ポリシー内の自動承認または人間の `plan: approved` → 常駐ビルダー → 独立レビュー → CI → auto-merge）が実 Issue（Issue #10 → PR #11、Issue #13 → PR #14）で人手なしに完走し、稼働中
 - 最初の対象: **zoo2**
 - 人間はすべての PR をレビュー・マージしない。通常の変更は、base ポリシーで事前承認した自律レーンの内側で自動検証・自動マージする
 - ハーネス（OpenCode、Codex、Claude Code など）が主。メンバーマシン上の個人契約のログイン済み環境で通常実行され、空いたら CLI で次のタスクを取って処理する
@@ -30,10 +30,12 @@ Zli-UoA の複数リポジトリ（zoo2、zeee、AuthZ、emoji、oki、zoo2-infr
 
 ## Issue 駆動の自律開発フロー
 
-- Issue に `plan: approved` ラベルを付けると、制御盤が定期ポーリングして build タスクを作成する
+- Issue に問題や機能開発を書くと、制御盤が定期ポーリングし、base ポリシーで plan が有効なら plan タスクを作成する。`plan: approved` ラベルは最初から付けなくてよい
+- plan タスクは常駐ワーカーが CLI で取得し、Issue の内容と repo を確認した計画（要約と変更予定パス）を返す。制御盤は検証して Issue に計画コメントとして提示する
+- 計画が base ポリシーの事前承認範囲（タスク種別・許可パス・保護パス・変更ファイル数）の内側なら自動承認して build タスクを作成する。範囲外や判断が必要な計画は人間に残し、人間が `plan: approved` ラベルを付けると build タスクを作成する
 - タスク種別は `task:code` / `task:docs` / `task:tests` で指定でき、無指定時は `code` になる
-- build タスクは常駐ワーカーが CLI で取得し、`repo/` を実装して結果を提出する。制御盤の検証を通った候補は PR になる
-- 常駐ワーカーは `task next` / `task wait` に `--kind build` / `--kind review` を指定して取得するタスク種別を絞り込める。無指定時は build / review の両方を処理する
+- build タスクは常駐ワーカーが CLI で取得し、`repo/` を実装して結果を提出する。制御盤の検証を通った候補は PR になる。承認済みの計画がある場合はその内容も build タスクに渡す
+- 常駐ワーカーは `task next` / `task wait` に `--kind build` / `--kind review` / `--kind plan` を指定して取得するタスク種別を絞り込める。無指定時は build / review / plan のすべてを処理する
 - PR は別 worker による独立レビューと CI が成功すると auto-merge される
 - Issue が close されたり `plan: approved` が外れたりすると、その Issue の未実行（queued / running）の build タスクはポーリング時にキャンセルされ、PR は作られない。作成済みの PR は自動で閉じない
 - 運用者は運用者 API または CLI（`zli-factory admin task cancel`）で queued / running の build・review タスクをキャンセルできる

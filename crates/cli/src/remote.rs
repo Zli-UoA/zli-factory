@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use zli_factory_worker::fs_safe::{read_regular_file, SafeReadError};
 use zli_factory_worker::{
     collect_worktree_changes, create_temp_task_dir, unpack_task_files, validate_build_result,
-    FileChange, Result, SubmitBuildRequest, SubmitRequest, TaskEnvelope, TaskFile, WorkerError,
+    validate_plan_result, FileChange, Result, SubmitBuildRequest, SubmitRequest, TaskEnvelope,
+    TaskFile, WorkerError,
 };
 
 pub const LEASE_FILE_NAME: &str = ".zli-factory-lease.json";
@@ -18,6 +19,7 @@ pub const MAX_RESULT_BYTES: usize = 256 * 1024;
 pub enum TaskSubmitRequest {
     Review(SubmitRequest),
     Build(SubmitBuildRequest),
+    Plan(SubmitRequest),
 }
 
 fn default_review_kind() -> String {
@@ -272,7 +274,33 @@ pub fn build_submit_request_for_build(
     })
 }
 
-/// `task.json` の `task_kind` を見て review / build の提出リクエストを作る。
+pub fn build_submit_request_for_plan(
+    task_dir: &Path,
+    result_path: Option<&Path>,
+    harness: Option<String>,
+    harness_version: Option<String>,
+    model: Option<String>,
+) -> Result<SubmitRequest> {
+    let lease = read_lease(task_dir)?;
+    let result_path = result_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| task_dir.join("result.json"));
+    let bytes = read_regular_file(&result_path, MAX_RESULT_BYTES)
+        .map_err(|err| WorkerError::input(format!("cannot read plan result: {err}")))?;
+    let plan_result = validate_plan_result(&bytes)?;
+    let result_json = serde_json::to_string(&plan_result)
+        .map_err(|_| WorkerError::internal("cannot encode plan result"))?;
+    Ok(SubmitRequest {
+        task_id: lease.task_id,
+        fencing_token: lease.fencing_token,
+        result_json,
+        harness,
+        harness_version,
+        model,
+    })
+}
+
+/// `task.json` の `task_kind` を見て review / build / plan の提出リクエストを作る。
 pub fn build_submit_request_for_task(
     task_dir: &Path,
     result_path: Option<&Path>,
@@ -295,6 +323,13 @@ pub fn build_submit_request_for_task(
             harness_version,
             model,
         )?)),
+        "plan" => Ok(TaskSubmitRequest::Plan(build_submit_request_for_plan(
+            task_dir,
+            result_path,
+            harness,
+            harness_version,
+            model,
+        )?)),
         _ => Err(WorkerError::input("unsupported task kind in task metadata")),
     }
 }
@@ -303,7 +338,8 @@ pub fn build_submit_request_for_task(
 mod tests {
     use super::*;
     use zli_factory_worker::{
-        build_task_package, BuildTaskInput, BuildTaskSpec, ErrorKind, TaskPackageFile,
+        build_plan_task_package, build_task_package, BuildTaskInput, BuildTaskSpec, ErrorKind,
+        PlanTaskInput, PlanTaskSpec, TaskPackageFile,
     };
 
     fn encoded(bytes: &[u8]) -> String {
@@ -567,6 +603,64 @@ mod tests {
         let request =
             build_submit_request_for_build(&task_dir, Some(&custom), None, None, None).unwrap();
         assert_eq!(request.result_json, "{\"summary\":\"custom\"}");
+    }
+
+    #[test]
+    fn builds_plan_submit_request_and_dispatches_plan_kind() {
+        let temp = tempfile::tempdir().unwrap();
+        let task_dir = temp.path().join("plan-task");
+        let input = PlanTaskInput {
+            spec: PlanTaskSpec {
+                repo: "fixture".to_string(),
+                base_sha: "a".repeat(40),
+                base_branch: "main".to_string(),
+                title: "Add a feature".to_string(),
+                body: "Details".to_string(),
+                issue_number: 12,
+                task_type: "code".to_string(),
+            },
+            policy_files: vec![TaskFile {
+                path: ".agents/factory.json".to_string(),
+                content: br#"{"version":1,"agents":{"plan":true,"build":true}}"#.to_vec(),
+            }],
+            repo_files: vec![TaskFile {
+                path: "src/app.js".to_string(),
+                content: b"old\n".to_vec(),
+            }],
+        };
+        let (_, files) = build_plan_task_package(input).unwrap();
+        unpack_task_files(&files, &task_dir).unwrap();
+        write_lease(
+            &task_dir,
+            &Lease {
+                task_id: "task-plan-1".to_string(),
+                fencing_token: 4,
+            },
+        )
+        .unwrap();
+        fs::write(
+            task_dir.join("result.json"),
+            b"{ \"summary\" : \"plan\", \"paths\" : [\"src/app.js\"] }",
+        )
+        .unwrap();
+        let request = build_submit_request_for_task(&task_dir, None, None, None, None).unwrap();
+        let TaskSubmitRequest::Plan(request) = request else {
+            panic!("expected plan request");
+        };
+        assert_eq!(request.task_id, "task-plan-1");
+        assert_eq!(request.fencing_token, 4);
+        assert_eq!(
+            request.result_json,
+            "{\"summary\":\"plan\",\"paths\":[\"src/app.js\"]}"
+        );
+
+        fs::write(
+            task_dir.join("result.json"),
+            br#"{"summary":"bad","paths":["../outside"]}"#,
+        )
+        .unwrap();
+        let err = build_submit_request_for_task(&task_dir, None, None, None, None).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Input);
     }
 
     #[test]
