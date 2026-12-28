@@ -49,4 +49,4 @@
 - 制御盤は `zli-factory-control-plane serve` で起動し、状態 DB、GitHub App、Webhook シークレットファイル、admin トークンファイル、定期処理の各間隔を指定する
 - シークレットはファイルから読み、リポジトリやドキュメントに値を置かない
 - 定期的な Issue ポーリングと auto-merge 判定を有効にするため、対象リポジトリを `--sweep-repo` に指定する
-- `--issue-poll-interval-seconds`、`--auto_merge_interval_seconds`、`--sweep-interval-seconds` は常駐運用に合わせて調整する（0 で無効）
+- `--issue-poll-interval-seconds`、`--auto-merge-interval-seconds`、`--sweep-interval-seconds` は常駐運用に合わせて調整する（0 で無効）
