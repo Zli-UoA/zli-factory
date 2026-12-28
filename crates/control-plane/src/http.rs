@@ -51,6 +51,12 @@ struct AdminWorkerRequest {
     max_tasks_per_day: Option<u32>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct NextTaskRequest {
+    #[serde(default)]
+    kind: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 struct AdminReviewRequest {
     repo: String,
@@ -228,10 +234,23 @@ async fn resume_handler(
 async fn next_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
+    body: Bytes,
 ) -> Result<Json<NextTaskResponse>, ApiFailure> {
     let token = bearer_token(&headers)?;
+    let request: NextTaskRequest = if body.is_empty() {
+        NextTaskRequest::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|_| {
+            api_failure(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "invalid request body",
+            )
+        })?
+    };
     let plane = state.plane.clone();
-    let task = run_blocking(move || plane.next_task(&token)).await?;
+    let kind = request.kind;
+    let task = run_blocking(move || plane.next_task_with_kind(&token, kind.as_deref())).await?;
     Ok(Json(NextTaskResponse { task }))
 }
 
@@ -1300,6 +1319,93 @@ mod tests {
         assert_eq!(response.status, "pr_created");
         assert_eq!(response.pull_request, Some(100));
         assert_eq!(forge.created_pull_requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn http_next_task_filters_by_kind_and_rejects_invalid_kind() {
+        let forge = Arc::new(FakeForge::new());
+        forge.put_build_base(build_base());
+        forge.put_review(review());
+        let plane = Arc::new(ControlPlane::new(forge, ControlPlaneConfig::default()));
+        plane
+            .register_worker(
+                "alice",
+                "alice-token-123",
+                WorkerLimits {
+                    max_concurrent: 2,
+                    max_tasks_per_day: 5,
+                },
+            )
+            .unwrap();
+        let build_task_id = plane
+            .enqueue_build(
+                "Zli-UoA/zoo2",
+                "main",
+                "Implement feature",
+                "Details",
+                None,
+                Some("code"),
+            )
+            .unwrap();
+        let review_task_id = plane.enqueue_review("Zli-UoA/zoo2", 42).unwrap();
+        let app = router(plane);
+
+        let invalid = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tasks/next")
+                    .header(header::AUTHORIZATION, "Bearer alice-token-123")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"kind":"fix"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        let error: zli_factory_worker::ApiError = response_json(invalid).await;
+        assert_eq!(error.code, "invalid_request");
+
+        let review_response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tasks/next")
+                    .header(header::AUTHORIZATION, "Bearer alice-token-123")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"kind":"review"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(review_response.status(), StatusCode::OK);
+        let review_envelope: zli_factory_worker::NextTaskResponse =
+            response_json(review_response).await;
+        let review_task = review_envelope.task.expect("review task");
+        assert_eq!(review_task.task_id, review_task_id);
+        assert_eq!(review_task.task_kind, "review");
+
+        let build_response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tasks/next")
+                    .header(header::AUTHORIZATION, "Bearer alice-token-123")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"kind":"build"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(build_response.status(), StatusCode::OK);
+        let build_envelope: zli_factory_worker::NextTaskResponse =
+            response_json(build_response).await;
+        let build_task = build_envelope.task.expect("build task");
+        assert_eq!(build_task.task_id, build_task_id);
+        assert_eq!(build_task.task_kind, "build");
     }
 
     #[tokio::test]

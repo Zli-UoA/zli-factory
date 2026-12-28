@@ -70,8 +70,12 @@ impl ApiClient {
         self.request(Method::POST, "/api/resume", Some(serde_json::json!({})))
     }
 
-    pub fn next_task(&self) -> Result<NextTaskResponse> {
-        self.request(Method::POST, "/api/tasks/next", Some(serde_json::json!({})))
+    pub fn next_task(&self, kind: Option<&str>) -> Result<NextTaskResponse> {
+        let body = match kind {
+            Some(kind) => serde_json::json!({ "kind": kind }),
+            None => serde_json::json!({}),
+        };
+        self.request(Method::POST, "/api/tasks/next", Some(body))
     }
 
     pub fn submit(&self, request: &SubmitRequest) -> Result<SubmitResponse> {
@@ -293,6 +297,27 @@ mod tests {
                 .kind(),
             ErrorKind::Config
         );
+    }
+
+    #[test]
+    fn next_task_sends_requested_kind_in_json_body() {
+        let (url, handle) = mock_server("200 OK", r#"{"task":null}"#);
+        let client = ApiClient::new(&url, "secret-token").unwrap();
+        assert!(client.next_task(Some("review")).unwrap().task.is_none());
+        let raw = handle.join().unwrap();
+        let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+        let request_line = head.lines().next().unwrap();
+        assert_eq!(request_line, "POST /api/tasks/next HTTP/1.1");
+        let sent: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(sent["kind"], "review");
+
+        let (url, handle) = mock_server("200 OK", r#"{"task":null}"#);
+        let client = ApiClient::new(&url, "secret-token").unwrap();
+        assert!(client.next_task(None).unwrap().task.is_none());
+        let raw = handle.join().unwrap();
+        let (_, body) = raw.split_once("\r\n\r\n").unwrap();
+        let sent: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert!(sent.get("kind").is_none());
     }
 
     #[test]

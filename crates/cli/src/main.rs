@@ -2,7 +2,7 @@ mod client;
 mod config;
 mod remote;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use client::ApiClient;
 use config::Config;
 use remote::PreparedRemoteTask;
@@ -86,11 +86,29 @@ struct LoginArgs {
     json: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum TaskKindArg {
+    Build,
+    Review,
+}
+
+impl TaskKindArg {
+    fn as_str(self) -> &'static str {
+        match self {
+            TaskKindArg::Build => "build",
+            TaskKindArg::Review => "review",
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 struct NextTaskArgs {
     /// タスクを展開するディレクトリ。省略時は一時ディレクトリを作る
     #[arg(long)]
     task_dir: Option<PathBuf>,
+    /// 取得するタスク種別（build / review）。省略時は両方を対象にする
+    #[arg(long, value_enum)]
+    kind: Option<TaskKindArg>,
     /// 機械可読な JSON で出力する
     #[arg(long)]
     json: bool,
@@ -101,6 +119,9 @@ struct WaitTaskArgs {
     /// タスクを展開するディレクトリ。省略時は一時ディレクトリを作る
     #[arg(long)]
     task_dir: Option<PathBuf>,
+    /// 取得するタスク種別（build / review）。省略時は両方を対象にする
+    #[arg(long, value_enum)]
+    kind: Option<TaskKindArg>,
     /// 待機する最大秒数
     #[arg(long, default_value_t = 60, allow_hyphen_values = true)]
     timeout_seconds: i64,
@@ -368,8 +389,13 @@ fn wait_timing(args: &WaitTaskArgs) -> Result<(u64, u64), WorkerError> {
     Ok((args.timeout_seconds as u64, args.interval_ms as u64))
 }
 
-fn run_next(client: &ApiClient, task_dir: Option<PathBuf>, json: bool) -> Result<(), WorkerError> {
-    let response = client.next_task()?;
+fn run_next(
+    client: &ApiClient,
+    task_dir: Option<PathBuf>,
+    kind: Option<TaskKindArg>,
+    json: bool,
+) -> Result<(), WorkerError> {
+    let response = client.next_task(kind.map(TaskKindArg::as_str))?;
     match response.task {
         None => print_no_task(json),
         Some(envelope) => {
@@ -382,6 +408,7 @@ fn run_next(client: &ApiClient, task_dir: Option<PathBuf>, json: bool) -> Result
 fn run_wait(
     client: &ApiClient,
     task_dir: Option<PathBuf>,
+    kind: Option<TaskKindArg>,
     timeout_seconds: u64,
     interval_ms: u64,
     json: bool,
@@ -390,7 +417,7 @@ fn run_wait(
     let interval = Duration::from_millis(interval_ms);
     let started = Instant::now();
     loop {
-        let response = client.next_task()?;
+        let response = client.next_task(kind.map(TaskKindArg::as_str))?;
         if let Some(envelope) = response.task {
             let prepared = remote::prepare_remote_task(&envelope, task_dir.clone())?;
             return print_remote_task(&prepared, json);
@@ -469,20 +496,25 @@ fn run(args: Cli) -> Result<(), WorkerError> {
         }
         Command::Task { command } => match command {
             TaskCommand::Next(args) => {
-                let NextTaskArgs { task_dir, json } = args;
+                let NextTaskArgs {
+                    task_dir,
+                    kind,
+                    json,
+                } = args;
                 let client = load_client()?;
-                run_next(&client, task_dir, json)
+                run_next(&client, task_dir, kind, json)
             }
             TaskCommand::Wait(args) => {
                 let (timeout_seconds, interval_ms) = wait_timing(&args)?;
                 let WaitTaskArgs {
                     task_dir,
+                    kind,
                     json,
                     timeout_seconds: _,
                     interval_ms: _,
                 } = args;
                 let client = load_client()?;
-                run_wait(&client, task_dir, timeout_seconds, interval_ms, json)
+                run_wait(&client, task_dir, kind, timeout_seconds, interval_ms, json)
             }
             TaskCommand::Submit(args) => {
                 let SubmitTaskArgs {
@@ -656,6 +688,7 @@ mod tests {
                 command: TaskCommand::Next(args),
             } => {
                 assert_eq!(args.task_dir, None);
+                assert_eq!(args.kind, None);
                 assert!(!args.json);
             }
             _ => panic!("unexpected command"),
@@ -667,6 +700,8 @@ mod tests {
             "next",
             "--task-dir",
             "/tmp/task",
+            "--kind",
+            "build",
             "--json",
         ])
         .unwrap();
@@ -675,6 +710,7 @@ mod tests {
                 command: TaskCommand::Next(args),
             } => {
                 assert_eq!(args.task_dir, Some(PathBuf::from("/tmp/task")));
+                assert_eq!(args.kind, Some(TaskKindArg::Build));
                 assert!(args.json);
             }
             _ => panic!("unexpected command"),
@@ -686,6 +722,7 @@ mod tests {
                 command: TaskCommand::Wait(args),
             } => {
                 assert_eq!(args.task_dir, None);
+                assert_eq!(args.kind, None);
                 assert_eq!(args.timeout_seconds, 60);
                 assert_eq!(args.interval_ms, 500);
                 assert!(!args.json);
@@ -699,6 +736,8 @@ mod tests {
             "wait",
             "--task-dir",
             "/tmp/task",
+            "--kind",
+            "review",
             "--timeout-seconds",
             "10",
             "--interval-ms",
@@ -711,12 +750,15 @@ mod tests {
                 command: TaskCommand::Wait(args),
             } => {
                 assert_eq!(args.task_dir, Some(PathBuf::from("/tmp/task")));
+                assert_eq!(args.kind, Some(TaskKindArg::Review));
                 assert_eq!(args.timeout_seconds, 10);
                 assert_eq!(args.interval_ms, 250);
                 assert!(args.json);
             }
             _ => panic!("unexpected command"),
         }
+
+        assert!(Cli::try_parse_from(["zli-factory", "task", "next", "--kind", "fix"]).is_err());
 
         let cli = Cli::try_parse_from([
             "zli-factory",
@@ -754,6 +796,7 @@ mod tests {
     fn validates_wait_timing() {
         let mut args = WaitTaskArgs {
             task_dir: None,
+            kind: None,
             timeout_seconds: 60,
             interval_ms: 500,
             json: false,
