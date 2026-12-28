@@ -199,6 +199,7 @@ pub fn build_task_package(input: BuildTaskInput) -> Result<(TaskMetadata, Vec<Ta
     let metadata = TaskMetadata {
         schema_version: SCHEMA_VERSION.to_string(),
         task_kind: "build".to_string(),
+        request_kind: None,
         repo: input.spec.repo.clone(),
         base_sha: input.spec.base_sha.clone(),
         head_sha: input.spec.base_sha.clone(),

@@ -49,6 +49,13 @@ pub struct FakeUpdatedPullRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FakeRemovedIssueLabel {
+    pub repo: String,
+    pub issue_number: u64,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FakeMergedPullRequest {
     pub repo: String,
     pub pull_request: u64,
@@ -71,6 +78,8 @@ struct FakeState {
     fail_fetches: bool,
     issues: HashMap<String, Vec<StoredIssue>>,
     fail_issue_fetch: bool,
+    fail_issue_label_removal: bool,
+    removed_issue_labels: Vec<FakeRemovedIssueLabel>,
     sweeps: HashMap<String, SweepSnapshot>,
     created_issues: Vec<FakeCreatedIssue>,
     issue_comments: Vec<FakeIssueComment>,
@@ -181,6 +190,19 @@ impl FakeForge {
 
     pub fn set_fail_issue_fetch(&self, fail: bool) {
         self.state.lock().unwrap().fail_issue_fetch = fail;
+    }
+
+    pub fn set_fail_issue_label_removal(&self, fail: bool) {
+        self.state.lock().unwrap().fail_issue_label_removal = fail;
+    }
+
+    pub fn removed_issue_labels(&self) -> Vec<FakeRemovedIssueLabel> {
+        self.state.lock().unwrap().removed_issue_labels.clone()
+    }
+
+    /// `removed_issue_labels` の短い別名。
+    pub fn removed_labels(&self) -> Vec<FakeRemovedIssueLabel> {
+        self.removed_issue_labels()
     }
 
     pub fn put_sweep_snapshot(&self, snapshot: SweepSnapshot) {
@@ -528,6 +550,39 @@ impl Forge for FakeForge {
                     .collect()
             })
             .unwrap_or_default())
+    }
+
+    fn remove_issue_label(
+        &self,
+        repo: &str,
+        issue_number: u64,
+        label: &str,
+    ) -> Result<(), ForgeError> {
+        let mut state = self.state.lock().unwrap();
+        if state.fail_issue_label_removal {
+            return Err(ForgeError("fake issue label removal failure".to_string()));
+        }
+        let mut found = false;
+        if let Some(issues) = state.issues.get_mut(repo) {
+            if let Some(stored) = issues
+                .iter_mut()
+                .find(|stored| !stored.is_pull_request && stored.issue.number == issue_number)
+            {
+                stored.issue.labels.retain(|name| name != label);
+                found = true;
+            }
+        }
+        if !found {
+            return Err(ForgeError(format!(
+                "issue not found: {repo}#{issue_number}"
+            )));
+        }
+        state.removed_issue_labels.push(FakeRemovedIssueLabel {
+            repo: repo.to_string(),
+            issue_number,
+            label: label.to_string(),
+        });
+        Ok(())
     }
 
     fn fetch_default_branch(&self, repo: &str) -> Result<String, ForgeError> {

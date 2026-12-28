@@ -781,6 +781,29 @@ impl Forge for GitHubForge {
         self.fetch_open_issues_pages(repo, Some(label))
     }
 
+    fn remove_issue_label(
+        &self,
+        repo: &str,
+        issue_number: u64,
+        label: &str,
+    ) -> Result<(), ForgeError> {
+        validate_repo(repo)?;
+        if issue_number == 0 {
+            return Err(ForgeError(
+                "issue_number は 1 以上でなければなりません".to_string(),
+            ));
+        }
+        validate_issue_label(label)?;
+        let token = self.installation_token()?;
+        let url = format!(
+            "{}/repos/{repo}/issues/{issue_number}/labels/{}",
+            self.config.api_base_url,
+            encode_path_segment(label)
+        );
+        self.send_request(Method::DELETE, &url, GITHUB_JSON_ACCEPT, Some(&token), None)?;
+        Ok(())
+    }
+
     fn fetch_default_branch(&self, repo: &str) -> Result<String, ForgeError> {
         validate_repo(repo)?;
         let token = self.installation_token()?;
@@ -3612,6 +3635,66 @@ mod tests {
         for (repo, label) in invalid_cases {
             let error = forge
                 .fetch_open_issues_with_label(repo, label)
+                .expect_err("invalid input must fail");
+            let message = error.to_string();
+            assert!(!message.contains(TOKEN));
+            assert!(!message.contains("PRIVATE KEY"));
+            assert!(!message.contains(&pkcs8_pem));
+        }
+        assert_eq!(server.requests().len(), requests_before_validation);
+    }
+
+    #[test]
+    fn remove_issue_label_sends_delete_with_url_encoded_label() {
+        let (pkcs8_pem, _) = test_key_pems();
+        let server = MockServer::start(move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/app/installations/777/access_tokens") => MockResponse::json(
+                    200,
+                    json!({"token": TOKEN, "expires_at": "2099-01-01T00:00:00Z"}),
+                ),
+                ("DELETE", "/repos/octo/demo/issues/12/labels/plan%3A%20replan") => {
+                    MockResponse::json(200, json!([{"name": "task:code"}]))
+                }
+                _ => MockResponse::text(404, "unexpected request"),
+            }
+        });
+        let forge =
+            GitHubForge::new(test_config(&server, pkcs8_pem.clone())).expect("construct forge");
+        forge
+            .remove_issue_label("octo/demo", 12, "plan: replan")
+            .expect("remove issue label");
+        let requests = server.requests();
+        let calls: Vec<(&str, &str)> = requests
+            .iter()
+            .map(|request| (request.method.as_str(), request.path.as_str()))
+            .collect();
+        assert_eq!(
+            calls,
+            vec![
+                ("POST", "/app/installations/777/access_tokens"),
+                (
+                    "DELETE",
+                    "/repos/octo/demo/issues/12/labels/plan%3A%20replan"
+                ),
+            ]
+        );
+
+        let requests_before_validation = server.requests().len();
+        let long_label = "a".repeat(257);
+        let invalid_cases = [
+            ("invalid", 12, "plan: replan"),
+            ("octo/demo/extra", 12, "plan: replan"),
+            ("octo/..", 12, "plan: replan"),
+            ("octo/demo", 0, "plan: replan"),
+            ("octo/demo", 12, ""),
+            ("octo/demo", 12, "   "),
+            ("octo/demo", 12, "plan\nreplan"),
+            ("octo/demo", 12, long_label.as_str()),
+        ];
+        for (repo, issue_number, label) in invalid_cases {
+            let error = forge
+                .remove_issue_label(repo, issue_number, label)
                 .expect_err("invalid input must fail");
             let message = error.to_string();
             assert!(!message.contains(TOKEN));

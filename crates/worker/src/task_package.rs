@@ -154,6 +154,7 @@ pub fn render_task_contract_files(
     let metadata = TaskMetadata {
         schema_version: SCHEMA_VERSION.to_string(),
         task_kind: "review".to_string(),
+        request_kind: None,
         repo: repo.to_string(),
         base_sha: base_sha.to_string(),
         head_sha: head_sha.to_string(),

@@ -21,7 +21,7 @@ pub use ci::{CiCheck, CiState, CiStatus};
 pub use error::{ErrorKind, Result, WorkerError};
 pub use plan_task::{
     build_plan_task_package, plan_result_schema, validate_plan_result,
-    validate_plan_result_with_secrets, PlanResult, PlanTaskInput, PlanTaskSpec,
+    validate_plan_result_with_secrets, PlanResult, PlanTaskBreakdown, PlanTaskInput, PlanTaskSpec,
 };
 pub use protocol::{
     ApiError, AutoMergeMetrics, BuildMetrics, BuildSubmitRequest, BuildSubmitResponse,

@@ -1556,7 +1556,7 @@ mod tests {
         let submit_body = serde_json::json!({
             "task_id": task_id,
             "fencing_token": fencing_token,
-            "result_json": "{\"summary\":\"計画です\",\"paths\":[\"crates/app/src/lib.rs\"]}"
+            "result_json": "{\"summary\":\"計画です\",\"paths\":[\"crates/app/src/lib.rs\"],\"acceptance_criteria\":[\"完了条件\"]}"
         });
         let submitted = app
             .clone()
@@ -1595,6 +1595,8 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].status, "auto_approved");
         assert_eq!(records[0].issue_number, Some(8));
+        assert_eq!(records[0].request_kind, "implement");
+        assert_eq!(records[0].acceptance_criteria, vec!["完了条件"]);
         assert!(records[0].build_task_id.is_some());
     }
 
