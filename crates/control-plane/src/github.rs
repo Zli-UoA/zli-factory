@@ -802,7 +802,7 @@ impl Forge for GitHubForge {
         })
     }
 
-    fn create_draft_pull_request(
+    fn create_pull_request(
         &self,
         request: &NewPullRequest,
     ) -> Result<CreatedPullRequest, ForgeError> {
@@ -909,7 +909,7 @@ impl Forge for GitHubForge {
             "body": request.body,
             "head": request.branch,
             "base": request.base_branch,
-            "draft": true,
+            "draft": false,
         });
         let pull_response: CreatedPullResponse =
             self.post_json(&pull_url, &token, &pull_body, "PR 作成")?;
@@ -937,7 +937,7 @@ impl Forge for GitHubForge {
         })
     }
 
-    fn update_draft_pull_request(
+    fn update_pull_request(
         &self,
         request: &UpdatePullRequest,
     ) -> Result<CreatedPullRequest, ForgeError> {
@@ -1098,31 +1098,7 @@ impl Forge for GitHubForge {
         }
 
         if pull.draft {
-            if pull.node_id.is_empty() {
-                return Err(ForgeError("draft PR の node_id が空でした".to_string()));
-            }
-            let graphql_url = format!("{api_base}/graphql");
-            let graphql_body = serde_json::json!({
-                "query": "mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) { pullRequest { isDraft } } }",
-                "variables": { "id": pull.node_id },
-            });
-            let response = self.send_request(
-                Method::POST,
-                &graphql_url,
-                GITHUB_JSON_ACCEPT,
-                Some(&token),
-                Some(&graphql_body),
-            )?;
-            let parsed: GraphQlResponse = parse_json_response(response, "GraphQL")?;
-            if parsed
-                .errors
-                .as_ref()
-                .is_some_and(|errors| !errors.is_empty())
-            {
-                return Err(ForgeError(
-                    "GitHub GraphQL がエラーを返しました".to_string(),
-                ));
-            }
+            return Err(ForgeError("draft PR はマージできません".to_string()));
         }
 
         let merge_url = format!("{api_base}/repos/{repo}/pulls/{pull_request}/merge");
@@ -1210,7 +1186,6 @@ struct CreatedPullResponse {
 struct MergePullResponse {
     #[serde(default)]
     draft: bool,
-    node_id: String,
     head: GitRef,
 }
 
@@ -1226,12 +1201,6 @@ struct UpdatePullHead {
     sha: String,
     #[serde(rename = "ref", default)]
     ref_name: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct GraphQlResponse {
-    #[serde(default)]
-    errors: Option<Vec<serde_json::Value>>,
 }
 
 #[derive(Deserialize)]
@@ -3474,7 +3443,6 @@ mod tests {
     const BASE_TREE_SHA: &str = "9999999999999999999999999999999999999999";
     const BLOB_ADD_SHA: &str = "abababababababababababababababababababab";
     const BLOB_MOD_SHA: &str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
-    const MERGE_SHA: &str = "dededededededededededededededededededede";
 
     #[test]
     fn fetch_open_issues_with_label_encodes_label_pages_and_excludes_pull_requests() {
@@ -3857,7 +3825,7 @@ mod tests {
     }
 
     #[test]
-    fn create_draft_pull_request_creates_blobs_tree_commit_ref_and_draft_pr() {
+    fn create_pull_request_creates_blobs_tree_commit_ref_and_pr() {
         let (pkcs8_pem, _) = test_key_pems();
         let add_content = b"new doc\n";
         let mod_content = b"fn main() {}\n";
@@ -3933,8 +3901,8 @@ mod tests {
             commit_message: "Add docs".to_string(),
         };
         let created = forge
-            .create_draft_pull_request(&request)
-            .expect("create draft pull request");
+            .create_pull_request(&request)
+            .expect("create pull request");
         assert_eq!(
             created,
             CreatedPullRequest {
@@ -4044,7 +4012,7 @@ mod tests {
                 "body": "Task body",
                 "head": "feature/build",
                 "base": "main",
-                "draft": true,
+                "draft": false,
             })
         );
 
@@ -4147,7 +4115,7 @@ mod tests {
 
         for invalid in invalid_cases {
             let error = forge
-                .create_draft_pull_request(&invalid)
+                .create_pull_request(&invalid)
                 .expect_err("invalid request should fail");
             let message = error.to_string();
             assert!(!message.contains(TOKEN));
@@ -4158,7 +4126,7 @@ mod tests {
     }
 
     #[test]
-    fn merge_pull_request_marks_draft_ready_then_squash_merges() {
+    fn merge_pull_request_rejects_draft_without_graphql_or_merge() {
         let (pkcs8_pem, _) = test_key_pems();
         let server = MockServer::start(move |request| {
             match (request.method.as_str(), request.path.as_str()) {
@@ -4174,35 +4142,15 @@ mod tests {
                         "head": {"sha": HEAD_SHA},
                     }),
                 ),
-                ("POST", "/graphql") => MockResponse::json(
-                    200,
-                    json!({
-                        "data": {
-                            "markPullRequestReadyForReview": {
-                                "pullRequest": {"isDraft": false}
-                            }
-                        }
-                    }),
-                ),
-                ("PUT", "/repos/octo/demo/pulls/42/merge") => {
-                    MockResponse::json(200, json!({"merged": true, "sha": MERGE_SHA}))
-                }
                 _ => MockResponse::text(404, "unexpected request"),
             }
         });
         let forge =
             GitHubForge::new(test_config(&server, pkcs8_pem.clone())).expect("construct forge");
-        let outcome = forge
+        let error = forge
             .merge_pull_request("octo/demo", 42, HEAD_SHA)
-            .expect("merge pull request");
-        assert_eq!(
-            outcome,
-            MergeOutcome {
-                merged: true,
-                sha: Some(MERGE_SHA.to_string()),
-            }
-        );
-
+            .expect_err("draft PR should not be merged");
+        assert!(error.to_string().contains("draft"));
         let requests = server.requests();
         let sequence: Vec<(String, String)> = requests
             .iter()
@@ -4216,60 +4164,14 @@ mod tests {
                     "/app/installations/777/access_tokens".to_string()
                 ),
                 ("GET".to_string(), "/repos/octo/demo/pulls/42".to_string()),
-                ("POST".to_string(), "/graphql".to_string()),
-                (
-                    "PUT".to_string(),
-                    "/repos/octo/demo/pulls/42/merge".to_string()
-                ),
             ]
         );
-
-        let graphql_request = requests
-            .iter()
-            .find(|request| request.path == "/graphql")
-            .expect("graphql request");
-        assert_eq!(
-            graphql_request.json_body(),
-            json!({
-                "query": "mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) { pullRequest { isDraft } } }",
-                "variables": {"id": "PR_node_42"},
-            })
-        );
-        let merge_request = requests
-            .iter()
-            .find(|request| request.path == "/repos/octo/demo/pulls/42/merge")
-            .expect("merge request");
-        assert_eq!(merge_request.method, "PUT");
-        assert_eq!(
-            merge_request.json_body(),
-            json!({
-                "sha": HEAD_SHA,
-                "merge_method": "squash",
-            })
-        );
-        let expected_auth = format!("Bearer {TOKEN}");
-        for request in requests
-            .iter()
-            .filter(|request| request.path != "/app/installations/777/access_tokens")
-        {
-            assert_eq!(
-                request.header("authorization"),
-                Some(expected_auth.as_str())
-            );
-            assert_eq!(
-                request.header("accept"),
-                Some("application/vnd.github+json")
-            );
-            assert_eq!(request.header("x-github-api-version"), Some("2022-11-28"));
-            assert_eq!(
-                request.header("user-agent"),
-                Some("zli-factory-control-plane")
-            );
-        }
+        assert!(!requests.iter().any(|request| request.path == "/graphql"
+            || request.path.ends_with("/merge")));
     }
 
     #[test]
-    fn merge_pull_request_skips_graphql_for_non_draft_and_rejects_bad_state() {
+    fn merge_pull_request_squash_merges_non_draft_and_rejects_bad_state() {
         let (pkcs8_pem, _) = test_key_pems();
         let non_draft_server = MockServer::start(move |request| {
             match (request.method.as_str(), request.path.as_str()) {
@@ -4355,44 +4257,6 @@ mod tests {
             .iter()
             .any(|request| request.path == "/graphql" || request.path.ends_with("/merge")));
 
-        let graphql_error_server = MockServer::start(move |request| {
-            match (request.method.as_str(), request.path.as_str()) {
-                ("POST", "/app/installations/777/access_tokens") => MockResponse::json(
-                    200,
-                    json!({"token": secret_token, "expires_at": "2099-01-01T00:00:00Z"}),
-                ),
-                ("GET", "/repos/octo/demo/pulls/42") => MockResponse::json(
-                    200,
-                    json!({
-                        "draft": true,
-                        "node_id": "PR_node_42",
-                        "head": {"sha": HEAD_SHA},
-                    }),
-                ),
-                ("POST", "/graphql") => MockResponse::json(
-                    200,
-                    json!({
-                        "errors": [{
-                            "message": format!("denied ghs_merge_super_secret_token {}", fake_private_key_marker())
-                        }],
-                        "data": null,
-                    }),
-                ),
-                _ => MockResponse::text(200, "unexpected body ghs_merge_super_secret_token"),
-            }
-        });
-        let graphql_error_forge =
-            GitHubForge::new(test_config(&graphql_error_server, pkcs8_pem.clone()))
-                .expect("construct forge");
-        let graphql_error = graphql_error_forge
-            .merge_pull_request("octo/demo", 42, HEAD_SHA)
-            .expect_err("graphql errors should fail");
-        assert!(graphql_error.to_string().contains("GraphQL"));
-        assert!(!graphql_error_server
-            .requests()
-            .iter()
-            .any(|request| request.path.ends_with("/merge")));
-
         let merge_failed_server = MockServer::start(move |request| {
             match (request.method.as_str(), request.path.as_str()) {
                 ("POST", "/app/installations/777/access_tokens") => MockResponse::json(
@@ -4424,10 +4288,9 @@ mod tests {
             .merge_pull_request("octo/demo", 42, HEAD_SHA)
             .expect_err("merged false should fail");
 
-        let errors = vec![head_moved_error, graphql_error, merge_failed_error];
+        let errors = vec![head_moved_error, merge_failed_error];
         let mut all_requests = non_draft_server.requests();
         all_requests.extend(head_moved_server.requests());
-        all_requests.extend(graphql_error_server.requests());
         all_requests.extend(merge_failed_server.requests());
         let token_jwts: Vec<String> = all_requests
             .iter()
@@ -4452,7 +4315,7 @@ mod tests {
     }
 
     #[test]
-    fn update_draft_pull_request_checks_parent_and_patches_branch_without_new_pr() {
+    fn update_pull_request_checks_parent_and_patches_branch_without_new_pr() {
         let (pkcs8_pem, _) = test_key_pems();
         let mod_content = b"fn main() { 2 }\n";
         let mod_b64 = base64::engine::general_purpose::STANDARD.encode(mod_content);
@@ -4512,8 +4375,8 @@ mod tests {
             commit_message: "Fix review findings".to_string(),
         };
         let updated = forge
-            .update_draft_pull_request(&request)
-            .expect("update draft pull request");
+            .update_pull_request(&request)
+            .expect("update pull request");
         assert_eq!(
             updated,
             CreatedPullRequest {
@@ -4657,7 +4520,7 @@ mod tests {
         invalid_cases.push(case);
         for invalid in invalid_cases {
             let error = forge
-                .update_draft_pull_request(&invalid)
+                .update_pull_request(&invalid)
                 .expect_err("invalid update should fail");
             let message = error.to_string();
             assert!(!message.contains(TOKEN));
@@ -4687,7 +4550,7 @@ mod tests {
         let head_moved_forge = GitHubForge::new(test_config(&head_moved_server, pkcs8_pem.clone()))
             .expect("construct forge");
         let head_moved_error = head_moved_forge
-            .update_draft_pull_request(&request)
+            .update_pull_request(&request)
             .expect_err("head moved should fail");
         assert!(head_moved_error.to_string().contains("head SHA"));
         let head_moved_requests = head_moved_server.requests();
@@ -4717,7 +4580,7 @@ mod tests {
             GitHubForge::new(test_config(&branch_mismatch_server, pkcs8_pem.clone()))
                 .expect("construct forge");
         let branch_mismatch_error = branch_mismatch_forge
-            .update_draft_pull_request(&request)
+            .update_pull_request(&request)
             .expect_err("branch mismatch should fail");
         assert!(branch_mismatch_error.to_string().contains("branch"));
         assert_eq!(branch_mismatch_server.requests().len(), 2);

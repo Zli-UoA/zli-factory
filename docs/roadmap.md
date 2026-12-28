@@ -16,11 +16,11 @@
 - review スナップショットに CI 状態を含め、新しい head の投入時と submit 時に古い head のタスクを破棄するよう修正した。制御盤は review 結果・ハーネス / モデル自己申告・タスクのハッシュを保存し、`GET /api/admin/results` で取得できる
 - 実 GitHub App で `Zli-UoA/zli-factory` の PR #2 を zli-factory の review タスクに投入し、OpenCode でレビュー、指摘の修正、再レビューまで dogfooding した。2 種類目ハーネスは #1 で他メンバーに依頼する
 - **2026-12-28 の決定**: zli-factory 自身の自律開発を優先するため、Phase 1 の shadow 評価・2 人目メンバー確認と並行して Phase 2 の build / fix・独立レビュー・auto-merge を前倒しする。理由は、オーナーが zli-factory リポジトリでの自動マージを許可し、zli-factory で zli-factory の開発を進める方針にしたため。影響として、Phase 1 の zoo2 shadow と評価の exit criteria は引き続き残るが、zli-factory 自身の自律レーン実装をブロックしない。ポリシー・ゲート・保護パスの変更は引き続き自動マージせず人間の領域に残す
-- Phase 2 自律レーンの MVP（Issue の `plan: approved` / 運用者 API からの build タスク投入、事前ゲート、GitHub App による draft PR 作成、別 worker owner の独立レビュー、base ポリシーと必須チェックに基づく auto-merge 判定・squash merge、管理 API と定期判定）を実装し、zli-factory 自身の `.agents/factory.json` と CI を追加した。zli-factory 自身のドキュメント更新を build タスクとして実行し、独立レビューと auto-merge までを dogfooding する
+- Phase 2 自律レーンの MVP（Issue の `plan: approved` / 運用者 API からの build タスク投入、事前ゲート、GitHub App による PR 作成、別 worker owner の独立レビュー、base ポリシーと必須チェックに基づく auto-merge 判定・squash merge、管理 API と定期判定）を実装し、zli-factory 自身の `.agents/factory.json` と CI を追加した。zli-factory 自身のドキュメント更新を build タスクとして実行し、独立レビューと auto-merge までを dogfooding する
 - Issue の `plan: approved` ラベルを制御盤が定期ポーリングして build タスクを自動投入する経路を実装した。open かつ `plan: approved` 付きの Issue を取得し、同じ Issue 番号の build タスクが既にある場合は重複投入しない。`task:code` / `task:docs` / `task:tests` ラベルから task_type を決め（無ければ `code`）、base ブランチはリポジトリの既定ブランチ（default branch）、Issue 本文は不信入力として build タスク契約に渡す。1 件の Issue の投入に失敗しても記録して後続の承認済み Issue の処理を続ける。`POST /api/admin/issues/poll` と `serve --issue-poll-interval-seconds`（既定 60 秒、0 で無効）から起動できる。GitHub アダプターは label の URL エンコード、ページング、PR 除外、body null を mock HTTP で確認した
 - タスクのキャンセル API（`POST /api/admin/tasks/cancel` と `POST /api/admin/tasks/{task_id}/cancel`）と CLI（`zli-factory admin task cancel`）を追加した。queued / running の build・review タスクをキャンセルでき、キャンセル済みタスクの提出は拒否して PR 作成・更新や投稿を行わない。Issue ポーリング時と issues webhook で、close または `plan: approved` ラベルが外れた Issue に紐づく未実行 build タスクをキャンセルする。既存 PR のロールバックはせず人間が扱う
-- Phase 2 の fix round を実装した。review の verdict が `changes_required`、または必須 CI check が完了して失敗した場合に、base ポリシーの `limits.max_fix_rounds` の範囲で同じ draft PR の head ブランチを更新する fix build タスクを制御盤が自動投入し、事前ゲート通過後に現在の head を親とするコミットを追加する。未完了・重複中の fix は投入せず、`needs_human` / `abstain`、CI 未完了、review 未記録、保護パス・Secret・許可外パス違反、上限超過は人間へエスカレーションする。fix 後は新しい head で独立レビューを再実行し、pass と必須 CI 成功後に auto-merge する
-- Issue 駆動の自律フロー（`plan: approved` Issue のポーリング → 常駐ビルダーによる build → draft PR → 常駐レビュアーによる独立レビュー → CI → auto-merge）が、実 Issue で人手なしに完走した（Issue #10 → PR #11、Issue #13 → PR #14）
+- Phase 2 の fix round を実装した。review の verdict が `changes_required`、または必須 CI check が完了して失敗した場合に、base ポリシーの `limits.max_fix_rounds` の範囲で同じ PR の head ブランチを更新する fix build タスクを制御盤が自動投入し、事前ゲート通過後に現在の head を親とするコミットを追加する。未完了・重複中の fix は投入せず、`needs_human` / `abstain`、CI 未完了、review 未記録、保護パス・Secret・許可外パス違反、上限超過は人間へエスカレーションする。fix 後は新しい head で独立レビューを再実行し、pass と必須 CI 成功後に auto-merge する
+- Issue 駆動の自律フロー（`plan: approved` Issue のポーリング → 常駐ビルダーによる build → PR → 常駐レビュアーによる独立レビュー → CI → auto-merge）が、実 Issue で人手なしに完走した（Issue #10 → PR #11、Issue #13 → PR #14）
 - 常駐ワーカー（ビルダー / レビュアー）と制御盤の定期処理（Issue ポーリング、auto-merge 判定）の運用を開始した。auto-merge の定期判定はマージ済みの PR を対象外にし、PR ごとに直前の内容を保持して初回・変化時・マージ時だけログを出す
 - 専用ワーカーが `task next` / `task wait` の `--kind build` / `--kind review` で取得するタスク種別を指定できるようにした。無指定時は両方を対象とし、種別不一致のタスクはキューに残す。独立レビュー除外・上限・lease の挙動は種別指定時も維持する
 - ワーカーの状態確認・上限変更・日次カウントの調整・停止を管理 API から行えるようにし、ワーカー status とキュー状態に上限待ちの理由と次の UTC 日次リセット時刻を表示するようにした。常駐運用の上限の推奨値と設定方法は [operations.md](operations.md) に記載した
@@ -105,10 +105,10 @@ exit criteria:
 目的: 人間がすべての PR をレビュー・マージする運用から離れ、承認済みタスクの低リスク変更を自動検証・自動マージする。
 
 - 人間は base ポリシーと方向・計画を承認する。Phase 2 のタスク投入は Issue（`plan: approved`）や運用者 API などの最小経路でよい（本格的なボードは Phase 3）
-- 承認済みタスクを対象に、ハーネスがタスク作業ツリーで実装し、差分を CLI で提出する。制御盤が検証し、GitHub App が draft PR を作成する
-- 事前ゲート（範囲・保護パス・スキーマ・Secret 検査・対象検査・上限）を通った候補だけを draft PR にする。失敗試行では PR を作らない。1 タスク 1 PR、fix round は同じ PR の head ブランチを更新する
+- 承認済みタスクを対象に、ハーネスがタスク作業ツリーで実装し、差分を CLI で提出する。制御盤が検証し、GitHub App が PR を作成する
+- 事前ゲート（範囲・保護パス・スキーマ・Secret 検査・対象検査・上限）を通った候補だけを PR にする。失敗試行では PR を作らない。1 タスク 1 PR、fix round は同じ PR の head ブランチを更新する
 - CI と独立レビュー（build と別 worker owner。必要に応じて別ハーネス / モデルも条件にできる）を実行する
-- コアが auto-merge 適格性を判定し、適格なら draft を ready にして squash merge する。条件は [product.md](product.md) の「自律性と人間の関与」と base ポリシーに従う
+- コアが auto-merge 適格性を判定し、適格なら squash merge する。条件は [product.md](product.md) の「自律性と人間の関与」と base ポリシーに従う
 - 不適格時、`changes_required` または必須 CI 失敗かつ `max_fix_rounds` の上限内なら fix タスクを同じ PR の head ブランチへ自動投入し、再レビュー・CI 成功後に auto-merge を再判定する。`needs_human`、`abstain`、上限超過、CI 未完了、review 未記録、許可外パス、保護パス、高リスク変更は人間へエスカレーションする
 - 最初の auto-merge 対象は docs・生成物・テストのみの追加・修正から始め、問題がなければ依存更新などへ広げる
 - ゲートの変更は人間がレビューし、bot の承認を人間の承認と数えないテスト、事前承認も条件充足もない PR が auto-merge されないテストを置く

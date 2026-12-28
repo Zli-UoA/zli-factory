@@ -496,7 +496,7 @@ impl Forge for FakeForge {
             .ok_or_else(|| ForgeError(format!("build base not found: {repo}@{base_branch}")))
     }
 
-    fn create_draft_pull_request(
+    fn create_pull_request(
         &self,
         request: &NewPullRequest,
     ) -> Result<CreatedPullRequest, ForgeError> {
@@ -586,7 +586,7 @@ impl Forge for FakeForge {
         Ok(created)
     }
 
-    fn update_draft_pull_request(
+    fn update_pull_request(
         &self,
         request: &UpdatePullRequest,
     ) -> Result<CreatedPullRequest, ForgeError> {

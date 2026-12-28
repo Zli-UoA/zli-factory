@@ -515,7 +515,7 @@ fn cli_rejects_bad_login_secret_result_wrong_fence_and_wait_timeout() {
 }
 
 #[test]
-fn cli_build_task_flow_creates_draft_pr() {
+fn cli_build_task_flow_creates_pr() {
     let forge = Arc::new(FakeForge::new());
     forge.put_build_base(BuildBase {
         repo: REPO.to_string(),

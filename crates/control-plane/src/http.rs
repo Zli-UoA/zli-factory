@@ -1594,7 +1594,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_build_submit_creates_draft_pr() {
+    async fn http_build_submit_creates_pr() {
         let forge = Arc::new(FakeForge::new());
         forge.put_build_base(build_base());
         let plane = Arc::new(ControlPlane::new(

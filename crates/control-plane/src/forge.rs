@@ -171,7 +171,7 @@ pub struct CreatedPullRequest {
     pub html_url: String,
 }
 
-/// 既存の draft PR の head ブランチに新しいコミットを積むための入力。
+/// 既存の PR の head ブランチに新しいコミットを積むための入力。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdatePullRequest {
     pub repo: String,
@@ -258,27 +258,43 @@ pub trait Forge: Send + Sync {
         ))
     }
 
-    /// 変更を積んだ draft PR を作成する。
-    fn create_draft_pull_request(
+    /// 変更を積んだ PR を作成する。
+    fn create_pull_request(
         &self,
         request: &NewPullRequest,
     ) -> Result<CreatedPullRequest, ForgeError> {
         let _ = request;
         Err(ForgeError(
-            "create_draft_pull_request はこの Forge では利用できません".to_string(),
+            "create_pull_request はこの Forge では利用できません".to_string(),
         ))
     }
 
-    /// 既存の draft PR の head ブランチに、現在の PR head を親とするコミットを追加して更新する。
-    /// PR を新規作成せず、draft のまま更新する。
-    fn update_draft_pull_request(
+    /// 既存の PR の head ブランチに、現在の PR head を親とするコミットを追加して更新する。
+    /// PR を新規作成せず、既存の PR を更新する。
+    fn update_pull_request(
         &self,
         request: &UpdatePullRequest,
     ) -> Result<CreatedPullRequest, ForgeError> {
         let _ = request;
         Err(ForgeError(
-            "update_draft_pull_request はこの Forge では利用できません".to_string(),
+            "update_pull_request はこの Forge では利用できません".to_string(),
         ))
+    }
+
+    /// 互換用の別名。`create_pull_request` に委譲する。
+    fn create_draft_pull_request(
+        &self,
+        request: &NewPullRequest,
+    ) -> Result<CreatedPullRequest, ForgeError> {
+        self.create_pull_request(request)
+    }
+
+    /// 互換用の別名。`update_pull_request` に委譲する。
+    fn update_draft_pull_request(
+        &self,
+        request: &UpdatePullRequest,
+    ) -> Result<CreatedPullRequest, ForgeError> {
+        self.update_pull_request(request)
     }
 
     /// 指定した head SHA の PR を squash merge する。
