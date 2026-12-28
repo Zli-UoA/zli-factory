@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// 制御盤が CLI に返すタスクファイル。内容は base64。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -168,4 +169,120 @@ pub struct WorkerStatus {
 pub struct ApiError {
     pub code: String,
     pub message: String,
+}
+
+/// build の件数とステータス内訳。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildMetrics {
+    pub total: usize,
+    /// auto-merge でマージされた build 数。
+    pub merged: usize,
+    /// 人間へエスカレーションされた build 数。
+    pub escalated: usize,
+    /// PR を作成した build 数。
+    pub pr_created: usize,
+    /// 既存 PR を更新した fix build 数。
+    pub pr_updated: usize,
+    pub queued: usize,
+    pub running: usize,
+    pub failed: usize,
+    pub cancelled: usize,
+    /// ステータスごとの件数（既知の区分に含まれない値も含む）。
+    pub by_status: BTreeMap<String, usize>,
+    /// build タスクの fix_round の合計。
+    pub fix_rounds_total: u64,
+    /// fix_round が 1 以上の build タスク数。
+    pub fix_tasks: usize,
+}
+
+/// plan の件数とステータス内訳。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanMetrics {
+    pub total: usize,
+    pub auto_approved: usize,
+    pub awaiting_human: usize,
+    pub running: usize,
+    pub queued: usize,
+    pub failed: usize,
+    pub cancelled: usize,
+    /// ステータスごとの件数（既知の区分に含まれない値も含む）。
+    pub by_status: BTreeMap<String, usize>,
+}
+
+/// 投稿済み review の件数と verdict 内訳。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewMetrics {
+    pub total: usize,
+    pub pass: usize,
+    pub changes_required: usize,
+    pub needs_human: usize,
+    pub abstain: usize,
+    /// verdict ごとの件数（4 値以外も含む）。
+    pub by_verdict: BTreeMap<String, usize>,
+    /// 最初に投稿された review の時刻（Unix 秒）。
+    pub first_posted_at: Option<u64>,
+    /// 最後に投稿された review の時刻（Unix 秒）。
+    pub last_posted_at: Option<u64>,
+}
+
+/// build の outcome から見た auto-merge の成否。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoMergeMetrics {
+    /// auto-merge でマージされた build 数。
+    pub merged: usize,
+    /// 人間へエスカレーションされた build 数。
+    pub escalated: usize,
+    /// PR が作成・更新されたが auto-merge の判定がまだの build 数。
+    pub pending: usize,
+    /// 上記以外（未実行・失敗・キャンセルなど）の build 数。
+    pub other: usize,
+}
+
+/// キュー内タスクの状態と待機理由。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueMetrics {
+    pub queued: usize,
+    pub running: usize,
+    /// ワーカーの上限待ちで取得されないタスク数。
+    pub waiting_for_worker_limit: usize,
+    /// 待機理由ごとの件数（理由なしのタスクは含めない）。
+    pub waiting_reasons: BTreeMap<String, usize>,
+}
+
+/// ワーカー数と稼働状況（制御盤全体）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerMetrics {
+    pub total: usize,
+    /// 実行中タスクを持つワーカー数。
+    pub active_workers: usize,
+    /// 実行中タスク数の合計。
+    pub active_tasks: usize,
+    pub paused: usize,
+    /// 日次・並列上限のいずれかで待機しているワーカー数。
+    pub limit_blocked: usize,
+    pub daily_limit_reached: usize,
+    pub concurrent_limit_reached: usize,
+}
+
+/// 制御盤の評価・計測用の集計レポート。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetricsReport {
+    /// 集計対象の repo。None は全リポジトリ。
+    pub repo: Option<String>,
+    /// 集計時点の Unix 秒。
+    pub generated_at: u64,
+    /// 対象範囲の監査イベント数。
+    pub audit_events: usize,
+    /// 監査イベント種別ごとの件数。
+    pub audit_event_kinds: BTreeMap<String, usize>,
+    /// 対象範囲で最初の監査イベント時刻（Unix 秒）。
+    pub first_event_at: Option<u64>,
+    /// 対象範囲で最後の監査イベント時刻（Unix 秒）。
+    pub last_event_at: Option<u64>,
+    pub builds: BuildMetrics,
+    pub plans: PlanMetrics,
+    pub reviews: ReviewMetrics,
+    pub auto_merge: AutoMergeMetrics,
+    pub queue: QueueMetrics,
+    pub workers: WorkerMetrics,
 }

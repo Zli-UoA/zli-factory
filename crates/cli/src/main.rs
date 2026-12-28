@@ -12,8 +12,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 use zli_factory_worker::{
     create_temp_task_dir, prepare_review_task, submit_local_review, AgentInfo, BuildSubmitResponse,
-    PlanSubmitResponse, PreparedTask, ReviewOutcome, SubmitResponse, TaskActionResponse,
-    WorkerError, WorkerStatus,
+    MetricsReport, PlanSubmitResponse, PreparedTask, ReviewOutcome, SubmitResponse,
+    TaskActionResponse, WorkerError, WorkerStatus,
 };
 
 #[derive(Debug, Parser)]
@@ -61,6 +61,8 @@ enum AdminCommand {
         #[command(subcommand)]
         command: AdminTaskCommand,
     },
+    /// 評価・計測用の集計を取得する
+    Metrics(AdminMetricsArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -74,6 +76,22 @@ struct AdminTaskCancelArgs {
     /// キャンセルするタスク ID
     #[arg(long)]
     task_id: String,
+    /// 制御盤の URL（http:// または https://）。省略時は login 済みの server を使う
+    #[arg(long)]
+    server: Option<String>,
+    /// 運用者 API の admin トークン
+    #[arg(long)]
+    admin_token: String,
+    /// 機械可読な JSON で出力する
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct AdminMetricsArgs {
+    /// 対象のリポジトリ（owner/repo）。省略時は全リポジトリ
+    #[arg(long)]
+    repo: Option<String>,
     /// 制御盤の URL（http:// または https://）。省略時は login 済みの server を使う
     #[arg(long)]
     server: Option<String>,
@@ -555,6 +573,135 @@ fn run_login(args: LoginArgs) -> Result<(), WorkerError> {
     print_status(&status, json)
 }
 
+fn print_metric_map(label: &str, counts: &std::collections::BTreeMap<String, usize>) {
+    if counts.is_empty() {
+        println!("{label}: none");
+    } else {
+        let joined = counts
+            .iter()
+            .map(|(key, count)| format!("{key}={count}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!("{label}: {joined}");
+    }
+}
+
+fn print_metrics(report: &MetricsReport, json: bool) -> Result<(), WorkerError> {
+    if json {
+        return print_json(report);
+    }
+    match &report.repo {
+        Some(repo) => println!("repo: {repo}"),
+        None => println!("repo: all"),
+    }
+    println!("generated_at: {}", report.generated_at);
+    println!(
+        "builds: total={} merged={} escalated={} pr_created={} pr_updated={} queued={} running={} failed={} cancelled={}",
+        report.builds.total,
+        report.builds.merged,
+        report.builds.escalated,
+        report.builds.pr_created,
+        report.builds.pr_updated,
+        report.builds.queued,
+        report.builds.running,
+        report.builds.failed,
+        report.builds.cancelled,
+    );
+    print_metric_map("builds_by_status", &report.builds.by_status);
+    println!(
+        "fix_rounds: total={} fix_tasks={}",
+        report.builds.fix_rounds_total, report.builds.fix_tasks
+    );
+    println!(
+        "plans: total={} auto_approved={} awaiting_human={} running={} queued={} failed={} cancelled={}",
+        report.plans.total,
+        report.plans.auto_approved,
+        report.plans.awaiting_human,
+        report.plans.running,
+        report.plans.queued,
+        report.plans.failed,
+        report.plans.cancelled,
+    );
+    print_metric_map("plans_by_status", &report.plans.by_status);
+    println!(
+        "reviews: total={} pass={} changes_required={} needs_human={} abstain={}",
+        report.reviews.total,
+        report.reviews.pass,
+        report.reviews.changes_required,
+        report.reviews.needs_human,
+        report.reviews.abstain,
+    );
+    print_metric_map("reviews_by_verdict", &report.reviews.by_verdict);
+    match (
+        report.reviews.first_posted_at,
+        report.reviews.last_posted_at,
+    ) {
+        (Some(first), Some(last)) => println!("reviews_posted_at: first={first} last={last}"),
+        _ => println!("reviews_posted_at: none"),
+    }
+    println!(
+        "auto_merge: merged={} escalated={} pending={} other={}",
+        report.auto_merge.merged,
+        report.auto_merge.escalated,
+        report.auto_merge.pending,
+        report.auto_merge.other,
+    );
+    println!(
+        "queue: queued={} running={} waiting_for_worker_limit={}",
+        report.queue.queued, report.queue.running, report.queue.waiting_for_worker_limit,
+    );
+    print_metric_map("queue_waiting_reasons", &report.queue.waiting_reasons);
+    println!(
+        "workers: total={} active_workers={} active_tasks={} paused={} limit_blocked={} daily_limit_reached={} concurrent_limit_reached={}",
+        report.workers.total,
+        report.workers.active_workers,
+        report.workers.active_tasks,
+        report.workers.paused,
+        report.workers.limit_blocked,
+        report.workers.daily_limit_reached,
+        report.workers.concurrent_limit_reached,
+    );
+    println!("audit_events: {}", report.audit_events);
+    print_metric_map("audit_event_kinds", &report.audit_event_kinds);
+    match (report.first_event_at, report.last_event_at) {
+        (Some(first), Some(last)) => println!("event_range: first={first} last={last}"),
+        _ => println!("event_range: none"),
+    }
+    Ok(())
+}
+
+fn run_admin_metrics(args: AdminMetricsArgs) -> Result<(), WorkerError> {
+    let AdminMetricsArgs {
+        repo,
+        server,
+        admin_token,
+        json,
+    } = args;
+    let repo = match repo {
+        Some(repo) => {
+            let repo = repo.trim();
+            if repo.is_empty()
+                || repo.len() > 256
+                || repo
+                    .chars()
+                    .any(|character| character.is_control() || character.is_whitespace())
+            {
+                return Err(WorkerError::config("repo is invalid"));
+            }
+            Some(repo.to_string())
+        }
+        None => None,
+    };
+    let server_url = match server {
+        Some(server) => config::validate_server_url(&server)?,
+        None => config::load_config()?.server_url,
+    };
+    config::validate_token(&admin_token)?;
+    let client = ApiClient::new(&server_url, &admin_token)?;
+    let report = client.metrics(repo.as_deref())?;
+    print_metrics(&report, json)
+}
+
 fn run_admin_task_cancel(args: AdminTaskCancelArgs) -> Result<(), WorkerError> {
     let AdminTaskCancelArgs {
         task_id,
@@ -701,6 +848,7 @@ fn run(args: Cli) -> Result<(), WorkerError> {
             AdminCommand::Task { command } => match command {
                 AdminTaskCommand::Cancel(args) => run_admin_task_cancel(args),
             },
+            AdminCommand::Metrics(args) => run_admin_metrics(args),
         },
     }
 }
@@ -1030,6 +1178,53 @@ mod tests {
                     },
             } => {
                 assert_eq!(args.task_id, "task-000002");
+                assert_eq!(args.server.as_deref(), Some("http://127.0.0.1:8080"));
+                assert!(!args.json);
+            }
+            _ => panic!("unexpected command"),
+        }
+    }
+
+    #[test]
+    fn parses_admin_metrics_command() {
+        let cli = Cli::try_parse_from([
+            "zli-factory",
+            "admin",
+            "metrics",
+            "--repo",
+            "Zli-UoA/zoo2",
+            "--admin-token",
+            "admin-token-value",
+            "--json",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Admin {
+                command: AdminCommand::Metrics(args),
+            } => {
+                assert_eq!(args.repo.as_deref(), Some("Zli-UoA/zoo2"));
+                assert_eq!(args.server, None);
+                assert_eq!(args.admin_token, "admin-token-value");
+                assert!(args.json);
+            }
+            _ => panic!("unexpected command"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "zli-factory",
+            "admin",
+            "metrics",
+            "--server",
+            "http://127.0.0.1:8080",
+            "--admin-token",
+            "admin-token-value",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Admin {
+                command: AdminCommand::Metrics(args),
+            } => {
+                assert_eq!(args.repo, None);
                 assert_eq!(args.server.as_deref(), Some("http://127.0.0.1:8080"));
                 assert!(!args.json);
             }

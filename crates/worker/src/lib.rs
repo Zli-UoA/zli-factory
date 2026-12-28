@@ -24,10 +24,11 @@ pub use plan_task::{
     PlanTaskSpec,
 };
 pub use protocol::{
-    ApiError, BuildSubmitRequest, BuildSubmitResponse, CancelTaskResponse, FileChange,
-    NextTaskResponse, PlanSubmitResponse, PostedSummary, SubmitBuildRequest, SubmitRequest,
-    SubmitResponse, TaskActionRequest, TaskActionResponse, TaskEnvelope, TaskPackageFile,
-    WorkerStatus,
+    ApiError, AutoMergeMetrics, BuildMetrics, BuildSubmitRequest, BuildSubmitResponse,
+    CancelTaskResponse, FileChange, MetricsReport, NextTaskResponse, PlanMetrics,
+    PlanSubmitResponse, PostedSummary, QueueMetrics, ReviewMetrics, SubmitBuildRequest,
+    SubmitRequest, SubmitResponse, TaskActionRequest, TaskActionResponse, TaskEnvelope,
+    TaskPackageFile, WorkerMetrics, WorkerStatus,
 };
 pub use record::{
     AgentInfo, AgentRecord, ReviewOutcome, RunRecord, SavedPaths, TaskMetadata, ValidationRecord,
