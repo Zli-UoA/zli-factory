@@ -150,6 +150,7 @@ enum TaskKindArg {
     Build,
     Review,
     Plan,
+    Verify,
 }
 
 impl TaskKindArg {
@@ -158,6 +159,7 @@ impl TaskKindArg {
             TaskKindArg::Build => "build",
             TaskKindArg::Review => "review",
             TaskKindArg::Plan => "plan",
+            TaskKindArg::Verify => "verify",
         }
     }
 }
@@ -167,7 +169,7 @@ struct NextTaskArgs {
     /// タスクを展開するディレクトリ。省略時は一時ディレクトリを作る
     #[arg(long)]
     task_dir: Option<PathBuf>,
-    /// 取得するタスク種別（build / review / plan）。省略時はすべてを対象にする
+    /// 取得するタスク種別（build / review / plan / verify）。省略時はすべてを対象にする
     #[arg(long, value_enum)]
     kind: Option<TaskKindArg>,
     /// 機械可読な JSON で出力する
@@ -180,7 +182,7 @@ struct WaitTaskArgs {
     /// タスクを展開するディレクトリ。省略時は一時ディレクトリを作る
     #[arg(long)]
     task_dir: Option<PathBuf>,
-    /// 取得するタスク種別（build / review / plan）。省略時はすべてを対象にする
+    /// 取得するタスク種別（build / review / plan / verify）。省略時はすべてを対象にする
     #[arg(long, value_enum)]
     kind: Option<TaskKindArg>,
     /// 待機する最大秒数
@@ -640,6 +642,19 @@ fn print_metrics(report: &MetricsReport, json: bool) -> Result<(), WorkerError> 
         _ => println!("reviews_posted_at: none"),
     }
     println!(
+        "verify: total={} pass={} changes_required={} needs_human={} abstain={}",
+        report.verify.total,
+        report.verify.pass,
+        report.verify.changes_required,
+        report.verify.needs_human,
+        report.verify.abstain,
+    );
+    print_metric_map("verify_by_verdict", &report.verify.by_verdict);
+    match (report.verify.first_posted_at, report.verify.last_posted_at) {
+        (Some(first), Some(last)) => println!("verify_posted_at: first={first} last={last}"),
+        _ => println!("verify_posted_at: none"),
+    }
+    println!(
         "auto_merge: merged={} escalated={} pending={} other={}",
         report.auto_merge.merged,
         report.auto_merge.escalated,
@@ -847,6 +862,10 @@ fn run(args: Cli) -> Result<(), WorkerError> {
                     remote::TaskSubmitRequest::Plan(request) => {
                         let response = client.submit_plan_task(&request)?;
                         print_plan_submit(&response, json)
+                    }
+                    remote::TaskSubmitRequest::Verify(request) => {
+                        let response = client.submit(&request)?;
+                        print_submit(&response, json)
                     }
                 }
             }
@@ -1078,6 +1097,52 @@ mod tests {
                 assert_eq!(args.timeout_seconds, 10);
                 assert_eq!(args.interval_ms, 250);
                 assert!(args.json);
+            }
+            _ => panic!("unexpected command"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "zli-factory",
+            "task",
+            "next",
+            "--task-dir",
+            "/tmp/verify-task",
+            "--kind",
+            "verify",
+            "--json",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Task {
+                command: TaskCommand::Next(args),
+            } => {
+                assert_eq!(args.task_dir, Some(PathBuf::from("/tmp/verify-task")));
+                assert_eq!(args.kind, Some(TaskKindArg::Verify));
+                assert_eq!(TaskKindArg::Verify.as_str(), "verify");
+                assert!(args.json);
+            }
+            _ => panic!("unexpected command"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "zli-factory",
+            "task",
+            "wait",
+            "--kind",
+            "verify",
+            "--timeout-seconds",
+            "5",
+            "--interval-ms",
+            "100",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Task {
+                command: TaskCommand::Wait(args),
+            } => {
+                assert_eq!(args.kind, Some(TaskKindArg::Verify));
+                assert_eq!(args.timeout_seconds, 5);
+                assert_eq!(args.interval_ms, 100);
             }
             _ => panic!("unexpected command"),
         }

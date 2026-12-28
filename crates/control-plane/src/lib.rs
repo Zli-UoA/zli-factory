@@ -19,9 +19,10 @@ pub use control_plane::{
     AuditEvent, AutoMergeMetrics, AutoMergeReport, BuildMetrics, BuildRecord, ControlPlane,
     ControlPlaneConfig, MetricsReport, PlanMetrics, PlanRecord, QueueMetrics, QueueStatus,
     QueuedTaskInfo, ReviewMetrics, ReviewRecord, RunningTaskInfo, StalledTaskMetrics, SweepConfig,
-    SweepReport, WorkerLimits, WorkerMetrics, WorkerUpdate, DEFAULT_BUILD_BASE_BRANCH,
-    PLAN_APPROVED_LABEL, PLAN_REJECTED_LABEL, PLAN_REPLAN_LABEL, QUEUED_STALL_THRESHOLD_SECS,
-    REQUEST_CONSULT_LABEL, REQUEST_DESIGN_LABEL, REQUEST_IMPLEMENT_LABEL,
+    SweepReport, VerifyMetrics, VerifyRecord, WorkerLimits, WorkerMetrics, WorkerUpdate,
+    DEFAULT_BUILD_BASE_BRANCH, PLAN_APPROVED_LABEL, PLAN_REJECTED_LABEL, PLAN_REPLAN_LABEL,
+    QUEUED_STALL_THRESHOLD_SECS, REQUEST_CONSULT_LABEL, REQUEST_DESIGN_LABEL,
+    REQUEST_IMPLEMENT_LABEL,
 };
 pub use error::ControlPlaneError;
 pub use fake::{
@@ -35,5 +36,8 @@ pub use forge::{
 };
 pub use github::{GitHubAppConfig, GitHubForge};
 pub use http::{router, router_with_options, serve, serve_with_options, HttpOptions};
-pub use publication::{build_publication, ReviewPublication};
+pub use publication::{
+    build_publication, build_verify_publication, ReviewPublication, REVIEW_CHECK_NAME,
+    VERIFY_CHECK_NAME,
+};
 pub use store::{Persistence, SqlitePersistence};

@@ -2,7 +2,7 @@
 //!
 //! 模擬ハーネスは特定の LLM / CLI 実装を使わず、タスクディレクトリの契約ファイル
 //! （task.md、schema.json、task.json と補助ファイル）だけを読んで result.json を書く。
-//! review / build / plan のそれぞれで、既存の公開検証 API が結果を受け入れることを確認する。
+//! review / build / plan / verify のそれぞれで、既存の公開検証 API が結果を受け入れることを確認する。
 
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,9 +12,10 @@ use zli_factory_core::{
     is_allowed_path, is_protected_path, validate_review_result, ChangedFile, FactoryConfig, Verdict,
 };
 use zli_factory_worker::{
-    build_plan_task_package, build_task_package, collect_worktree_changes, unpack_task_files,
-    validate_build_result, validate_plan_result, BuildTaskInput, BuildTaskSpec, CiStatus,
-    ErrorKind, PlanTaskInput, PlanTaskSpec, TaskFile, TaskPackageInput,
+    build_plan_task_package, build_task_package, build_verify_task_package,
+    collect_worktree_changes, unpack_task_files, validate_build_result, validate_plan_result,
+    validate_verify_result, BuildTaskInput, BuildTaskSpec, CiStatus, ErrorKind, PlanTaskInput,
+    PlanTaskSpec, TaskFile, TaskPackageInput,
 };
 
 fn read_json(path: &Path) -> Value {
@@ -199,6 +200,46 @@ fn run_mock_plan_harness(task_dir: &Path) -> MockHarnessReport {
     }
 }
 
+/// 模擬ハーネス（verify）。契約ファイルとスナップショットだけを読み、result.json を書く。
+fn run_mock_verify_harness(task_dir: &Path) -> MockHarnessReport {
+    let contract = load_contract(task_dir);
+    assert_eq!(contract.task_kind(), "verify");
+    assert!(contract.task_md.contains("checked_tests"));
+    assert!(contract.task_md.contains("commands"));
+    assert!(contract.task_md.contains("regression_test_check"));
+    assert!(contract.task_md.contains("実装なし"));
+    assert!(contract.task_md.contains("回帰テスト"));
+    assert_eq!(
+        contract.schema["required"],
+        json!([
+            "verdict",
+            "summary",
+            "checked_tests",
+            "commands",
+            "regression_test_check",
+            "regression_test_detail"
+        ])
+    );
+    assert!(fs::metadata(task_dir.join("diff.patch")).unwrap().len() > 0);
+    read_json(&task_dir.join("changed_files.json"));
+    read_json(&task_dir.join("ci_status.json"));
+
+    let result = json!({
+        "verdict": "pass",
+        "summary": format!("{} の変更を独立検証しました", contract.repo()),
+        "checked_tests": ["src/app.js"],
+        "commands": ["cargo test --workspace"],
+        "regression_test_check": "not_applicable",
+        "regression_test_detail": "回帰テストの対象外であることを確認しました"
+    });
+    write_result(task_dir, &result);
+    MockHarnessReport {
+        task_kind: "verify",
+        result,
+        modified_path: None,
+    }
+}
+
 fn review_input() -> TaskPackageInput {
     TaskPackageInput {
         repo: "fixture".to_string(),
@@ -322,6 +363,16 @@ fn unpack_plan_task(root: &Path) -> PathBuf {
     task_dir
 }
 
+fn unpack_verify_task(root: &Path) -> PathBuf {
+    let mut input = review_input();
+    input.policy_files[0].content =
+        br#"{"version":1,"agents":{"review":true},"checks":{"verify":{"required":true}}}"#.to_vec();
+    let (_, files) = build_verify_task_package(input).unwrap();
+    let task_dir = root.join("verify-task");
+    unpack_task_files(&files, &task_dir).unwrap();
+    task_dir
+}
+
 fn assert_only_result_added(
     task_dir: &Path,
     before: &BTreeMap<String, Vec<u8>>,
@@ -438,6 +489,24 @@ fn mock_harness_completes_plan_contract_and_validator_accepts() {
 }
 
 #[test]
+fn mock_harness_completes_verify_contract_and_validator_accepts() {
+    let temp = tempfile::tempdir().unwrap();
+    let task_dir = unpack_verify_task(temp.path());
+    assert!(!task_dir.join("result.json").exists());
+    let before = snapshot_tree(&task_dir);
+
+    let report = run_mock_verify_harness(&task_dir);
+    assert_eq!(report.task_kind, "verify");
+    assert_only_result_added(&task_dir, &before, report.modified_path.as_deref());
+
+    let result_bytes = fs::read(task_dir.join("result.json")).unwrap();
+    let result = validate_verify_result(&result_bytes).unwrap();
+    assert_eq!(result.verdict, Verdict::Pass);
+    assert_eq!(result.commands, vec!["cargo test --workspace"]);
+    assert_eq!(result.summary, report.result["summary"].as_str().unwrap());
+}
+
+#[test]
 fn rejects_invalid_json_secret_schema_violations_and_unsafe_paths() {
     let changed_paths = BTreeSet::from(["src/app.js".to_string()]);
     let token = format!("ghp_{}", "A".repeat(36));
@@ -547,6 +616,51 @@ fn rejects_invalid_json_secret_schema_violations_and_unsafe_paths() {
     })
     .to_string();
     let err = validate_plan_result(secret_plan.as_bytes()).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Input);
+    assert!(err.to_string().contains("secret detected"));
+    assert!(!err.to_string().contains(&token));
+
+    // verify: 不正 JSON、未知フィールド、不正 verdict、Secret
+    let valid_verify = json!({
+        "verdict": "pass",
+        "summary": "ok",
+        "checked_tests": ["src/app.js"],
+        "commands": ["cargo test"],
+        "regression_test_check": "not_applicable",
+        "regression_test_detail": "なし"
+    });
+    assert!(validate_verify_result(valid_verify.to_string().as_bytes()).is_ok());
+    for raw in [
+        "{".to_string(),
+        r#"{"verdict":"pass","summary":"ok"}"#.to_string(),
+        {
+            let mut value = valid_verify.clone();
+            value["extra"] = json!(true);
+            value.to_string()
+        },
+        {
+            let mut value = valid_verify.clone();
+            value["verdict"] = json!("approve");
+            value.to_string()
+        },
+        {
+            let mut value = valid_verify.clone();
+            value["checked_tests"] = json!(["../escape"]);
+            value.to_string()
+        },
+    ] {
+        assert_eq!(
+            validate_verify_result(raw.as_bytes()).unwrap_err().kind(),
+            ErrorKind::Input,
+            "should reject {raw}"
+        );
+    }
+    let secret_verify = {
+        let mut value = valid_verify;
+        value["summary"] = json!(format!("leaked {token}"));
+        value.to_string()
+    };
+    let err = validate_verify_result(secret_verify.as_bytes()).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Input);
     assert!(err.to_string().contains("secret detected"));
     assert!(!err.to_string().contains(&token));

@@ -24,13 +24,13 @@ CLI が受け取るのは制御盤への認証トークンだけ。GitHub の読
    zli-factory login --server <制御盤の URL> --token <制御盤のトークン>
    ```
 
-2. 担当する種別のタスクを取得する。`--kind` は `review` / `build` / `plan` から選ぶ。空き時間に待つ場合は `task wait`、すぐ取りに行く場合は `task next` を使う。
+2. 担当する種別のタスクを取得する。`--kind` は `review` / `build` / `plan` / `verify` から選ぶ。空き時間に待つ場合は `task wait`、すぐ取りに行く場合は `task next` を使う。
 
    ```sh
    zli-factory task wait --kind review --task-dir <タスクディレクトリ> --timeout-seconds 60 --json
    ```
 
-   `--task-dir` を省略した場合は一時ディレクトリが作られ、出力の `task_dir` にパスが表示される。build と plan も同じコマンドで `--kind build` / `--kind plan` に変えて取得する。
+   `--task-dir` を省略した場合は一時ディレクトリが作られ、出力の `task_dir` にパスが表示される。build / plan / verify も同じコマンドで `--kind build` / `--kind plan` / `--kind verify` に変えて取得する。
 
 3. 出力された `task_dir` をハーネスに渡す。
 

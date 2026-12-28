@@ -30,7 +30,7 @@ impl Verdict {
         }
     }
 
-    fn parse(value: &str) -> Option<Self> {
+    pub fn parse(value: &str) -> Option<Self> {
         match value {
             "pass" => Some(Verdict::Pass),
             "changes_required" => Some(Verdict::ChangesRequired),

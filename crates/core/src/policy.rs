@@ -101,6 +101,8 @@ impl Default for Limits {
 pub struct Checks {
     #[serde(default)]
     pub review: ReviewCheck,
+    #[serde(default)]
+    pub verify: VerifyCheck,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -108,6 +110,13 @@ pub struct Checks {
 pub struct ReviewCheck {
     #[serde(default)]
     pub require_strong_tier: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifyCheck {
+    #[serde(default)]
+    pub required: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -437,6 +446,26 @@ mod tests {
         .unwrap();
         assert_eq!(explicit.limits.max_changed_files, 7);
         assert_eq!(explicit.limits.max_attempts, 3);
+    }
+
+    #[test]
+    fn checks_verify_defaults_to_false_and_can_be_enabled() {
+        let default_config = FactoryConfig::from_slice(br#"{"version":1}"#).unwrap();
+        assert!(!default_config.checks.verify.required);
+
+        let enabled =
+            FactoryConfig::from_slice(br#"{"version":1,"checks":{"verify":{"required":true}}}"#)
+                .unwrap();
+        assert!(enabled.checks.verify.required);
+
+        assert!(matches!(
+            FactoryConfig::from_slice(br#"{"version":1,"checks":{"verify":{"required":"yes"}}}"#),
+            Err(PolicyError::Invalid(_))
+        ));
+        assert!(matches!(
+            FactoryConfig::from_slice(br#"{"version":1,"checks":{"verify":{"other":true}}}"#),
+            Err(PolicyError::Invalid(_))
+        ));
     }
 
     #[test]
