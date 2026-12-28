@@ -26,6 +26,8 @@
 - ワーカーの状態確認・上限変更・日次カウントの調整・停止を管理 API から行えるようにし、ワーカー status とキュー状態に上限待ちの理由と次の UTC 日次リセット時刻を表示するようにした。常駐運用の上限の推奨値と設定方法は [operations.md](operations.md) に記載した
 - Issue #18 の要望を受けて、Issue 起票 → plan タスクによる計画提示 → 自動承認または人間の `plan: approved` → build の最小フローを実装した。Issue に最初から `plan: approved` を付ける必要をなくし、計画は Issue コメントとして提示する。自動承認は AI の判断ではなく base ポリシーの事前承認範囲（`auto_merge.enabled`、`allowed_task_types`、`allow_paths`、保護パス、`max_changed_files`）で決め、範囲外は人間に残す。plan は base ポリシーの `agents.plan` が有効なリポジトリだけで動く。Phase 3 の本格的な triage / タスクボードを先回りせず、Issue 駆動の垂直スライスとして Phase 2 に前倒しした
 - 2 種類以上のハーネス確認、テスト用リポジトリでの本格 shadow 運用、評価ラベル付けはこれから
+- Phase 2 強化 Wave 1 を実装した。コンフリクト時の base 追従 fix build タスク、評価・計測 API / CLI（`/api/admin/metrics`、`admin metrics`）、ハーネス非依存のタスク契約適合テストと 2 種類目ハーネス向け手順、脅威モデルと提出検証の Secret 検査強化を追加した
+- Wave 2 として、独立検証タスク（`verify`）と `checks.verify.required` ゲート、plan 契約 v2 と相談 / 設計 / 実装依頼の分離、GitHub API の一時失敗リトライとタスク滞留の検知・周期ログの重複抑制を進める
 
 ## フェーズ計画
 
@@ -169,6 +171,7 @@ exit criteria:
 8. 通常実行の安全な運用の推奨をどこまで標準化するか（専用ユーザー / 一時 HOME、機密ファイルの置き方、ハーネスの権限設定。技術的強制はしない）
 9. 制御盤の MCP サーバーを、CLI と同じタスク契約の任意入口として後から追加するか（2026-12-26 時点の MCP 安定版仕様は 2026-07-28、次の改訂は 2027-03-30 目標。Events 拡張 `io.modelcontextprotocol/events` は上流イベントでエージェントを起こせるが、クライアント対応は Claude Code / OpenCode は対応、Codex は未対応など差があり、CLI ポーリングは普遍的なフォールバックとして残す。追加する場合の候補は、制御盤の MCP サーバーで `task.available` イベントと Task Next / Submit / Status ツールを提供する形）
 10. 検証エラー後のタスク解放の残課題（自動解放までの猶予時間を設けるか、失敗・キャンセルした build タスクと同じ Issue の再投入を運用者が明示的に許可する方法、検証エラー試行の日次件数カウントの扱い。現時点は、検証エラー中は同じ fencing token で再提出でき、ワーカーの `task release` / `task fail` と管理 API のキャンセルで明示的に手放す）
+11. 独立レビュー・検証の強化方針: base ポリシーの `checks.review` に `required_reviews`（独立レビュー数）、`require_distinct_harness` / `require_distinct_model`（build と別ハーネス / 別モデル）、`checks.verify` に `required` / `require_distinct_harness` / `require_distinct_model`（build と別ハーネス / 別モデル）を追加して設定できるようにする。Wave 2 では `checks.verify.required` と build とは別 owner の `verify` タスクを実装し、複数レビュー・別ハーネス / 別モデル条件は続けて実装する。自己申告値で判定するため、強制力は運用と監査で補う
 
 ## 直近のバックログ（Phase 0）
 

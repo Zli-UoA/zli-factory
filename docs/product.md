@@ -59,8 +59,8 @@ zoo2 は 2026 年 12 月だけで 100 件以上マージされ、個人が LLM �
 - 日次カウントは UTC 日付基準でリセットし、status に次のリセット時刻を示す。ワーカーの並列上限・日次上限・停止・対象外によってキューで待機しているタスクは、管理 API のキュー状態と auto-merge の判定理由に待機理由を表示し、上限待ちであることを確認できるようにする
 - ハーネスごとの起動・認証・出力解析アダプターは作らない。ハーネスは自分が動く環境のログインを使って通常実行され、共通のタスク契約だけを読む
 - ハーネスは空いたときに CLI の `task next` / `task wait` を叩いて次のタスクを取る。常駐はハーネス側で行うか、CLI の待機を回す薄い汎用ループで行う
-- ワーカーは `task next` / `task wait` に `--kind build` / `--kind review` / `--kind plan` を指定して、取得するタスク種別を絞り込める。種別を指定しない場合は従来どおり build / review / plan のすべてを対象とする。指定した種別と異なるタスクは取得せずキューに残し、独立レビュー除外・並列数 / 日次上限・lease の扱いは種別指定の有無にかかわらず同じにする
-- 専用のビルダー / レビュアー / プランナーを常駐させる場合は、取得時に `--kind build` / `--kind review` / `--kind plan` を指定する。ハーネスに渡すプロンプトはワーカーのロールではなく、取得したタスクの `task_kind` に従う
+- ワーカーは `task next` / `task wait` に `--kind build` / `--kind review` / `--kind plan` / `--kind verify` を指定して、取得するタスク種別を絞り込める。種別を指定しない場合は従来どおり build / review / plan / verify のすべてを対象とする。指定した種別と異なるタスクは取得せずキューに残し、独立レビュー除外・並列数 / 日次上限・lease の扱いは種別指定の有無にかかわらず同じにする
+- 専用のビルダー / レビュアー / プランナー / ベリファイアを常駐させる場合は、取得時に `--kind build` / `--kind review` / `--kind plan` / `--kind verify` を指定する。ハーネスに渡すプロンプトはワーカーのロールではなく、取得したタスクの `task_kind` に従う
 - 提出が検証エラーで拒否された場合は、同じ fencing token で結果を修正して再提出できるよう lease を保持する。ワーカーは再提出を諦めるときに `task release` で lease を手放してタスクをキューへ戻すか、`task fail` で失敗として終了できる。運用者は管理 API から待機中・実行中のタスクをキャンセルできる
 - 解放したタスクは再びキューへ入り、別のワーカーも取得できる。失敗・キャンセルしたタスクは終了状態として記録し、再取得・再提出の対象にせず、同じ Issue の build タスクを自動で重複投入しない。終了状態のタスクはワーカーの並列枠を占有しない
 - ローカル評価や単発レビューでは、制御盤なしで CLI が同じタスク契約を用意し、結果の検証と保存を行う
@@ -94,9 +94,12 @@ zoo2 は 2026 年 12 月だけで 100 件以上マージされ、個人が LLM �
 - 制御盤は open な Issue を定期ポーリング（および運用者 API `POST /api/admin/issues/poll`）で取得する。`plan: approved` ラベルが付いた Issue は人間承認済みとして build タスク化する。ラベルのない Issue は、base ポリシーで `agents.plan` が有効な場合だけ plan タスク化する。closed の Issue と pull request は対象外とし、同じ Issue に plan タスクまたは build タスクが既にある場合は重複投入しない。`task:code` / `task:docs` / `task:tests` ラベルからタスク種別を決め、無ければ `code`、base ブランチはリポジトリの既定ブランチ（default branch）とし、Issue のタイトルと本文は不信入力としてタスク契約に渡す。1 件の Issue の投入に失敗しても、その Issue を記録して後続の Issue の処理を続ける
 - Issue が close された、または `plan: approved` ラベルが外れた場合、その Issue に紐づく未実行（queued / running）の build タスクは不要になったものとして扱う。制御盤は Issue ポーリング時（および issues webhook の closed / `plan: approved` unlabeled 通知時）にそれらのタスクをキャンセルし、キャンセル済みタスクの提出は拒否する。close だけでなくラベルを外した場合も対象とし、すでに PR を作成・更新した build タスクと投稿済み review はキャンセルもロールバックもせず、作成済み PR は人間が扱う。キャンセル済みの build タスクがある Issue は、同じ Issue 番号で自動再投入しない
 - 運用者は運用者 API `POST /api/admin/tasks/cancel`（`{"task_id":"..."}`、および `POST /api/admin/tasks/{task_id}/cancel`）と CLI `zli-factory admin task cancel` で、queued / running の build・review タスクをキャンセルできる。キャンセルされたタスクはワーカーへ渡されず、実行中のワーカーが提出しても拒否され、PR の作成・更新や check run / コメント投稿は行わない。投稿済みのタスクはキャンセルできない。同じタスクへのキャンセル再送は成功として扱う
+- plan タスクの結果契約は v2 とし、`summary` と `paths` に加えて、受け入れ条件 `acceptance_criteria`、テスト方針 `test_plan`、リスク `risks`、必要に応じてタスク分割案 `task_breakdown`（各項目は `title` と `paths`）および確認が必要な点 `open_questions` を返せる。旧 v1 の `summary` と `paths` だけの結果も受理し、追加項目は空として扱う。plan タスクには Issue の要求種別を渡す
+- Issue の要求種別は `request:consult`（相談）、`request:design`（設計）、`request:implement`（実装依頼）ラベルで区別する。`request:consult` と `request:design` の Issue は自動承認で build タスクを作らない。`request:implement` と種別ラベルなしの Issue は従来どおり base ポリシーの範囲で自動承認しうる。`open_questions` が空でない、`acceptance_criteria` が空、または変更予定パスがない計画は自動承認せず人間の判断を求める
 - plan タスクは Issue の内容と base スナップショットを読み、変更方針の要約と変更予定パスを返す。制御盤は schema・Secret・安全な相対パスを検証してから、計画を Issue コメントとして提示する
 - 計画の自動承認は AI の判定ではなく base ポリシーで決める。base ポリシーの `auto_merge.enabled`、`allowed_task_types`、`allow_paths`、保護パス、`limits.max_changed_files` の範囲内に収まる計画だけを自動承認して build タスクを作成する。範囲外、変更予定パスなし、auto-merge 無効などの計画は Issue コメントで人間に判断を求め、人間が `plan: approved` ラベルを付けるか運用者 API で build タスクを投入する
-- 人間承認または自動承認で作成する build タスクには、提示済みの計画（要約と変更予定パス）を含める
+- `plan: approved` ラベルは要求種別にかかわらず人間の承認として build タスクを作成する。`plan: rejected` ラベルがある Issue は却下済みとして扱い、自動 build と plan の自動再投入を行わない。再計画は `plan: replan` ラベルで要求でき、制御盤は未実行の plan / build タスクがないとき新しい plan タスクを 1 回投入して `plan: replan` ラベルを外す。新しい計画は前回の計画を置き換えて提示する
+- 人間承認または自動承認で作成する build タスクには、提示済みの計画（要約・変更予定パス・受け入れ条件・テスト方針・リスク・タスク分割案）を含める
 - 制御盤はビルドタスクの作業ツリー（base スナップショット、base ポリシー、依頼内容）を配布する。ハーネスは作業ツリーで実装し、要約の `result.json` と差分を CLI で提出する
 - 制御盤が事前ゲート（結果スキーマ、変更パスが許可範囲内、保護パスなし、変更上限、Secret 検査、対象タスク種別）を通した候補だけを GitHub App で PR にする。失敗試行では PR を開かない
 - 1 タスク 1 PR。fix round は新しい PR を作らず、同じ PR の head ブランチに現在の head を親とするコミットを追加して更新する
@@ -109,7 +112,11 @@ zoo2 は 2026 年 12 月だけで 100 件以上マージされ、個人が LLM �
 - auto-merge の定期判定では、同じ PR に複数の build タスクがある場合、最新の build タスク（fix_round が最大、同じなら task_id が新しい方）の outcome が merged の PR は対象外とし、ログも出さない。最新の build タスクが未マージなら従来どおり判定対象にする
 - auto-merge の定期判定・一括判定は PR ごとに独立して評価し、1 つの PR の判定やマージが失敗しても、その PR に理由を記録して後続の PR の判定を続ける。マージできない PR は自動マージせず人間へエスカレーションする
 - マージ操作がコンフリクトや base ブランチの更新によって失敗した場合、制御盤は base ブランチの最新スナップショットと現在の PR の変更内容を fix build タスクに渡し、同じ PR ブランチを base に合わせて更新する。更新後の head に対して独立レビューと必須 CI をやり直し、成功後に auto-merge を再判定する。上限超過や自動で解消できない場合は fix build タスクを投入せず人間へエスカレーションする
-- 制御盤は build・plan・review の件数、auto-merge の成否、fix round、エスカレーション、レビュー結果の内訳、タスク・キューの状態を集計し、運用者 API と CLI から取得できるようにする
+- base ポリシーの `checks.verify.required` が true のとき、制御盤は独立レビューが `pass` で必須 CI が成功した PR の最新 head に対して独立検証タスク（`verify`）を 1 回投入する。検証タスクは build を担当した worker とは別 owner の worker だけが取得でき、コードを変更できない。検証結果は `verdict`（`pass` / `changes_required` / `needs_human` / `abstain`）と、確認したテスト・実行したコマンド・回帰テストが実装なしで失敗することを確認した結果（確認方法または未実施理由）を `result.json` で返す
+- 制御盤は検証結果の schema と Secret を検証し、PR に check run `zli-factory/verify` を記録する。`checks.verify.required` が true のとき、最新 head の独立検証が `pass` であることは auto-merge の必須条件になる。`pass` なら auto-merge を再判定し、`changes_required` は review と同じく `limits.max_fix_rounds` の範囲で fix build タスクを投入して修正後に独立レビューと検証をやり直す。`needs_human` / `abstain` は fix を投入せず人間へエスカレーションする。`checks.verify.required` が false のときは検証タスクを自動投入せず、自動マージ条件にも加えない
+- GitHub API の一時的なネットワークエラー・タイムアウト・HTTP 5xx は指数バックオフ付きで再試行する。読み取りと冪等な更新は自動再試行し、作成系は重複作成を避けるため既存リソースの確認などで冪等性を確保できる場合だけ再試行する。認証・権限・404 などの恒久エラーは再試行しない
+- 制御盤は lease 切れ、上限待ち、長時間 running のタスクを検知できるようにし、キュー状態・管理 API・メトリクス・ログで、待機理由・経過時間・停滞したタスク ID を確認できるようにする。状態が変わらない間は同じ周期ログ（例: plan 無効の告知）を繰り返し出さない
+- 制御盤は build・plan・review・verify の件数、auto-merge の成否、fix round、エスカレーション、レビュー結果の内訳、タスク・キューの状態を集計し、運用者 API と CLI から取得できるようにする
 - ハーネス共通のタスク契約は、特定のハーネスに依存しない適合テストで確認できるようにする。Issue / PR / コメント / エージェント出力などの不信入力の扱い、Secret 検査・入力検証、制御盤とワーカーの信頼境界、通常実行の推奨運用を脅威モデルとして文書化する（コンテナ隔離などの技術的強制はコアに入れない方針を維持する）
 - auto-merge の定期判定ログは PR ごとに直前の内容（eligible / merged / reasons）を保持し、初回・内容の変化時・マージ時だけ出す。同じ内容が連続する間はログを出さず、定期判定の戻り値は従来どおり全対象を返す
 - zli-factory 自身のリポジトリはオーナー承認により自動マージを有効にする。ポリシー・ゲート・保護パスの変更は自動マージの対象外とする
