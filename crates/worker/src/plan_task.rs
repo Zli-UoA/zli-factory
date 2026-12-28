@@ -7,7 +7,7 @@ use crate::record::TaskMetadata;
 use crate::task_package::{json_bytes, validate_file_path, TaskFile};
 use crate::time::now_utc;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use zli_factory_core::validate_plan_config;
 
 const MAX_PLAN_SUMMARY_CHARS: usize = 4000;
@@ -228,13 +228,8 @@ pub fn validate_plan_result(bytes: &[u8]) -> Result<PlanResult> {
     let text = std::str::from_utf8(bytes)
         .map_err(|_| WorkerError::input("plan result is not valid UTF-8"))?;
 
-    let secret_hits = zli_factory_core::scan_text(text, &[]);
-    if !secret_hits.is_empty() {
-        return Err(WorkerError::input(format!(
-            "secret detected in plan result: {}",
-            secret_hits.join(", ")
-        )));
-    }
+    let mut secret_hits: BTreeSet<String> =
+        zli_factory_core::scan_text(text, &[]).into_iter().collect();
 
     let value: serde_json::Value = serde_json::from_str(text)
         .map_err(|_| WorkerError::input("plan result is not valid JSON"))?;
@@ -250,6 +245,7 @@ pub fn validate_plan_result(bytes: &[u8]) -> Result<PlanResult> {
     let Some(summary) = summary_value.as_str() else {
         return Err(WorkerError::input("summary must be a string"));
     };
+    secret_hits.extend(zli_factory_core::scan_text(summary, &[]));
     if summary.trim().is_empty() {
         return Err(WorkerError::input("summary must not be empty"));
     }
@@ -283,6 +279,7 @@ pub fn validate_plan_result(bytes: &[u8]) -> Result<PlanResult> {
         let Some(path) = value.as_str() else {
             return Err(WorkerError::input("paths must contain only strings"));
         };
+        secret_hits.extend(zli_factory_core::scan_text(path, &[]));
         if !is_safe_relative_path(path) || path.chars().count() > MAX_PLAN_PATH_CHARS {
             return Err(WorkerError::input("paths contains an unsafe path"));
         }
@@ -290,6 +287,12 @@ pub fn validate_plan_result(bytes: &[u8]) -> Result<PlanResult> {
             return Err(WorkerError::input("paths contains a duplicate path"));
         }
         paths.push(path.to_string());
+    }
+    if !secret_hits.is_empty() {
+        return Err(WorkerError::input(format!(
+            "secret detected in plan result: {}",
+            secret_hits.into_iter().collect::<Vec<_>>().join(", ")
+        )));
     }
     Ok(PlanResult {
         summary: summary.to_string(),
@@ -408,6 +411,25 @@ mod tests {
         assert!(secret.to_string().contains("secret detected"));
         assert!(!secret.to_string().contains(&token));
         assert!(!secret.to_string().contains("ghp_"));
+
+        // JSON の Unicode エスケープで生テキスト検査を回避しても、パース後の summary / paths で検出する
+        let escaped_summary = format!(
+            "{{\"summary\":\"leaked \\u0067hp_{}\",\"paths\":[\"src/app.js\"]}}",
+            "A".repeat(36)
+        );
+        let escaped = validate_plan_result(escaped_summary.as_bytes()).unwrap_err();
+        assert!(escaped.to_string().contains("secret detected"));
+        assert!(!escaped.to_string().contains(&token));
+        assert!(!escaped.to_string().contains("ghp_"));
+
+        let escaped_path = format!(
+            "{{\"summary\":\"ok\",\"paths\":[\"src/\\u0067hp_{}\"]}}",
+            "A".repeat(36)
+        );
+        let escaped = validate_plan_result(escaped_path.as_bytes()).unwrap_err();
+        assert!(escaped.to_string().contains("secret detected"));
+        assert!(!escaped.to_string().contains(&token));
+        assert!(!escaped.to_string().contains("ghp_"));
 
         for bad in [
             r#"{"summary":"x","paths":["../secret"]}"#,

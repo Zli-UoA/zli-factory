@@ -1460,6 +1460,7 @@ impl ControlPlane {
                     &issue.body,
                     Some(issue.number),
                     Some(task_type),
+                    None,
                 ) {
                     Ok((task_id, was_created)) => {
                         if was_created {
@@ -1796,8 +1797,16 @@ impl ControlPlane {
         issue_number: Option<u64>,
         task_type: Option<&str>,
     ) -> Result<String, ControlPlaneError> {
-        self.enqueue_build_inner(repo, base_branch, title, body, issue_number, task_type)
-            .map(|(task_id, _)| task_id)
+        self.enqueue_build_inner(
+            repo,
+            base_branch,
+            title,
+            body,
+            issue_number,
+            task_type,
+            None,
+        )
+        .map(|(task_id, _)| task_id)
     }
 
     fn enqueue_build_inner(
@@ -1808,6 +1817,7 @@ impl ControlPlane {
         body: &str,
         issue_number: Option<u64>,
         task_type: Option<&str>,
+        plan_context: Option<(&str, &[String])>,
     ) -> Result<(String, bool), ControlPlaneError> {
         let repo = repo.trim();
         if repo.is_empty()
@@ -1835,9 +1845,12 @@ impl ControlPlane {
             }
             base_branch
         };
-        let plan_body = issue_number
-            .and_then(|issue_number| self.plan_context_for_issue(repo, issue_number))
-            .map(|(summary, paths)| body_with_plan(body, &summary, &paths));
+        let plan_body = match plan_context {
+            Some((summary, paths)) => Some(body_with_plan(body, summary, paths)),
+            None => issue_number
+                .and_then(|issue_number| self.plan_context_for_issue(repo, issue_number))
+                .map(|(summary, paths)| body_with_plan(body, &summary, &paths)),
+        };
         let body = plan_body.as_deref().unwrap_or(body);
         let title = title.trim();
         if title.is_empty() || title.chars().count() > 256 || title.chars().any(char::is_control) {
@@ -2619,12 +2632,84 @@ impl ControlPlane {
         })?;
         let result = validate_plan_result(request.result_json.as_bytes())
             .map_err(|err| ControlPlaneError::Validation(err.to_string()))?;
-        let reasons = plan_auto_approval_reasons(&config, &plan.task_type, &result.paths);
+        let mut reasons = plan_auto_approval_reasons(&config, &plan.task_type, &result.paths);
         let auto_eligible = reasons.is_empty();
-        let comment_body = plan_comment_body(&result, auto_eligible);
+
+        // build 投入やコメント投稿の前に、認証・状態・lease を再確認する。
+        {
+            let now = self.now();
+            let mut state = self.state.lock().unwrap();
+            let worker_now = Self::auth_locked(&state, token)?;
+            if worker_now != worker_id {
+                return Err(ControlPlaneError::Unauthorized);
+            }
+            Self::expire_leases_locked(&mut state, now);
+            let task = state
+                .tasks
+                .get(&request.task_id)
+                .ok_or(ControlPlaneError::NotFound)?;
+            if task.task_kind != TaskKind::Plan {
+                return Err(ControlPlaneError::InvalidRequest(
+                    "task is not a plan task".to_string(),
+                ));
+            }
+            if task.state == TaskState::Posted {
+                if let Some(outcome) = task.plan.as_ref().and_then(|plan| plan.outcome.as_ref()) {
+                    if outcome.worker_id == worker_id
+                        && outcome.fencing_token == request.fencing_token
+                    {
+                        return Ok(plan_outcome_response(
+                            &task.id,
+                            task.plan.as_ref().and_then(|plan| plan.issue_number),
+                            outcome,
+                        ));
+                    }
+                }
+                return Err(ControlPlaneError::LeaseConflict);
+            }
+            if task.state != TaskState::Running {
+                return Err(ControlPlaneError::LeaseExpired);
+            }
+            let lease = task
+                .lease
+                .as_ref()
+                .ok_or(ControlPlaneError::LeaseConflict)?;
+            if lease.worker_id != worker_id || lease.fencing_token != request.fencing_token {
+                return Err(ControlPlaneError::LeaseConflict);
+            }
+            if lease.expires_at <= now {
+                return Err(ControlPlaneError::LeaseExpired);
+            }
+            self.persist_state(&state)?;
+        }
+
+        // build タスクの投入結果を確定させてから、コメント内容と保存する状態を決める。
+        let mut build_task_id: Option<String> = None;
+        if auto_eligible {
+            match self.enqueue_build_inner(
+                &repo,
+                &plan.base_branch,
+                &plan.title,
+                &plan.body,
+                Some(issue_number),
+                Some(&plan.task_type),
+                Some((&result.summary, &result.paths)),
+            ) {
+                Ok((task_id, _)) => build_task_id = Some(task_id),
+                Err(err) => {
+                    reasons.push(format!("build task enqueue failed: {err}"));
+                }
+            }
+        }
+        let status = if build_task_id.is_some() {
+            "auto_approved"
+        } else {
+            "awaiting_human"
+        };
+        let comment_body = plan_comment_body(&result, build_task_id.is_some());
 
         let now = self.now();
-        let (auto_eligible, mut reasons) = {
+        let response = {
             let mut state = self.state.lock().unwrap();
             let worker_now = Self::auth_locked(&state, token)?;
             if worker_now != worker_id {
@@ -2672,15 +2757,10 @@ impl ControlPlane {
                 .comment_issue(&repo, issue_number, &comment_body)
                 .map_err(|err| ControlPlaneError::Forge(err.to_string()))?;
             let comment_id = posted.id.to_string();
-            let status = if auto_eligible {
-                "auto_approved"
-            } else {
-                "awaiting_human"
-            };
             let outcome = PlanOutcome {
                 status: status.to_string(),
                 comment_id: Some(comment_id),
-                build_task_id: None,
+                build_task_id: build_task_id.clone(),
                 reasons: reasons.clone(),
                 worker_id: worker_id.clone(),
                 fencing_token: request.fencing_token,
@@ -2704,61 +2784,30 @@ impl ControlPlane {
                 worker_id: Some(worker_id.clone()),
                 task_id: Some(request.task_id.clone()),
             });
-            self.persist_state(&state)?;
-            (auto_eligible, reasons)
-        };
-
-        let mut build_task_id: Option<String> = None;
-        if auto_eligible {
-            match self.enqueue_build_inner(
-                &repo,
-                &plan.base_branch,
-                &plan.title,
-                &plan.body,
-                Some(issue_number),
-                Some(&plan.task_type),
-            ) {
-                Ok((task_id, _)) => build_task_id = Some(task_id),
-                Err(err) => {
-                    reasons.push(format!("build task enqueue failed: {err}"));
-                }
-            }
-        }
-        let status = if build_task_id.is_some() {
-            "auto_approved"
-        } else {
-            "awaiting_human"
-        };
-        let response = {
-            let mut state = self.state.lock().unwrap();
-            let response = {
-                let outcome = state
-                    .tasks
-                    .get_mut(&request.task_id)
-                    .and_then(|task| task.plan.as_mut())
-                    .and_then(|plan| plan.outcome.as_mut())
-                    .ok_or_else(|| {
-                        ControlPlaneError::Internal("plan outcome missing after submit".to_string())
-                    })?;
-                outcome.status = status.to_string();
-                outcome.build_task_id = build_task_id.clone();
-                outcome.reasons = reasons;
-                plan_outcome_response(&request.task_id, Some(issue_number), outcome)
-            };
             if build_task_id.is_some() || auto_eligible {
                 let event_kind = if build_task_id.is_some() {
                     "plan_auto_approved"
                 } else {
                     "plan_escalated"
                 };
-                let now = self.now();
                 state.audit.push(AuditEvent {
                     at: now,
                     kind: event_kind.to_string(),
-                    worker_id: Some(worker_id),
+                    worker_id: Some(worker_id.clone()),
                     task_id: Some(request.task_id.clone()),
                 });
             }
+            let response = {
+                let outcome = state
+                    .tasks
+                    .get(&request.task_id)
+                    .and_then(|task| task.plan.as_ref())
+                    .and_then(|plan| plan.outcome.as_ref())
+                    .ok_or_else(|| {
+                        ControlPlaneError::Internal("plan outcome missing after submit".to_string())
+                    })?;
+                plan_outcome_response(&request.task_id, Some(issue_number), outcome)
+            };
             self.persist_state(&state)?;
             response
         };
@@ -7071,6 +7120,88 @@ mod tests {
             Some(build_task_id.as_str())
         );
         assert_eq!(forge.issue_comments().len(), 1);
+    }
+
+    #[test]
+    fn plan_task_enqueue_failure_posts_human_approval_comment_and_keeps_state_consistent() {
+        let (forge, _clock, plane) = setup_build_with_policy(plan_policy());
+        forge.put_issue(
+            "Zli-UoA/zoo2",
+            approved_issue(5, "Change value to 2", "body", &["task:code"]),
+        );
+        assert_eq!(plane.poll_issues("Zli-UoA/zoo2").unwrap().len(), 1);
+        let plan_task = plane.next_task("builder-token-123").unwrap().unwrap();
+        let result =
+            r#"{"summary":"value を 2 に変更する計画です","paths":["crates/app/src/lib.rs"]}"#;
+        let request = plan_result_request(&plan_task.task_id, plan_task.fencing_token, result);
+
+        forge.set_fail_build_base(true);
+        let response = plane
+            .submit_plan_result("builder-token-123", request.clone())
+            .unwrap();
+        assert_eq!(response.status, "awaiting_human");
+        assert!(response.build_task_id.is_none());
+        assert!(response
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("build task enqueue failed")));
+
+        let comments = forge.issue_comments();
+        assert_eq!(comments.len(), 1);
+        assert!(!comments[0].body.contains("自動承認されます"));
+        assert!(comments[0].body.contains("plan: approved"));
+        let records = plane.plan_records(Some("Zli-UoA/zoo2"));
+        assert_eq!(records[0].status, "awaiting_human");
+        assert!(records[0].build_task_id.is_none());
+        assert!(plane.build_records(Some("Zli-UoA/zoo2")).is_empty());
+
+        // 同じ提出の再送は冪等で、コメントを重複投稿せず build も投入しない
+        forge.set_fail_build_base(false);
+        let repeated = plane
+            .submit_plan_result("builder-token-123", request)
+            .unwrap();
+        assert_eq!(repeated.status, "awaiting_human");
+        assert_eq!(forge.issue_comments().len(), 1);
+        assert!(plane.build_records(Some("Zli-UoA/zoo2")).is_empty());
+    }
+
+    #[test]
+    fn plan_task_comment_failure_can_retry_without_duplicate_build() {
+        let (forge, _clock, plane) = setup_build_with_policy(plan_policy());
+        forge.put_issue(
+            "Zli-UoA/zoo2",
+            approved_issue(6, "Change value to 2", "body", &["task:code"]),
+        );
+        assert_eq!(plane.poll_issues("Zli-UoA/zoo2").unwrap().len(), 1);
+        let plan_task = plane.next_task("builder-token-123").unwrap().unwrap();
+        let result =
+            r#"{"summary":"value を 2 に変更する計画です","paths":["crates/app/src/lib.rs"]}"#;
+        let request = plan_result_request(&plan_task.task_id, plan_task.fencing_token, result);
+
+        forge.set_fail_issue_comments(true);
+        let err = plane
+            .submit_plan_result("builder-token-123", request.clone())
+            .unwrap_err();
+        assert!(matches!(err, ControlPlaneError::Forge(_)));
+        assert!(plane.plan_records(Some("Zli-UoA/zoo2"))[0]
+            .build_task_id
+            .is_none());
+        assert_eq!(
+            plane.plan_records(Some("Zli-UoA/zoo2"))[0].status,
+            "running"
+        );
+
+        forge.set_fail_issue_comments(false);
+        let response = plane
+            .submit_plan_result("builder-token-123", request)
+            .unwrap();
+        assert_eq!(response.status, "auto_approved");
+        assert!(response.build_task_id.is_some());
+        assert_eq!(forge.issue_comments().len(), 1);
+        assert!(forge.issue_comments()[0].body.contains("自動承認されます"));
+        let builds = plane.build_records(Some("Zli-UoA/zoo2"));
+        assert_eq!(builds.len(), 1);
+        assert_eq!(builds[0].task_id, response.build_task_id.unwrap());
     }
 
     #[test]
