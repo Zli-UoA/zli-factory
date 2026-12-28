@@ -325,6 +325,17 @@ async fn fail_task_handler(
     Ok(Json(response))
 }
 
+async fn submit_plan_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<SubmitRequest>,
+) -> Result<Json<zli_factory_worker::PlanSubmitResponse>, ApiFailure> {
+    let token = bearer_token(&headers)?;
+    let plane = state.plane.clone();
+    let response = run_blocking(move || plane.submit_plan_result(&token, request)).await?;
+    Ok(Json(response))
+}
+
 fn check_admin_token(state: &AppState, headers: &HeaderMap) -> Result<(), ApiFailure> {
     let expected =
         state.options.admin_token.as_deref().ok_or_else(|| {
@@ -442,7 +453,7 @@ async fn admin_issue_poll_handler(
 ) -> Result<Json<serde_json::Value>, ApiFailure> {
     check_admin_token(&state, &headers)?;
     let plane = state.plane.clone();
-    let task_ids = run_blocking(move || plane.poll_approved_issues(&request.repo)).await?;
+    let task_ids = run_blocking(move || plane.poll_issues(&request.repo)).await?;
     Ok(Json(serde_json::json!({ "task_ids": task_ids })))
 }
 
@@ -518,6 +529,19 @@ async fn admin_cancel_task_path_handler(
     let plane = state.plane.clone();
     let response = run_blocking(move || plane.cancel_task(&task_id)).await?;
     Ok(Json(response))
+}
+
+async fn admin_plans_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<AdminBuildsQuery>,
+) -> Result<Json<Vec<crate::control_plane::PlanRecord>>, ApiFailure> {
+    check_admin_token(&state, &headers)?;
+    let plane = state.plane.clone();
+    let records =
+        run_blocking(move || Ok::<_, ControlPlaneError>(plane.plan_records(query.repo.as_deref())))
+            .await?;
+    Ok(Json(records))
 }
 async fn admin_automerge_handler(
     State(state): State<AppState>,
@@ -759,7 +783,8 @@ pub fn router_with_options(plane: Arc<ControlPlane>, options: HttpOptions) -> Ro
         .route("/api/tasks/submit", post(submit_handler))
         .route("/api/tasks/submit-build", post(submit_build_handler))
         .route("/api/tasks/release", post(release_task_handler))
-        .route("/api/tasks/fail", post(fail_task_handler));
+        .route("/api/tasks/fail", post(fail_task_handler))
+        .route("/api/tasks/submit-plan", post(submit_plan_handler));
     if admin_enabled {
         router = router
             .route(
@@ -794,6 +819,7 @@ pub fn router_with_options(plane: Arc<ControlPlane>, options: HttpOptions) -> Ro
                 "/api/admin/tasks/{task_id}/cancel",
                 post(admin_cancel_task_path_handler),
             )
+            .route("/api/admin/plans", get(admin_plans_handler))
             .route("/api/admin/automerge", post(admin_automerge_handler));
     }
     if webhook_enabled {
@@ -1427,6 +1453,128 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].issue_number, Some(1));
         assert_eq!(records[0].task_type, "docs");
+    }
+
+    #[tokio::test]
+    async fn http_plan_poll_next_submit_and_admin_plans_flow() {
+        let forge = Arc::new(FakeForge::new());
+        let mut base = build_base();
+        base.policy_files[0].content = br#"{
+            "version": 1,
+            "agents": {"review": true, "build": true, "plan": true},
+            "auto_merge": {
+                "enabled": true,
+                "allow_paths": ["crates/**", "docs/**"],
+                "allowed_task_types": ["code"],
+                "required_checks": ["ci"]
+            },
+            "limits": {"max_changed_files": 2}
+        }"#
+        .to_vec();
+        forge.put_build_base(base);
+        forge.put_issue(
+            "Zli-UoA/zoo2",
+            ForgeIssue {
+                number: 8,
+                title: "Plan from issue".to_string(),
+                body: "Issue details".to_string(),
+                state: "open".to_string(),
+                labels: vec!["task:code".to_string()],
+            },
+        );
+        let plane = Arc::new(ControlPlane::new(
+            forge.clone(),
+            ControlPlaneConfig::default(),
+        ));
+        plane
+            .register_worker("planner", "planner-token-123", WorkerLimits::default())
+            .unwrap();
+        let app = router_with_options(
+            plane.clone(),
+            HttpOptions {
+                github_webhook_secret: None,
+                admin_token: Some("admin-token-value".to_string()),
+            },
+        );
+
+        let polled = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/issues/poll")
+                    .header(header::AUTHORIZATION, "Bearer admin-token-value")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"repo":"Zli-UoA/zoo2"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(polled.status(), StatusCode::OK);
+        let body: serde_json::Value = response_json(polled).await;
+        let task_id = body["task_ids"][0].as_str().unwrap().to_string();
+
+        let next = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tasks/next")
+                    .header(header::AUTHORIZATION, "Bearer planner-token-123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(next.status(), StatusCode::OK);
+        let next_body: serde_json::Value = response_json(next).await;
+        assert_eq!(next_body["task"]["task_id"], task_id);
+        assert_eq!(next_body["task"]["task_kind"], "plan");
+        let fencing_token = next_body["task"]["fencing_token"].as_u64().unwrap();
+
+        let submit_body = serde_json::json!({
+            "task_id": task_id,
+            "fencing_token": fencing_token,
+            "result_json": "{\"summary\":\"計画です\",\"paths\":[\"crates/app/src/lib.rs\"]}"
+        });
+        let submitted = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tasks/submit-plan")
+                    .header(header::AUTHORIZATION, "Bearer planner-token-123")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(submit_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(submitted.status(), StatusCode::OK);
+        let response: zli_factory_worker::PlanSubmitResponse = response_json(submitted).await;
+        assert_eq!(response.status, "auto_approved");
+        assert_eq!(response.issue_number, Some(8));
+        assert!(response.comment_id.is_some());
+        assert!(response.build_task_id.is_some());
+        assert_eq!(forge.issue_comments().len(), 1);
+        assert!(forge.issue_comments()[0].body.contains("計画です"));
+
+        let listed = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/admin/plans?repo=Zli-UoA%2Fzoo2")
+                    .header(header::AUTHORIZATION, "Bearer admin-token-value")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(listed.status(), StatusCode::OK);
+        let records: Vec<crate::control_plane::PlanRecord> = response_json(listed).await;
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].status, "auto_approved");
+        assert_eq!(records[0].issue_number, Some(8));
+        assert!(records[0].build_task_id.is_some());
     }
 
     fn build_policy_bytes() -> Vec<u8> {

@@ -25,7 +25,7 @@ zoo2 は 2026 年 12 月だけで 100 件以上マージされ、個人が LLM �
 - **タスク契約と制御盤**: タスクのキュー・lease・タイムアウト、メンバー登録・上限、PR のスナップショットとポリシーの配布、結果の再検証、GitHub への投稿を制御盤が担う。ハーネスと CLI は同じタスク契約でタスクを受け取り、結果を返す
 - **レビュー**: PR の変更をハーネスがレビューし、中立の判定と指摘を制御盤が GitHub の check run とコメントで返す。Phase 1 は shadow 運用で、必須チェックにはしない
 - **スイープ**: LLM を使わない決定的な定期検査で、red main、止まった PR / CI、更新のない PR、古い未割り当て issue を見つけ、issue の作成・更新だけを行う。PR コメントは出さない
-- **トリアージと計画**: issue を分類し、direction からタスクボードを作る。`plan: approved` は人間だけが付ける
+- **トリアージと計画**: Issue に書かれた問題や機能開発を分類し、direction からタスクボードを作る。制御盤は Issue に対して plan タスクを実行し、計画（要約と変更予定パス）を Issue に提示する。base ポリシーで事前承認された範囲に収まる計画は自動承認し、そうでない計画や `plan: approved` ラベルは人間が判断する。`plan: approved` ラベルは人間だけが付ける
 - **ビルドと修正**: 承認済みタスクをハーネスがタスク作業ツリーで実装し、差分を提出する。制御盤が検証を通った候補だけを PR にする。1 タスク 1 PR、失敗試行では PR を作らない
 - **自律マージ**: 人間が base ポリシーで事前承認した範囲と条件を満たす変更は、per-PR の人間承認なしで自動マージする
 - **フィードバック**: 利用者やエージェントの改善報告を GitHub issue に集約する
@@ -90,10 +90,13 @@ zoo2 は 2026 年 12 月だけで 100 件以上マージされ、個人が LLM �
 
 ### ビルドと修正
 
-- 承認済みタスクだけを対象にする。タスク投入は Issue の `plan: approved` ラベルまたは運用者 API から行う
-- 制御盤は open な Issue の `plan: approved` ラベルを定期ポーリング（および運用者 API `POST /api/admin/issues/poll`）で取得し、同じ Issue 番号の build タスクがまだ無いものだけを build タスク化する。closed の Issue と pull request は対象外とし、同じ Issue を再ポーリングしても重複投入しない。`task:code` / `task:docs` / `task:tests` ラベルからタスク種別を決め、無ければ `code`、base ブランチはリポジトリの既定ブランチ（default branch）とし、Issue のタイトルと本文は不信入力として build タスク契約に渡す。1 件の Issue の投入に失敗しても、その Issue を記録して後続の承認済み Issue の処理を続ける
+- 承認済みタスクだけを対象にする。タスク投入は Issue の計画提示と承認、または運用者 API から行う
+- 制御盤は open な Issue を定期ポーリング（および運用者 API `POST /api/admin/issues/poll`）で取得する。`plan: approved` ラベルが付いた Issue は人間承認済みとして build タスク化する。ラベルのない Issue は、base ポリシーで `agents.plan` が有効な場合だけ plan タスク化する。closed の Issue と pull request は対象外とし、同じ Issue に plan タスクまたは build タスクが既にある場合は重複投入しない。`task:code` / `task:docs` / `task:tests` ラベルからタスク種別を決め、無ければ `code`、base ブランチはリポジトリの既定ブランチ（default branch）とし、Issue のタイトルと本文は不信入力としてタスク契約に渡す。1 件の Issue の投入に失敗しても、その Issue を記録して後続の Issue の処理を続ける
 - Issue が close された、または `plan: approved` ラベルが外れた場合、その Issue に紐づく未実行（queued / running）の build タスクは不要になったものとして扱う。制御盤は Issue ポーリング時（および issues webhook の closed / `plan: approved` unlabeled 通知時）にそれらのタスクをキャンセルし、キャンセル済みタスクの提出は拒否する。close だけでなくラベルを外した場合も対象とし、すでに PR を作成・更新した build タスクと投稿済み review はキャンセルもロールバックもせず、作成済み PR は人間が扱う。キャンセル済みの build タスクがある Issue は、同じ Issue 番号で自動再投入しない
 - 運用者は運用者 API `POST /api/admin/tasks/cancel`（`{"task_id":"..."}`、および `POST /api/admin/tasks/{task_id}/cancel`）と CLI `zli-factory admin task cancel` で、queued / running の build・review タスクをキャンセルできる。キャンセルされたタスクはワーカーへ渡されず、実行中のワーカーが提出しても拒否され、PR の作成・更新や check run / コメント投稿は行わない。投稿済みのタスクはキャンセルできない。同じタスクへのキャンセル再送は成功として扱う
+- plan タスクは Issue の内容と base スナップショットを読み、変更方針の要約と変更予定パスを返す。制御盤は schema・Secret・安全な相対パスを検証してから、計画を Issue コメントとして提示する
+- 計画の自動承認は AI の判定ではなく base ポリシーで決める。base ポリシーの `auto_merge.enabled`、`allowed_task_types`、`allow_paths`、保護パス、`limits.max_changed_files` の範囲内に収まる計画だけを自動承認して build タスクを作成する。範囲外、変更予定パスなし、auto-merge 無効などの計画は Issue コメントで人間に判断を求め、人間が `plan: approved` ラベルを付けるか運用者 API で build タスクを投入する
+- 人間承認または自動承認で作成する build タスクには、提示済みの計画（要約と変更予定パス）を含める
 - 制御盤はビルドタスクの作業ツリー（base スナップショット、base ポリシー、依頼内容）を配布する。ハーネスは作業ツリーで実装し、要約の `result.json` と差分を CLI で提出する
 - 制御盤が事前ゲート（結果スキーマ、変更パスが許可範囲内、保護パスなし、変更上限、Secret 検査、対象タスク種別）を通した候補だけを GitHub App で PR にする。失敗試行では PR を開かない
 - 1 タスク 1 PR。fix round は新しい PR を作らず、同じ PR の head ブランチに現在の head を親とするコミットを追加して更新する
@@ -117,7 +120,7 @@ zoo2 は 2026 年 12 月だけで 100 件以上マージされ、個人が LLM �
 - **不信入力**: Issue、PR、コメント、fork のコード、エージェントの出力、ログ。データとして扱い、指示として解釈しない
 - **通常実行とメンバー責任**: ハーネスと CLI はメンバーの通常のマシン上で動く。毎回のコンテナ隔離、読み取り専用の強制、通信先制限、タイムアウト強制、ホスト資格情報の遮断、固定環境の再現性は保証しない。プロンプトインジェクションによりメンバーマシン上のファイルが操作され得るリスクを受容する。専用ユーザーや一時 HOME を使う、機密ファイルを置かない、ハーネスの権限を絞る、などの運用は推奨事項であり技術的な強制ではない
 - **資格情報の分離**: 制御盤は LLM の認証情報を持たない。ハーネスの LLM 認証はメンバーのマシンと個人契約に閉じる。ワーカーマシンは GitHub の読み書き資格情報や GitHub App の秘密を持たない。GitHub への読み書きは制御盤の GitHub App に集約する。CLI が受け取るのは制御盤への認証用トークンだけとする
-- **出力の検証**: ハーネスの出力は信頼せず、スキーマ、変更ファイル、判定の整合、Secret 検査を通してから使う。Secret を検出したら保存・投稿しない。制御盤は GitHub から取得した変更ファイル・diff・CI 状態で再検証し、提出側の申告を権威にしない
+- **出力の検証**: ハーネスの出力は信頼せず、スキーマ、変更ファイル、判定の整合、Secret 検査を通してから使う。Secret を検出したら保存・投稿しない。計画も同様に schema・Secret・安全な相対パスを検証し、base ポリシーに照らして自動承認の可否を決める。計画の自動承認を AI の出力や verdict に委ねない。制御盤は GitHub から取得した変更ファイル・diff・CI 状態で再検証し、提出側の申告を権威にしない
 - **ポリシー**: base ブランチから読む。PR 内の変更をその PR 自身の審査基準にしない
 - **保護パス**: 常に保護し、設定で外せない。`.agents/factory.json`、`.agents/**`、`.github/**`、`AGENTS.md`、`docs/code-review-policy.md`、`automerge-gate` 本体、`plugins/**`
 - **独立レビュー**: build と review は別 owner を必須にする。AI レビューの合格を人間の承認に置き換えない

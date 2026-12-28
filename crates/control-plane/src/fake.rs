@@ -166,6 +166,18 @@ impl FakeForge {
             });
     }
 
+    pub fn set_issue_labels(&self, repo: &str, issue_number: u64, labels: Vec<String>) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(issues) = state.issues.get_mut(repo) {
+            if let Some(stored) = issues
+                .iter_mut()
+                .find(|stored| stored.issue.number == issue_number)
+            {
+                stored.issue.labels = labels;
+            }
+        }
+    }
+
     pub fn set_fail_issue_fetch(&self, fail: bool) {
         self.state.lock().unwrap().fail_issue_fetch = fail;
     }
@@ -422,21 +434,40 @@ impl Forge for FakeForge {
         }
         state.next_sweep_comment_id += 1;
         let id = state.next_sweep_comment_id;
-        let snapshot = state
-            .sweeps
-            .get_mut(repo)
-            .ok_or_else(|| ForgeError(format!("sweep snapshot not found: {repo}")))?;
-        let issue = snapshot
-            .issues
-            .iter_mut()
-            .find(|issue| issue.number == issue_number)
-            .ok_or_else(|| ForgeError(format!("issue not found: {repo}#{issue_number}")))?;
-        issue.comments.push(SweepIssueComment {
-            id,
-            author: "zli-factory[bot]".to_string(),
-            body: body.to_string(),
-            created_at: 0,
+        if let Some(snapshot) = state.sweeps.get_mut(repo) {
+            if let Some(issue) = snapshot
+                .issues
+                .iter_mut()
+                .find(|issue| issue.number == issue_number)
+            {
+                issue.comments.push(SweepIssueComment {
+                    id,
+                    author: "zli-factory[bot]".to_string(),
+                    body: body.to_string(),
+                    created_at: 0,
+                });
+                state.issue_comments.push(FakeIssueComment {
+                    repo: repo.to_string(),
+                    issue_number,
+                    id,
+                    body: body.to_string(),
+                });
+                return Ok(CreatedSweepComment {
+                    id,
+                    author: "zli-factory[bot]".to_string(),
+                });
+            }
+        }
+        let exists = state.issues.get(repo).is_some_and(|issues| {
+            issues
+                .iter()
+                .any(|stored| stored.issue.number == issue_number)
         });
+        if !exists {
+            return Err(ForgeError(format!(
+                "issue not found: {repo}#{issue_number}"
+            )));
+        }
         state.issue_comments.push(FakeIssueComment {
             repo: repo.to_string(),
             issue_number,
@@ -447,6 +478,24 @@ impl Forge for FakeForge {
             id,
             author: "zli-factory[bot]".to_string(),
         })
+    }
+
+    fn fetch_open_issues(&self, repo: &str) -> Result<Vec<ForgeIssue>, ForgeError> {
+        let state = self.state.lock().unwrap();
+        if state.fail_issue_fetch {
+            return Err(ForgeError("fake issue fetch failure".to_string()));
+        }
+        Ok(state
+            .issues
+            .get(repo)
+            .map(|issues| {
+                issues
+                    .iter()
+                    .filter(|stored| !stored.is_pull_request && stored.issue.state == "open")
+                    .map(|stored| stored.issue.clone())
+                    .collect()
+            })
+            .unwrap_or_default())
     }
 
     fn fetch_open_issues_with_label(
@@ -482,6 +531,22 @@ impl Forge for FakeForge {
             .get(repo)
             .cloned()
             .unwrap_or_else(|| "main".to_string()))
+    }
+
+    fn fetch_base_policy(
+        &self,
+        repo: &str,
+        base_branch: &str,
+    ) -> Result<Vec<TaskFile>, ForgeError> {
+        let state = self.state.lock().unwrap();
+        if state.fail_build_base {
+            return Err(ForgeError("fake build base failure".to_string()));
+        }
+        state
+            .build_bases
+            .get(&(repo.to_string(), base_branch.to_string()))
+            .map(|base| base.policy_files.clone())
+            .ok_or_else(|| ForgeError(format!("build base not found: {repo}@{base_branch}")))
     }
 
     fn fetch_build_base(&self, repo: &str, base_branch: &str) -> Result<BuildBase, ForgeError> {

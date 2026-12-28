@@ -68,7 +68,7 @@ struct ServeArgs {
     /// 未マージ build PR の auto-merge 判定間隔秒（0 なら定期実行しない）
     #[arg(long, default_value_t = 60)]
     auto_merge_interval_seconds: u64,
-    /// Issue の plan: approved を定期ポーリングする間隔秒（0 なら定期実行しない）
+    /// Issue の計画作成と plan: approved の build 投入を定期ポーリングする間隔秒（0 なら定期実行しない）
     #[arg(long, default_value_t = 60)]
     issue_poll_interval_seconds: u64,
     /// 止まった PR / CI とみなす更新なし時間（時間）
@@ -226,10 +226,8 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
                 for repo in &issue_poll_repos {
                     let plane = issue_poll_plane.clone();
                     let target_repo = repo.clone();
-                    let result = tokio::task::spawn_blocking(move || {
-                        plane.poll_approved_issues(&target_repo)
-                    })
-                    .await;
+                    let result =
+                        tokio::task::spawn_blocking(move || plane.poll_issues(&target_repo)).await;
                     match result {
                         Ok(Ok(task_ids)) => {
                             eprintln!(

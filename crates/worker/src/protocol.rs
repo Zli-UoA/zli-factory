@@ -79,6 +79,19 @@ pub struct BuildSubmitResponse {
     pub reasons: Vec<String>,
 }
 
+/// plan タスク提出時の応答。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanSubmitResponse {
+    pub task_id: String,
+    /// "awaiting_human" または "auto_approved"
+    pub status: String,
+    pub issue_number: Option<u64>,
+    pub comment_id: Option<String>,
+    #[serde(default)]
+    pub build_task_id: Option<String>,
+    pub reasons: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PostedSummary {
     pub check_name: String,

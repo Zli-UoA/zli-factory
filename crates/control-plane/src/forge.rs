@@ -230,6 +230,14 @@ pub trait Forge: Send + Sync {
         body: &str,
     ) -> Result<CreatedSweepComment, ForgeError>;
 
+    /// open な Issue をすべて取得する。pull request は含めない。
+    fn fetch_open_issues(&self, repo: &str) -> Result<Vec<ForgeIssue>, ForgeError> {
+        let _ = repo;
+        Err(ForgeError(
+            "fetch_open_issues はこの Forge では利用できません".to_string(),
+        ))
+    }
+
     /// 指定ラベルが付いた open な Issue を取得する。pull request は含めない。
     fn fetch_open_issues_with_label(
         &self,
@@ -247,6 +255,18 @@ pub trait Forge: Send + Sync {
         let _ = repo;
         Err(ForgeError(
             "fetch_default_branch はこの Forge では利用できません".to_string(),
+        ))
+    }
+
+    /// plan の有効判定に使う base ブランチのポリシーファイルだけを取得する。
+    fn fetch_base_policy(
+        &self,
+        repo: &str,
+        base_branch: &str,
+    ) -> Result<Vec<TaskFile>, ForgeError> {
+        let _ = (repo, base_branch);
+        Err(ForgeError(
+            "fetch_base_policy はこの Forge では利用できません".to_string(),
         ))
     }
 

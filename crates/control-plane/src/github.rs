@@ -406,6 +406,50 @@ impl GitHubForge {
             "GitHub issue comments のページ数が上限を超えました".to_string(),
         ))
     }
+    fn fetch_open_issues_pages(
+        &self,
+        repo: &str,
+        label: Option<&str>,
+    ) -> Result<Vec<ForgeIssue>, ForgeError> {
+        let token = self.installation_token()?;
+        let api_base = &self.config.api_base_url;
+        let label_query = label
+            .map(|label| format!("&labels={}", encode_path_segment(label)))
+            .unwrap_or_default();
+        let mut issues = Vec::new();
+        for page in 1..=MAX_PAGE_COUNT {
+            let url = format!(
+                "{api_base}/repos/{repo}/issues?state=open{label_query}&per_page=100&page={page}"
+            );
+            let items: Vec<OpenIssueResponse> = self.get_json(&url, GITHUB_JSON_ACCEPT, &token)?;
+            let count = items.len();
+            for item in items {
+                if item.pull_request.is_some() {
+                    continue;
+                }
+                let labels = item
+                    .labels
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|label| label.name)
+                    .filter(|name| !name.is_empty())
+                    .collect();
+                issues.push(ForgeIssue {
+                    number: item.number,
+                    title: item.title,
+                    body: item.body.unwrap_or_default(),
+                    state: item.state,
+                    labels,
+                });
+            }
+            if count < 100 {
+                return Ok(issues);
+            }
+        }
+        Err(ForgeError(
+            "GitHub open issues のページ数が上限を超えました".to_string(),
+        ))
+    }
 }
 
 impl Forge for GitHubForge {
@@ -722,6 +766,11 @@ impl Forge for GitHubForge {
         })
     }
 
+    fn fetch_open_issues(&self, repo: &str) -> Result<Vec<ForgeIssue>, ForgeError> {
+        validate_repo(repo)?;
+        self.fetch_open_issues_pages(repo, None)
+    }
+
     fn fetch_open_issues_with_label(
         &self,
         repo: &str,
@@ -729,42 +778,7 @@ impl Forge for GitHubForge {
     ) -> Result<Vec<ForgeIssue>, ForgeError> {
         validate_repo(repo)?;
         validate_issue_label(label)?;
-        let token = self.installation_token()?;
-        let api_base = &self.config.api_base_url;
-        let encoded_label = encode_path_segment(label);
-        let mut issues = Vec::new();
-        for page in 1..=MAX_PAGE_COUNT {
-            let url = format!(
-                "{api_base}/repos/{repo}/issues?state=open&labels={encoded_label}&per_page=100&page={page}"
-            );
-            let items: Vec<OpenIssueResponse> = self.get_json(&url, GITHUB_JSON_ACCEPT, &token)?;
-            let count = items.len();
-            for item in items {
-                if item.pull_request.is_some() {
-                    continue;
-                }
-                let labels = item
-                    .labels
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter_map(|label| label.name)
-                    .filter(|name| !name.is_empty())
-                    .collect();
-                issues.push(ForgeIssue {
-                    number: item.number,
-                    title: item.title,
-                    body: item.body.unwrap_or_default(),
-                    state: item.state,
-                    labels,
-                });
-            }
-            if count < 100 {
-                return Ok(issues);
-            }
-        }
-        Err(ForgeError(
-            "GitHub open issues のページ数が上限を超えました".to_string(),
-        ))
+        self.fetch_open_issues_pages(repo, Some(label))
     }
 
     fn fetch_default_branch(&self, repo: &str) -> Result<String, ForgeError> {
@@ -775,6 +789,22 @@ impl Forge for GitHubForge {
         let default_branch = repo_info.default_branch;
         validate_base_branch(&default_branch)?;
         Ok(default_branch)
+    }
+
+    fn fetch_base_policy(
+        &self,
+        repo: &str,
+        base_branch: &str,
+    ) -> Result<Vec<TaskFile>, ForgeError> {
+        validate_repo(repo)?;
+        validate_base_branch(base_branch)?;
+        let token = self.installation_token()?;
+        let api_base = &self.config.api_base_url;
+        let encoded_branch = encode_path_segment(base_branch);
+        let commit_url = format!("{api_base}/repos/{repo}/commits/{encoded_branch}");
+        let commit: CommitResponse = self.get_json(&commit_url, GITHUB_JSON_ACCEPT, &token)?;
+        let base_sha = validate_sha(&commit.sha, "base branch の sha")?.to_string();
+        self.fetch_policy_files(repo, &base_sha, &token)
     }
 
     fn fetch_build_base(&self, repo: &str, base_branch: &str) -> Result<BuildBase, ForgeError> {
@@ -3576,6 +3606,73 @@ mod tests {
     }
 
     #[test]
+    fn fetch_open_issues_lists_all_open_issues_and_excludes_pull_requests() {
+        let (pkcs8_pem, _) = test_key_pems();
+        let server = MockServer::start(move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/app/installations/777/access_tokens") => MockResponse::json(
+                    200,
+                    json!({"token": TOKEN, "expires_at": "2099-01-01T00:00:00Z"}),
+                ),
+                ("GET", "/repos/octo/demo/issues?state=open&per_page=100&page=1") => {
+                    MockResponse::json(
+                        200,
+                        json!([
+                            {
+                                "number": 10,
+                                "title": "Plain issue",
+                                "body": null,
+                                "state": "open",
+                                "labels": [{"name": "task:docs"}]
+                            },
+                            {
+                                "number": 11,
+                                "title": "PR item",
+                                "body": "body",
+                                "state": "open",
+                                "labels": [],
+                                "pull_request": {"url": "https://api.github.com/repos/octo/demo/pulls/11"}
+                            }
+                        ]),
+                    )
+                }
+                _ => MockResponse::text(404, "unexpected request"),
+            }
+        });
+        let forge =
+            GitHubForge::new(test_config(&server, pkcs8_pem.clone())).expect("construct forge");
+        let issues = forge
+            .fetch_open_issues("octo/demo")
+            .expect("fetch open issues");
+        assert_eq!(
+            issues,
+            vec![ForgeIssue {
+                number: 10,
+                title: "Plain issue".to_string(),
+                body: String::new(),
+                state: "open".to_string(),
+                labels: vec!["task:docs".to_string()],
+            }]
+        );
+        let requests = server.requests();
+        let paths: Vec<&str> = requests
+            .iter()
+            .map(|request| request.path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                "/app/installations/777/access_tokens",
+                "/repos/octo/demo/issues?state=open&per_page=100&page=1",
+            ]
+        );
+        assert_eq!(
+            forge.fetch_open_issues("invalid").unwrap_err().to_string(),
+            "repo は owner/name 形式で指定してください"
+        );
+    }
+
+    #[test]
     fn fetch_open_issues_with_label_errors_do_not_leak_credentials() {
         let (pkcs8_pem, _) = test_key_pems();
         let server = MockServer::start(move |request| {
@@ -3822,6 +3919,64 @@ mod tests {
             assert!(!message.contains("PRIVATE KEY"));
             assert!(!message.contains(&pkcs8_pem));
         }
+    }
+
+    #[test]
+    fn fetch_base_policy_reads_only_policy_files_without_tarball() {
+        let (pkcs8_pem, _) = test_key_pems();
+        let tree_json = json!({
+            "tree": [
+                {
+                    "path": "AGENTS.md",
+                    "mode": "100644",
+                    "type": "blob",
+                    "sha": BLOB_AGENTS,
+                    "size": AGENTS_CONTENT.len(),
+                },
+                {
+                    "path": "src/app.js",
+                    "mode": "100644",
+                    "type": "blob",
+                    "sha": "8888888888888888888888888888888888888888",
+                    "size": 10,
+                },
+            ],
+            "truncated": false,
+        });
+        let blob_agents_json = json!({
+            "content": base64_with_newline(AGENTS_CONTENT.as_bytes()),
+            "encoding": "base64",
+        });
+        let server = MockServer::start(move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/app/installations/777/access_tokens") => MockResponse::json(
+                    200,
+                    json!({"token": TOKEN, "expires_at": "2099-01-01T00:00:00Z"}),
+                ),
+                ("GET", "/repos/octo/demo/commits/main") => {
+                    MockResponse::json(200, json!({"sha": BASE_SHA}))
+                }
+                ("GET", p) if p == format!("/repos/octo/demo/git/trees/{BASE_SHA}?recursive=1") => {
+                    MockResponse::json(200, tree_json.clone())
+                }
+                ("GET", p) if p == format!("/repos/octo/demo/git/blobs/{BLOB_AGENTS}") => {
+                    MockResponse::json(200, blob_agents_json.clone())
+                }
+                _ => MockResponse::text(404, "unexpected request"),
+            }
+        });
+        let forge =
+            GitHubForge::new(test_config(&server, pkcs8_pem.clone())).expect("construct forge");
+        let files = forge
+            .fetch_base_policy("octo/demo", "main")
+            .expect("fetch base policy");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "AGENTS.md");
+        assert_eq!(files[0].content, AGENTS_CONTENT.as_bytes());
+        let requests = server.requests();
+        assert!(requests
+            .iter()
+            .all(|request| !request.path.contains("tarball")));
     }
 
     #[test]

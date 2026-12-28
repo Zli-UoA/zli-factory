@@ -4,6 +4,7 @@ pub mod build_task;
 pub mod ci;
 pub mod error;
 pub mod fs_safe;
+pub mod plan_task;
 pub mod protocol;
 pub mod record;
 pub mod snapshot;
@@ -18,10 +19,15 @@ pub use build_task::{
 };
 pub use ci::{CiCheck, CiState, CiStatus};
 pub use error::{ErrorKind, Result, WorkerError};
+pub use plan_task::{
+    build_plan_task_package, plan_result_schema, validate_plan_result, PlanResult, PlanTaskInput,
+    PlanTaskSpec,
+};
 pub use protocol::{
     ApiError, BuildSubmitRequest, BuildSubmitResponse, CancelTaskResponse, FileChange,
-    NextTaskResponse, PostedSummary, SubmitBuildRequest, SubmitRequest, SubmitResponse,
-    TaskActionRequest, TaskActionResponse, TaskEnvelope, TaskPackageFile, WorkerStatus,
+    NextTaskResponse, PlanSubmitResponse, PostedSummary, SubmitBuildRequest, SubmitRequest,
+    SubmitResponse, TaskActionRequest, TaskActionResponse, TaskEnvelope, TaskPackageFile,
+    WorkerStatus,
 };
 pub use record::{
     AgentInfo, AgentRecord, ReviewOutcome, RunRecord, SavedPaths, TaskMetadata, ValidationRecord,
