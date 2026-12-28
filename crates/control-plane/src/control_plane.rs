@@ -1179,6 +1179,7 @@ impl ControlPlane {
             let state = self.state.lock().unwrap();
             if let Some(task) = state.tasks.values().find(|task| {
                 task.task_kind == TaskKind::Review
+                    && task.state != TaskState::Cancelled
                     && task.repo == snapshot.repo
                     && task.pull_request == snapshot.pull_request
                     && task.head_sha == snapshot.head_sha
@@ -1203,6 +1204,7 @@ impl ControlPlane {
         // 同じ PR/head のタスクが同時に作られた場合は既存を返す。
         if let Some(task) = state.tasks.values().find(|task| {
             task.task_kind == TaskKind::Review
+                && task.state != TaskState::Cancelled
                 && task.repo == snapshot.repo
                 && task.pull_request == snapshot.pull_request
                 && task.head_sha == snapshot.head_sha
@@ -1320,6 +1322,26 @@ impl ControlPlane {
             .forge
             .fetch_open_issues_with_label(repo, PLAN_APPROVED_LABEL)
             .map_err(|err| ControlPlaneError::Forge(err.to_string()))?;
+        let approved_issues: BTreeSet<u64> = issues
+            .iter()
+            .filter(|issue| {
+                issue.state == "open"
+                    && issue
+                        .labels
+                        .iter()
+                        .any(|label| label == PLAN_APPROVED_LABEL)
+            })
+            .map(|issue| issue.number)
+            .collect();
+        // close や plan: approved ラベル削除で承認が外れた Issue の未実行 build タスクを止める。
+        let cancelled = self.cancel_unapproved_issue_tasks(repo, &approved_issues)?;
+        if !cancelled.is_empty() {
+            eprintln!(
+                "issue-poll {repo}: cancelled={} task_ids={}",
+                cancelled.len(),
+                cancelled.join(",")
+            );
+        }
         let mut created = Vec::new();
         let mut processed = BTreeSet::new();
         let mut base_branch: Option<String> = None;
@@ -1377,6 +1399,74 @@ impl ControlPlane {
             }
         }
         Ok(created)
+    }
+
+    /// 指定した Issue に紐づく未実行（queued / running）の build タスクをキャンセルする。
+    pub fn cancel_issue_tasks(
+        &self,
+        repo: &str,
+        issue_number: u64,
+    ) -> Result<Vec<String>, ControlPlaneError> {
+        let repo = repo.trim();
+        if repo.is_empty()
+            || repo.len() > 256
+            || issue_number == 0
+            || repo
+                .chars()
+                .any(|character| character.is_control() || character.is_whitespace())
+        {
+            return Err(ControlPlaneError::InvalidRequest(
+                "invalid issue task target".to_string(),
+            ));
+        }
+        let mut state = self.state.lock().unwrap();
+        let now = self.now();
+        let cancelled = cancel_issue_tasks_locked(
+            &mut state,
+            repo,
+            issue_number,
+            now,
+            "task_cancelled_issue_unapproved",
+        );
+        if !cancelled.is_empty() {
+            self.persist_state(&state)?;
+        }
+        Ok(cancelled)
+    }
+
+    fn cancel_unapproved_issue_tasks(
+        &self,
+        repo: &str,
+        approved_issues: &BTreeSet<u64>,
+    ) -> Result<Vec<String>, ControlPlaneError> {
+        let mut state = self.state.lock().unwrap();
+        let now = self.now();
+        let issue_numbers: BTreeSet<u64> = state
+            .tasks
+            .values()
+            .filter(|task| {
+                task.task_kind == TaskKind::Build
+                    && task.repo == repo
+                    && matches!(task.state, TaskState::Queued | TaskState::Running)
+            })
+            .filter_map(|task| task.build.as_ref().and_then(|build| build.issue_number))
+            .filter(|issue_number| !approved_issues.contains(issue_number))
+            .collect();
+        let mut cancelled = Vec::new();
+        for issue_number in issue_numbers {
+            cancelled.extend(cancel_issue_tasks_locked(
+                &mut state,
+                repo,
+                issue_number,
+                now,
+                "task_cancelled_issue_unapproved",
+            ));
+        }
+        if !cancelled.is_empty() {
+            self.persist_state(&state)?;
+        }
+        cancelled.sort();
+        Ok(cancelled)
     }
 
     fn has_build_for_issue(&self, repo: &str, issue_number: u64) -> bool {
@@ -1700,6 +1790,9 @@ impl ControlPlane {
                     "task is not a review task".to_string(),
                 ));
             }
+            if task.state == TaskState::Cancelled {
+                return Err(ControlPlaneError::TaskCancelled);
+            }
             if task.state == TaskState::Posted {
                 if let Some(posted) = &task.posted {
                     if posted.worker_id == worker_id
@@ -1799,6 +1892,9 @@ impl ControlPlane {
                     "task is not a review task".to_string(),
                 ));
             }
+            if task.state == TaskState::Cancelled {
+                return Err(ControlPlaneError::TaskCancelled);
+            }
             if task.state == TaskState::Posted {
                 if let Some(posted) = &task.posted {
                     if posted.worker_id == worker_id
@@ -1893,6 +1989,9 @@ impl ControlPlane {
                 return Err(ControlPlaneError::InvalidRequest(
                     "task is not a build task".to_string(),
                 ));
+            }
+            if task.state == TaskState::Cancelled {
+                return Err(ControlPlaneError::TaskCancelled);
             }
             if task.state == TaskState::Posted {
                 if let Some(outcome) = task.build.as_ref().and_then(|b| b.outcome.as_ref()) {
@@ -2008,6 +2107,9 @@ impl ControlPlane {
                 .tasks
                 .get(&request.task_id)
                 .ok_or(ControlPlaneError::NotFound)?;
+            if task.state == TaskState::Cancelled {
+                return Err(ControlPlaneError::TaskCancelled);
+            }
             if task.state == TaskState::Posted {
                 if let Some(outcome) = task.build.as_ref().and_then(|b| b.outcome.as_ref()) {
                     if outcome.worker_id == worker_id
@@ -2875,6 +2977,46 @@ impl ControlPlane {
     pub fn audit_events(&self) -> Vec<AuditEvent> {
         self.state.lock().unwrap().audit.clone()
     }
+}
+
+fn cancel_issue_tasks_locked(
+    state: &mut State,
+    repo: &str,
+    issue_number: u64,
+    now: u64,
+    audit_kind: &str,
+) -> Vec<String> {
+    let mut targets: Vec<(String, Option<String>)> = state
+        .tasks
+        .values()
+        .filter(|task| {
+            task.task_kind == TaskKind::Build
+                && task.repo == repo
+                && matches!(task.state, TaskState::Queued | TaskState::Running)
+                && task.build.as_ref().and_then(|build| build.issue_number) == Some(issue_number)
+        })
+        .map(|task| {
+            (
+                task.id.clone(),
+                task.lease.as_ref().map(|lease| lease.worker_id.clone()),
+            )
+        })
+        .collect();
+    targets.sort_by(|left, right| left.0.cmp(&right.0));
+    for (task_id, worker_id) in &targets {
+        if let Some(task) = state.tasks.get_mut(task_id) {
+            task.state = TaskState::Cancelled;
+            task.lease = None;
+        }
+        state.queue.retain(|id| id != task_id);
+        state.audit.push(AuditEvent {
+            at: now,
+            kind: audit_kind.to_string(),
+            worker_id: worker_id.clone(),
+            task_id: Some(task_id.clone()),
+        });
+    }
+    targets.into_iter().map(|(task_id, _)| task_id).collect()
 }
 
 fn task_matches_issue(task: &TaskRecord, repo: &str, issue_number: u64) -> bool {
@@ -4632,6 +4774,205 @@ mod tests {
     }
 
     #[test]
+    fn poll_cancels_unexecuted_build_tasks_when_issue_is_closed_or_unapproved() {
+        let (forge, _clock, plane) = setup_build();
+        forge.put_issue(
+            "Zli-UoA/zoo2",
+            approved_issue(53, "Approved", "body", &["plan: approved"]),
+        );
+        let mut closed = approved_issue(54, "Closed", "body", &["plan: approved"]);
+        closed.state = "closed".to_string();
+        forge.put_issue("Zli-UoA/zoo2", closed);
+        forge.put_issue(
+            "Zli-UoA/zoo2",
+            approved_issue(55, "Unlabeled", "body", &["task:code"]),
+        );
+        let closed_task = plane
+            .enqueue_build(
+                "Zli-UoA/zoo2",
+                "main",
+                "Closed",
+                "body",
+                Some(54),
+                Some("code"),
+            )
+            .unwrap();
+        let approved_task = plane
+            .enqueue_build(
+                "Zli-UoA/zoo2",
+                "main",
+                "Approved",
+                "body",
+                Some(53),
+                Some("code"),
+            )
+            .unwrap();
+        let unlabeled_task = plane
+            .enqueue_build(
+                "Zli-UoA/zoo2",
+                "main",
+                "Unlabeled",
+                "body",
+                Some(55),
+                Some("code"),
+            )
+            .unwrap();
+        // closed Issue のタスクを running にしておく
+        let running = plane.next_task("builder-token-123").unwrap().unwrap();
+        assert_eq!(running.task_id, closed_task);
+
+        let created = plane.poll_approved_issues("Zli-UoA/zoo2").unwrap();
+        assert!(created.is_empty());
+
+        let records = plane.build_records(Some("Zli-UoA/zoo2"));
+        let status_of = |task_id: &str| {
+            records
+                .iter()
+                .find(|record| record.task_id == task_id)
+                .unwrap()
+                .status
+                .clone()
+        };
+        assert_eq!(status_of(&closed_task), "cancelled");
+        assert_eq!(status_of(&approved_task), "queued");
+        assert_eq!(status_of(&unlabeled_task), "cancelled");
+
+        let submit = plane.submit_build_result(
+            "builder-token-123",
+            build_submit_request(
+                &closed_task,
+                running.fencing_token,
+                vec![change(
+                    "crates/app/src/lib.rs",
+                    "M",
+                    Some("pub fn value() -> i32 { 2 }\n"),
+                )],
+            ),
+        );
+        assert!(matches!(submit, Err(ControlPlaneError::TaskCancelled)));
+        assert!(forge.created_pull_requests().is_empty());
+        assert_eq!(
+            plane
+                .audit_events()
+                .iter()
+                .filter(|event| event.kind == "task_cancelled_issue_unapproved")
+                .count(),
+            2
+        );
+
+        // 承認が残っているタスクだけがワーカーへ渡る
+        let next = plane.next_task("builder-token-123").unwrap().unwrap();
+        assert_eq!(next.task_id, approved_task);
+        assert!(plane.next_task("reviewer-token-123").unwrap().is_none());
+    }
+
+    #[test]
+    fn cancel_review_task_rejects_submit_and_does_not_post() {
+        let (forge, _clock, plane) = setup();
+        let queued = plane.enqueue_review("Zli-UoA/zoo2", 42).unwrap();
+        let cancelled = plane.cancel_task(&queued).unwrap();
+        assert_eq!(cancelled.task_id, queued);
+        assert_eq!(cancelled.status, "cancelled");
+        assert!(plane.next_task("alice-token-123").unwrap().is_none());
+        // 再送は冪等で監査を重複させない
+        assert_eq!(plane.cancel_task(&queued).unwrap().status, "cancelled");
+        assert_eq!(
+            plane
+                .audit_events()
+                .iter()
+                .filter(|event| event.kind == "task_cancelled")
+                .count(),
+            1
+        );
+
+        // キャンセル済みの review は同じ head でも再投入できる
+        let running_id = plane.enqueue_review("Zli-UoA/zoo2", 42).unwrap();
+        assert_ne!(running_id, queued);
+        let envelope = plane.next_task("alice-token-123").unwrap().unwrap();
+        assert_eq!(envelope.task_id, running_id);
+        plane.cancel_task(&running_id).unwrap();
+        let err = plane
+            .submit_result(
+                "alice-token-123",
+                submit_request(&running_id, envelope.fencing_token, pass_result()),
+            )
+            .unwrap_err();
+        assert!(matches!(err, ControlPlaneError::TaskCancelled));
+        assert!(forge.posts().is_empty());
+        assert!(plane.next_task("alice-token-123").unwrap().is_none());
+    }
+
+    #[test]
+    fn cancel_build_task_rejects_submit_and_does_not_create_pr() {
+        let (forge, _clock, plane) = setup_build();
+        let running_id = plane
+            .enqueue_build(
+                "Zli-UoA/zoo2",
+                "main",
+                "Running",
+                "body",
+                None,
+                Some("code"),
+            )
+            .unwrap();
+        let queued_id = plane
+            .enqueue_build("Zli-UoA/zoo2", "main", "Queued", "body", None, Some("code"))
+            .unwrap();
+        let envelope = plane.next_task("builder-token-123").unwrap().unwrap();
+        assert_eq!(envelope.task_id, running_id);
+
+        assert_eq!(plane.cancel_task(&queued_id).unwrap().status, "cancelled");
+        assert_eq!(plane.cancel_task(&running_id).unwrap().status, "cancelled");
+        let records = plane.build_records(Some("Zli-UoA/zoo2"));
+        assert_eq!(records.len(), 2);
+        assert!(records.iter().all(|record| record.status == "cancelled"));
+
+        let submit = plane.submit_build_result(
+            "builder-token-123",
+            build_submit_request(
+                &running_id,
+                envelope.fencing_token,
+                vec![change(
+                    "crates/app/src/lib.rs",
+                    "M",
+                    Some("pub fn value() -> i32 { 2 }\n"),
+                )],
+            ),
+        );
+        assert!(matches!(submit, Err(ControlPlaneError::TaskCancelled)));
+        assert!(forge.created_pull_requests().is_empty());
+        assert!(plane.next_task("builder-token-123").unwrap().is_none());
+
+        // 投稿済みタスクはキャンセルできない
+        let posted_id = plane
+            .enqueue_build("Zli-UoA/zoo2", "main", "Posted", "body", None, Some("code"))
+            .unwrap();
+        let posted_envelope = plane.next_task("builder-token-123").unwrap().unwrap();
+        let response = plane
+            .submit_build_result(
+                "builder-token-123",
+                build_submit_request(
+                    &posted_id,
+                    posted_envelope.fencing_token,
+                    vec![change(
+                        "crates/app/src/lib.rs",
+                        "M",
+                        Some("pub fn value() -> i32 { 2 }\n"),
+                    )],
+                ),
+            )
+            .unwrap();
+        assert_eq!(response.status, "pr_created");
+        let err = plane.cancel_task(&posted_id).unwrap_err();
+        assert!(matches!(err, ControlPlaneError::InvalidRequest(_)));
+        assert_eq!(forge.created_pull_requests().len(), 1);
+        assert!(matches!(
+            plane.cancel_task("task-missing").unwrap_err(),
+            ControlPlaneError::NotFound
+        ));
+    }
+
+    #[test]
     fn build_task_creates_draft_pr_and_excludes_builder_from_review() {
         let (forge, _clock, plane) = setup_build();
         let task_id = plane
@@ -6072,7 +6413,7 @@ mod tests {
                     )],
                 ),
             ),
-            Err(ControlPlaneError::LeaseExpired)
+            Err(ControlPlaneError::TaskCancelled)
         ));
 
         // 待機中のタスクもキャンセルでき、取得対象から外れる。

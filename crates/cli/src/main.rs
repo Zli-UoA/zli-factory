@@ -46,6 +46,42 @@ enum Command {
         #[command(subcommand)]
         command: TaskCommand,
     },
+    /// 運用者向けの操作（admin トークンを使う）
+    Admin {
+        #[command(subcommand)]
+        command: AdminCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AdminCommand {
+    /// 運用者 API のタスク操作
+    Task {
+        #[command(subcommand)]
+        command: AdminTaskCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AdminTaskCommand {
+    /// queued / running の build・review タスクをキャンセルする
+    Cancel(AdminTaskCancelArgs),
+}
+
+#[derive(Debug, Args)]
+struct AdminTaskCancelArgs {
+    /// キャンセルするタスク ID
+    #[arg(long)]
+    task_id: String,
+    /// 制御盤の URL（http:// または https://）。省略時は login 済みの server を使う
+    #[arg(long)]
+    server: Option<String>,
+    /// 運用者 API の admin トークン
+    #[arg(long)]
+    admin_token: String,
+    /// 機械可読な JSON で出力する
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -487,6 +523,37 @@ fn run_login(args: LoginArgs) -> Result<(), WorkerError> {
     print_status(&status, json)
 }
 
+fn run_admin_task_cancel(args: AdminTaskCancelArgs) -> Result<(), WorkerError> {
+    let AdminTaskCancelArgs {
+        task_id,
+        server,
+        admin_token,
+        json,
+    } = args;
+    let task_id = task_id.trim();
+    if task_id.is_empty()
+        || task_id.len() > 256
+        || task_id
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace())
+    {
+        return Err(WorkerError::config("task-id is invalid"));
+    }
+    let server_url = match server {
+        Some(server) => config::validate_server_url(&server)?,
+        None => config::load_config()?.server_url,
+    };
+    config::validate_token(&admin_token)?;
+    let client = ApiClient::new(&server_url, &admin_token)?;
+    let response = client.cancel_task(task_id)?;
+    if json {
+        return print_json(&response);
+    }
+    println!("task_id: {}", response.task_id);
+    println!("status: {}", response.status);
+    Ok(())
+}
+
 fn run(args: Cli) -> Result<(), WorkerError> {
     match args.command {
         Command::ReviewPr { command } => match command {
@@ -593,6 +660,11 @@ fn run(args: Cli) -> Result<(), WorkerError> {
                 let response = client.fail_task(&lease.task_id, lease.fencing_token)?;
                 print_task_action(&response, args.json)
             }
+        },
+        Command::Admin { command } => match command {
+            AdminCommand::Task { command } => match command {
+                AdminTaskCommand::Cancel(args) => run_admin_task_cancel(args),
+            },
         },
     }
 }
@@ -869,6 +941,63 @@ mod tests {
                 }
                 _ => panic!("unexpected command"),
             }
+        }
+    }
+
+    #[test]
+    fn parses_admin_task_cancel_command() {
+        let cli = Cli::try_parse_from([
+            "zli-factory",
+            "admin",
+            "task",
+            "cancel",
+            "--task-id",
+            "task-000001",
+            "--admin-token",
+            "admin-token-value",
+            "--json",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Admin {
+                command:
+                    AdminCommand::Task {
+                        command: AdminTaskCommand::Cancel(args),
+                    },
+            } => {
+                assert_eq!(args.task_id, "task-000001");
+                assert_eq!(args.server, None);
+                assert_eq!(args.admin_token, "admin-token-value");
+                assert!(args.json);
+            }
+            _ => panic!("unexpected command"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "zli-factory",
+            "admin",
+            "task",
+            "cancel",
+            "--task-id",
+            "task-000002",
+            "--server",
+            "http://127.0.0.1:8080",
+            "--admin-token",
+            "admin-token-value",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Admin {
+                command:
+                    AdminCommand::Task {
+                        command: AdminTaskCommand::Cancel(args),
+                    },
+            } => {
+                assert_eq!(args.task_id, "task-000002");
+                assert_eq!(args.server.as_deref(), Some("http://127.0.0.1:8080"));
+                assert!(!args.json);
+            }
+            _ => panic!("unexpected command"),
         }
     }
 

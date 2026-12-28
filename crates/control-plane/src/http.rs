@@ -1,4 +1,6 @@
-use crate::control_plane::{ControlPlane, QueueStatus, WorkerLimits, WorkerUpdate};
+use crate::control_plane::{
+    ControlPlane, QueueStatus, WorkerLimits, WorkerUpdate, PLAN_APPROVED_LABEL,
+};
 use crate::error::ControlPlaneError;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
@@ -146,6 +148,7 @@ fn map_error(err: ControlPlaneError) -> ApiFailure {
         ControlPlaneError::NotFound => (StatusCode::NOT_FOUND, "not_found"),
         ControlPlaneError::LeaseExpired => (StatusCode::CONFLICT, "lease_expired"),
         ControlPlaneError::LeaseConflict => (StatusCode::CONFLICT, "lease_conflict"),
+        ControlPlaneError::TaskCancelled => (StatusCode::CONFLICT, "task_cancelled"),
         ControlPlaneError::Forge(_) => (StatusCode::BAD_GATEWAY, "forge_error"),
         ControlPlaneError::Config(_) | ControlPlaneError::Internal(_) => {
             (StatusCode::INTERNAL_SERVER_ERROR, "internal")
@@ -506,6 +509,16 @@ async fn admin_cancel_task_handler(
     Ok(Json(response))
 }
 
+async fn admin_cancel_task_path_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(task_id): Path<String>,
+) -> Result<Json<TaskActionResponse>, ApiFailure> {
+    check_admin_token(&state, &headers)?;
+    let plane = state.plane.clone();
+    let response = run_blocking(move || plane.cancel_task(&task_id)).await?;
+    Ok(Json(response))
+}
 async fn admin_automerge_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -572,6 +585,38 @@ async fn github_webhook_handler(
             .pointer("/label/name")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("");
+        let should_cancel_issue = payload.pointer("/issue/pull_request").is_none()
+            && (action == "closed" || (action == "unlabeled" && label == PLAN_APPROVED_LABEL));
+        if should_cancel_issue {
+            let repo = payload
+                .pointer("/repository/full_name")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    api_failure(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        "missing repository.full_name",
+                    )
+                })?
+                .to_string();
+            let issue_number = payload
+                .pointer("/issue/number")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| {
+                    api_failure(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        "missing issue.number",
+                    )
+                })?;
+            let plane = state.plane.clone();
+            let cancelled =
+                run_blocking(move || plane.cancel_issue_tasks(&repo, issue_number)).await?;
+            return Ok((
+                StatusCode::ACCEPTED,
+                Json(serde_json::json!({ "cancelled_task_ids": cancelled })),
+            ));
+        }
         if action != "labeled"
             || label != "plan: approved"
             || payload.pointer("/issue/pull_request").is_some()
@@ -737,13 +782,17 @@ pub fn router_with_options(plane: Arc<ControlPlane>, options: HttpOptions) -> Ro
             )
             .route("/api/admin/queue", get(admin_queue_handler))
             .route("/api/admin/reviews", post(admin_review_handler))
-            .route("/api/admin/tasks/cancel", post(admin_cancel_task_handler))
             .route("/api/admin/sweep", post(admin_sweep_handler))
             .route("/api/admin/issues/poll", post(admin_issue_poll_handler))
             .route("/api/admin/results", get(admin_results_handler))
             .route(
                 "/api/admin/builds",
                 post(admin_build_handler).get(admin_builds_handler),
+            )
+            .route("/api/admin/tasks/cancel", post(admin_cancel_task_handler))
+            .route(
+                "/api/admin/tasks/{task_id}/cancel",
+                post(admin_cancel_task_path_handler),
             )
             .route("/api/admin/automerge", post(admin_automerge_handler));
     }
@@ -2050,5 +2099,322 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let report: crate::control_plane::SweepReport = response_json(response).await;
         assert!(report.detected.is_empty());
+    }
+
+    #[tokio::test]
+    async fn admin_task_cancel_endpoints_cancel_tasks_and_reject_submits() {
+        let forge = Arc::new(FakeForge::new());
+        forge.put_review(review());
+        forge.put_build_base(build_base());
+        let plane = Arc::new(ControlPlane::new(
+            forge.clone(),
+            ControlPlaneConfig::default(),
+        ));
+        plane
+            .register_worker("alice", "alice-token-123", WorkerLimits::default())
+            .unwrap();
+        let build_id = plane
+            .enqueue_build(
+                "Zli-UoA/zoo2",
+                "main",
+                "Queued build",
+                "body",
+                None,
+                Some("code"),
+            )
+            .unwrap();
+        let review_id = plane.enqueue_review("Zli-UoA/zoo2", 42).unwrap();
+        let app = router_with_options(
+            plane.clone(),
+            HttpOptions {
+                github_webhook_secret: None,
+                admin_token: Some("admin-token-value".to_string()),
+            },
+        );
+
+        let denied = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/tasks/cancel")
+                    .header(header::AUTHORIZATION, "Bearer wrong-admin")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "task_id": build_id }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+
+        // 先に積んだ build を claim して running にし、review は queued のまま残す
+        let next = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tasks/next")
+                    .header(header::AUTHORIZATION, "Bearer alice-token-123")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let envelope: zli_factory_worker::NextTaskResponse = response_json(next).await;
+        let claimed = envelope.task.expect("task");
+        assert_eq!(claimed.task_id, build_id);
+
+        // 認証不要の router では admin API 自体が無効
+        let disabled = router(plane.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/tasks/cancel")
+                    .header(header::AUTHORIZATION, "Bearer admin-token-value")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "task_id": review_id }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(disabled.status(), StatusCode::NOT_FOUND);
+
+        // running build を JSON エンドポイントでキャンセル
+        let cancelled = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/tasks/cancel")
+                    .header(header::AUTHORIZATION, "Bearer admin-token-value")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "task_id": build_id }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cancelled.status(), StatusCode::OK);
+        let cancelled: zli_factory_worker::CancelTaskResponse = response_json(cancelled).await;
+        assert_eq!(cancelled.task_id, build_id);
+        assert_eq!(cancelled.status, "cancelled");
+
+        // queued review を path エンドポイントでキャンセル
+        let cancelled_review = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/admin/tasks/{review_id}/cancel"))
+                    .header(header::AUTHORIZATION, "Bearer admin-token-value")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cancelled_review.status(), StatusCode::OK);
+        let cancelled_review: zli_factory_worker::CancelTaskResponse =
+            response_json(cancelled_review).await;
+        assert_eq!(cancelled_review.task_id, review_id);
+        assert_eq!(cancelled_review.status, "cancelled");
+
+        // 再送は成功し、未知のタスクは 404
+        let repeated = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/tasks/cancel")
+                    .header(header::AUTHORIZATION, "Bearer admin-token-value")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "task_id": build_id }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(repeated.status(), StatusCode::OK);
+        let missing = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/tasks/cancel")
+                    .header(header::AUTHORIZATION, "Bearer admin-token-value")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"task_id":"task-missing"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        // キャンセル済み build の submit は 409 で拒否され PR を作らない
+        let submit_build = zli_factory_worker::SubmitBuildRequest {
+            task_id: build_id.clone(),
+            fencing_token: claimed.fencing_token,
+            result_json: r#"{"summary":"implemented"}"#.to_string(),
+            changes: vec![zli_factory_worker::FileChange {
+                path: "crates/app/src/lib.rs".to_string(),
+                status: "M".to_string(),
+                content_base64: Some(
+                    base64::engine::general_purpose::STANDARD
+                        .encode("pub fn value() -> i32 { 2 }\n"),
+                ),
+            }],
+            harness: Some("opencode".to_string()),
+            harness_version: None,
+            model: None,
+        };
+        let rejected_build = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tasks/submit-build")
+                    .header(header::AUTHORIZATION, "Bearer alice-token-123")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_vec(&submit_build).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rejected_build.status(), StatusCode::CONFLICT);
+        let error: zli_factory_worker::ApiError = response_json(rejected_build).await;
+        assert_eq!(error.code, "task_cancelled");
+        assert!(forge.created_pull_requests().is_empty());
+
+        // キャンセル済み review の submit は拒否され投稿しない
+        let submit_review = SubmitRequest {
+            task_id: review_id.clone(),
+            fencing_token: 1,
+            result_json: r#"{"verdict":"pass","summary":"ok","findings":[]}"#.to_string(),
+            harness: Some("opencode".to_string()),
+            harness_version: None,
+            model: None,
+        };
+        let rejected_review = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tasks/submit")
+                    .header(header::AUTHORIZATION, "Bearer alice-token-123")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_vec(&submit_review).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rejected_review.status(), StatusCode::CONFLICT);
+        let error: zli_factory_worker::ApiError = response_json(rejected_review).await;
+        assert_eq!(error.code, "task_cancelled");
+        assert!(forge.posts().is_empty());
+        assert!(plane
+            .audit_events()
+            .iter()
+            .any(|event| event.kind == "task_cancelled"));
+    }
+
+    #[tokio::test]
+    async fn issues_webhook_closed_and_unlabeled_cancel_unexecuted_build_tasks() {
+        let forge = Arc::new(FakeForge::new());
+        forge.put_build_base(build_base());
+        let plane = Arc::new(ControlPlane::new(forge, ControlPlaneConfig::default()));
+        let closed_task = plane
+            .enqueue_build(
+                "Zli-UoA/zoo2",
+                "main",
+                "Closed issue",
+                "body",
+                Some(61),
+                Some("code"),
+            )
+            .unwrap();
+        let unlabeled_task = plane
+            .enqueue_build(
+                "Zli-UoA/zoo2",
+                "main",
+                "Unlabeled issue",
+                "body",
+                Some(62),
+                Some("code"),
+            )
+            .unwrap();
+        let kept_task = plane
+            .enqueue_build(
+                "Zli-UoA/zoo2",
+                "main",
+                "Still approved",
+                "body",
+                Some(63),
+                Some("code"),
+            )
+            .unwrap();
+        let app = router_with_options(
+            plane.clone(),
+            HttpOptions {
+                github_webhook_secret: Some("webhook-secret-value".to_string()),
+                admin_token: None,
+            },
+        );
+        for (payload, expected_task) in [
+            (
+                serde_json::json!({
+                    "action": "closed",
+                    "repository": {"full_name": "Zli-UoA/zoo2"},
+                    "issue": {"number": 61, "state": "closed"}
+                }),
+                &closed_task,
+            ),
+            (
+                serde_json::json!({
+                    "action": "unlabeled",
+                    "label": {"name": "plan: approved"},
+                    "repository": {"full_name": "Zli-UoA/zoo2"},
+                    "issue": {"number": 62, "state": "open"}
+                }),
+                &unlabeled_task,
+            ),
+        ] {
+            let body = serde_json::to_vec(&payload).unwrap();
+            let signature = sign_webhook("webhook-secret-value", &body);
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/hooks/github")
+                        .header("x-github-event", "issues")
+                        .header("x-hub-signature-256", signature)
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+            let body: serde_json::Value = response_json(response).await;
+            let cancelled = body["cancelled_task_ids"].as_array().unwrap();
+            assert_eq!(cancelled.len(), 1);
+            assert_eq!(cancelled[0].as_str(), Some(expected_task.as_str()));
+        }
+        let records = plane.build_records(Some("Zli-UoA/zoo2"));
+        let status_of = |task_id: &str| {
+            records
+                .iter()
+                .find(|record| record.task_id == task_id)
+                .unwrap()
+                .status
+                .clone()
+        };
+        assert_eq!(status_of(&closed_task), "cancelled");
+        assert_eq!(status_of(&unlabeled_task), "cancelled");
+        assert_eq!(status_of(&kept_task), "queued");
     }
 }
