@@ -650,7 +650,26 @@ fn print_metrics(report: &MetricsReport, json: bool) -> Result<(), WorkerError> 
         "queue: queued={} running={} waiting_for_worker_limit={}",
         report.queue.queued, report.queue.running, report.queue.waiting_for_worker_limit,
     );
+    println!(
+        "queue_stalled: total={} queued={} running={}",
+        report.queue.stalled, report.queue.stalled_queued, report.queue.stalled_running,
+    );
     print_metric_map("queue_waiting_reasons", &report.queue.waiting_reasons);
+    for task in &report.queue.stalled_tasks {
+        println!(
+            "queue_stalled_task: task_id={} state={} kind={} repo={} pull_request={} elapsed_secs={} waiting_reason={} worker_id={} lease_expires_at={} lease_expired_count={}",
+            task.task_id,
+            task.state,
+            task.task_kind,
+            task.repo,
+            task.pull_request,
+            task.elapsed_secs,
+            task.waiting_reason.as_deref().unwrap_or("-"),
+            task.worker_id.as_deref().unwrap_or("-"),
+            task.lease_expires_at.map_or("-".to_string(), |at| at.to_string()),
+            task.lease_expired_count,
+        );
+    }
     println!(
         "workers: total={} active_workers={} active_tasks={} paused={} limit_blocked={} daily_limit_reached={} concurrent_limit_reached={}",
         report.workers.total,
