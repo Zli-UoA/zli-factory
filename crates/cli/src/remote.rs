@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use zli_factory_worker::fs_safe::{read_regular_file, SafeReadError};
 use zli_factory_worker::{
     collect_worktree_changes, create_temp_task_dir, unpack_task_files, validate_build_result,
-    validate_plan_result, FileChange, Result, SubmitBuildRequest, SubmitRequest, TaskEnvelope,
-    TaskFile, WorkerError,
+    validate_plan_result, validate_verify_result, FileChange, Result, SubmitBuildRequest,
+    SubmitRequest, TaskEnvelope, TaskFile, WorkerError,
 };
 
 pub const LEASE_FILE_NAME: &str = ".zli-factory-lease.json";
@@ -20,6 +20,7 @@ pub enum TaskSubmitRequest {
     Review(SubmitRequest),
     Build(SubmitBuildRequest),
     Plan(SubmitRequest),
+    Verify(SubmitRequest),
 }
 
 fn default_review_kind() -> String {
@@ -300,7 +301,33 @@ pub fn build_submit_request_for_plan(
     })
 }
 
-/// `task.json` の `task_kind` を見て review / build / plan の提出リクエストを作る。
+pub fn build_submit_request_for_verify(
+    task_dir: &Path,
+    result_path: Option<&Path>,
+    harness: Option<String>,
+    harness_version: Option<String>,
+    model: Option<String>,
+) -> Result<SubmitRequest> {
+    let lease = read_lease(task_dir)?;
+    let result_path = result_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| task_dir.join("result.json"));
+    let bytes = read_regular_file(&result_path, MAX_RESULT_BYTES)
+        .map_err(|err| WorkerError::input(format!("cannot read verify result: {err}")))?;
+    let verify_result = validate_verify_result(&bytes)?;
+    let result_json = serde_json::to_string(&verify_result)
+        .map_err(|_| WorkerError::internal("cannot encode verify result"))?;
+    Ok(SubmitRequest {
+        task_id: lease.task_id,
+        fencing_token: lease.fencing_token,
+        result_json,
+        harness,
+        harness_version,
+        model,
+    })
+}
+
+/// `task.json` の `task_kind` を見て review / build / plan / verify の提出リクエストを作る。
 pub fn build_submit_request_for_task(
     task_dir: &Path,
     result_path: Option<&Path>,
@@ -330,6 +357,13 @@ pub fn build_submit_request_for_task(
             harness_version,
             model,
         )?)),
+        "verify" => Ok(TaskSubmitRequest::Verify(build_submit_request_for_verify(
+            task_dir,
+            result_path,
+            harness,
+            harness_version,
+            model,
+        )?)),
         _ => Err(WorkerError::input("unsupported task kind in task metadata")),
     }
 }
@@ -337,9 +371,11 @@ pub fn build_submit_request_for_task(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zli_factory_core::ChangedFile;
     use zli_factory_worker::{
-        build_plan_task_package, build_task_package, BuildTaskInput, BuildTaskSpec, ErrorKind,
-        PlanTaskInput, PlanTaskSpec, TaskPackageFile,
+        build_plan_task_package, build_task_package, build_verify_task_package, BuildTaskInput,
+        BuildTaskSpec, CiStatus, ErrorKind, PlanTaskInput, PlanTaskSpec, TaskPackageFile,
+        TaskPackageInput,
     };
 
     fn encoded(bytes: &[u8]) -> String {
@@ -660,6 +696,99 @@ mod tests {
             br#"{"summary":"bad","paths":["../outside"]}"#,
         )
         .unwrap();
+        let err = build_submit_request_for_task(&task_dir, None, None, None, None).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Input);
+    }
+
+    #[test]
+    fn builds_verify_submit_request_and_dispatches_verify_kind() {
+        let temp = tempfile::tempdir().unwrap();
+        let task_dir = temp.path().join("verify-task");
+        let input = TaskPackageInput {
+            repo: "fixture".to_string(),
+            base_sha: "a".repeat(40),
+            head_sha: "b".repeat(40),
+            merge_base_sha: "a".repeat(40),
+            changed_files: vec![ChangedFile {
+                status: "M".to_string(),
+                path: "src/app.js".to_string(),
+                old_path: None,
+            }],
+            policy_files: vec![TaskFile {
+                path: ".agents/factory.json".to_string(),
+                content: br#"{"version":1,"checks":{"verify":{"required":true}}}"#.to_vec(),
+            }],
+            repo_files: vec![TaskFile {
+                path: "src/app.js".to_string(),
+                content: b"export const ok = true;\n".to_vec(),
+            }],
+            raw_diff: b"diff --git a/src/app.js b/src/app.js\n".to_vec(),
+            ci_status: CiStatus::unknown(),
+        };
+        let (_, files) = build_verify_task_package(input).unwrap();
+        unpack_task_files(&files, &task_dir).unwrap();
+        write_lease(
+            &task_dir,
+            &Lease {
+                task_id: "task-verify-1".to_string(),
+                fencing_token: 6,
+            },
+        )
+        .unwrap();
+        assert_eq!(read_task_kind(&task_dir).unwrap(), "verify");
+        fs::write(
+            task_dir.join("result.json"),
+            br#"{ "verdict" : "pass", "summary" : "ok", "checked_tests" : ["tests/a.rs"], "commands" : ["cargo test"], "regression_test_check" : "not_applicable", "regression_test_detail" : "docs only" }"#,
+        )
+        .unwrap();
+        let request = build_submit_request_for_task(
+            &task_dir,
+            None,
+            Some("opencode".to_string()),
+            Some("2.2.7".to_string()),
+            Some("model".to_string()),
+        )
+        .unwrap();
+        let TaskSubmitRequest::Verify(request) = request else {
+            panic!("expected verify request");
+        };
+        assert_eq!(request.task_id, "task-verify-1");
+        assert_eq!(request.fencing_token, 6);
+        assert!(request.result_json.contains("\"verdict\":\"pass\""));
+        assert!(request
+            .result_json
+            .contains("\"checked_tests\":[\"tests/a.rs\"]"));
+        assert!(request
+            .result_json
+            .contains("\"regression_test_check\":\"not_applicable\""));
+        assert_eq!(request.harness.as_deref(), Some("opencode"));
+        assert_eq!(request.harness_version.as_deref(), Some("2.2.7"));
+        assert_eq!(request.model.as_deref(), Some("model"));
+
+        let token = format!("ghp_{}", "A".repeat(36));
+        let secret = serde_json::json!({
+            "verdict": "pass",
+            "summary": format!("leaked {token}"),
+            "checked_tests": ["tests/a.rs"],
+            "commands": ["cargo test"],
+            "regression_test_check": "not_applicable",
+            "regression_test_detail": "docs only"
+        });
+        fs::write(task_dir.join("result.json"), secret.to_string()).unwrap();
+        let err = build_submit_request_for_task(&task_dir, None, None, None, None).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Input);
+        assert!(err.to_string().contains("secret detected"));
+        assert!(!err.to_string().contains(&token));
+
+        let bad = serde_json::json!({
+            "verdict": "approve",
+            "summary": "ok",
+            "checked_tests": [],
+            "commands": [],
+            "regression_test_check": "not_applicable",
+            "regression_test_detail": "docs only"
+        });
+        fs::write(task_dir.join("result.json"), bad.to_string()).unwrap();
         let err = build_submit_request_for_task(&task_dir, None, None, None, None).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Input);
     }

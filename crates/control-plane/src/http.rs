@@ -336,6 +336,17 @@ async fn submit_plan_handler(
     Ok(Json(response))
 }
 
+async fn submit_verify_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<SubmitRequest>,
+) -> Result<Json<zli_factory_worker::SubmitResponse>, ApiFailure> {
+    let token = bearer_token(&headers)?;
+    let plane = state.plane.clone();
+    let response = run_blocking(move || plane.submit_verify_result(&token, request)).await?;
+    Ok(Json(response))
+}
+
 fn check_admin_token(state: &AppState, headers: &HeaderMap) -> Result<(), ApiFailure> {
     let expected =
         state.options.admin_token.as_deref().ok_or_else(|| {
@@ -479,6 +490,20 @@ async fn admin_results_handler(
     let plane = state.plane.clone();
     let records = run_blocking(move || {
         Ok::<_, ControlPlaneError>(plane.review_records(query.repo.as_deref(), query.pull_request))
+    })
+    .await?;
+    Ok(Json(records))
+}
+
+async fn admin_verify_results_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<AdminResultsQuery>,
+) -> Result<Json<Vec<crate::control_plane::VerifyRecord>>, ApiFailure> {
+    check_admin_token(&state, &headers)?;
+    let plane = state.plane.clone();
+    let records = run_blocking(move || {
+        Ok::<_, ControlPlaneError>(plane.verify_records(query.repo.as_deref(), query.pull_request))
     })
     .await?;
     Ok(Json(records))
@@ -804,7 +829,8 @@ pub fn router_with_options(plane: Arc<ControlPlane>, options: HttpOptions) -> Ro
         .route("/api/tasks/submit-build", post(submit_build_handler))
         .route("/api/tasks/release", post(release_task_handler))
         .route("/api/tasks/fail", post(fail_task_handler))
-        .route("/api/tasks/submit-plan", post(submit_plan_handler));
+        .route("/api/tasks/submit-plan", post(submit_plan_handler))
+        .route("/api/tasks/submit-verify", post(submit_verify_handler));
     if admin_enabled {
         router = router
             .route(
@@ -831,6 +857,11 @@ pub fn router_with_options(plane: Arc<ControlPlane>, options: HttpOptions) -> Ro
             .route("/api/admin/sweep", post(admin_sweep_handler))
             .route("/api/admin/issues/poll", post(admin_issue_poll_handler))
             .route("/api/admin/results", get(admin_results_handler))
+            .route("/api/admin/verifies", get(admin_verify_results_handler))
+            .route(
+                "/api/admin/verify-results",
+                get(admin_verify_results_handler),
+            )
             .route(
                 "/api/admin/builds",
                 post(admin_build_handler).get(admin_builds_handler),

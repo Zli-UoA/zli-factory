@@ -225,6 +225,22 @@ pub struct ReviewMetrics {
     pub last_posted_at: Option<u64>,
 }
 
+/// 投稿済み verify の件数と verdict 内訳。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifyMetrics {
+    pub total: usize,
+    pub pass: usize,
+    pub changes_required: usize,
+    pub needs_human: usize,
+    pub abstain: usize,
+    /// verdict ごとの件数（4 値以外も含む）。
+    pub by_verdict: BTreeMap<String, usize>,
+    /// 最初に投稿された verify の時刻（Unix 秒）。
+    pub first_posted_at: Option<u64>,
+    /// 最後に投稿された verify の時刻（Unix 秒）。
+    pub last_posted_at: Option<u64>,
+}
+
 /// build の outcome から見た auto-merge の成否。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutoMergeMetrics {
@@ -312,6 +328,8 @@ pub struct MetricsReport {
     pub builds: BuildMetrics,
     pub plans: PlanMetrics,
     pub reviews: ReviewMetrics,
+    #[serde(default)]
+    pub verify: VerifyMetrics,
     pub auto_merge: AutoMergeMetrics,
     pub queue: QueueMetrics,
     pub workers: WorkerMetrics,

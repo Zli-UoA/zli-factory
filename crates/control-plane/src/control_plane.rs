@@ -5,9 +5,10 @@ use crate::forge::{
     UpdatePullRequest,
 };
 use crate::gate::{
-    evaluate_auto_merge, validate_candidate, CandidateFile, ReviewEvidence, REVIEW_CHECK_NAME,
+    evaluate_auto_merge, validate_candidate, CandidateFile, ReviewEvidence, VerifyEvidence,
+    REVIEW_CHECK_NAME,
 };
-use crate::publication::build_publication;
+use crate::publication::{build_publication, build_verify_publication};
 use crate::store::Persistence;
 use crate::sweep::{body_has_marker, detect_problems};
 use base64::Engine as _;
@@ -21,15 +22,16 @@ use zli_factory_core::{
 };
 use zli_factory_worker::fs_safe::sha256_hex;
 use zli_factory_worker::{
-    build_plan_task_package, build_task_package, validate_build_result_with_secrets,
-    validate_plan_result_with_secrets, BuildSubmitRequest, BuildSubmitResponse, BuildTaskInput,
+    build_plan_task_package, build_task_package, build_verify_task_package,
+    validate_build_result_with_secrets, validate_plan_result_with_secrets,
+    validate_verify_result_with_secrets, BuildSubmitRequest, BuildSubmitResponse, BuildTaskInput,
     BuildTaskSpec, CiState, PlanResult, PlanSubmitResponse, PlanTaskBreakdown, PlanTaskInput,
     PlanTaskSpec, PostedSummary, SubmitRequest, SubmitResponse, TaskActionResponse, TaskEnvelope,
     TaskFile, TaskPackageFile, TaskPackageInput, WorkerStatus,
 };
 pub use zli_factory_worker::{
     AutoMergeMetrics, BuildMetrics, MetricsReport, PlanMetrics, QueueMetrics, ReviewMetrics,
-    StalledTaskMetrics, WorkerMetrics,
+    StalledTaskMetrics, VerifyMetrics, WorkerMetrics,
 };
 
 /// PR 作成・更新直後は GitHub API が古い head を返すことがあるため、
@@ -259,6 +261,7 @@ enum TaskKind {
     Review,
     Build,
     Plan,
+    Verify,
 }
 
 impl TaskKind {
@@ -267,6 +270,7 @@ impl TaskKind {
             TaskKind::Review => "review",
             TaskKind::Build => "build",
             TaskKind::Plan => "plan",
+            TaskKind::Verify => "verify",
         }
     }
 
@@ -275,6 +279,7 @@ impl TaskKind {
             "review" => Some(TaskKind::Review),
             "build" => Some(TaskKind::Build),
             "plan" => Some(TaskKind::Plan),
+            "verify" => Some(TaskKind::Verify),
             _ => None,
         }
     }
@@ -392,6 +397,33 @@ pub struct ReviewRecord {
     pub posted_at: u64,
 }
 
+/// 投稿済み verify の評価・監査用レコード。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifyRecord {
+    pub task_id: String,
+    pub repo: String,
+    pub pull_request: u64,
+    pub base_sha: String,
+    pub head_sha: String,
+    pub merge_base_sha: String,
+    pub worker_id: String,
+    pub harness: Option<String>,
+    pub harness_version: Option<String>,
+    pub model: Option<String>,
+    pub prompt_sha256: String,
+    pub schema_sha256: String,
+    pub policy_sha: String,
+    pub ci_state: CiState,
+    pub verdict: String,
+    pub result_json: String,
+    pub checked_tests: Vec<String>,
+    pub commands: Vec<String>,
+    pub regression_test_check: String,
+    pub regression_test_detail: String,
+    pub posted: PostedSummary,
+    pub posted_at: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PostedRecord {
     worker_id: String,
@@ -433,6 +465,8 @@ struct TaskRecord {
     build: Option<BuildInfo>,
     #[serde(default)]
     plan: Option<PlanInfo>,
+    #[serde(default)]
+    verify: Option<VerifyInfo>,
     #[serde(skip)]
     files: Vec<TaskFile>,
     state: TaskState,
@@ -515,6 +549,37 @@ struct BuildOutcome {
     model: Option<String>,
     #[serde(default)]
     merge_sha: Option<String>,
+    #[serde(default)]
+    posted_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct VerifyInfo {
+    pull_request: u64,
+    #[serde(default)]
+    builder_worker_id: Option<String>,
+    #[serde(default)]
+    outcome: Option<VerifyOutcome>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct VerifyOutcome {
+    worker_id: String,
+    fencing_token: u64,
+    verdict: String,
+    result_json: String,
+    summary: String,
+    checked_tests: Vec<String>,
+    commands: Vec<String>,
+    regression_test_check: String,
+    regression_test_detail: String,
+    posted: PostedSummary,
+    #[serde(default)]
+    harness: Option<String>,
+    #[serde(default)]
+    harness_version: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
     #[serde(default)]
     posted_at: u64,
 }
@@ -1597,6 +1662,7 @@ impl ControlPlane {
             excluded_worker_id,
             build: None,
             plan: None,
+            verify: None,
             files,
             state: TaskState::Queued,
             fence_counter: 0,
@@ -1655,6 +1721,113 @@ impl ControlPlane {
         }
         dedupe.plan_policy.insert(repo.to_string(), current.clone());
         current.map(|reason| format!("issue-poll {repo}: plan を実行しません: {reason}"))
+    }
+
+    /// 最新 head に対する独立検証タスクを投入する（運用者向け・互換用）。
+    /// 同じ head の queued / running / posted verify がある場合は既存を返す。
+    pub fn enqueue_verify(
+        &self,
+        repo: &str,
+        pull_request: u64,
+    ) -> Result<String, ControlPlaneError> {
+        let repo = repo.trim();
+        if repo.is_empty() || pull_request == 0 {
+            return Err(ControlPlaneError::InvalidRequest(
+                "invalid pull request".to_string(),
+            ));
+        }
+        let snapshot = self
+            .forge
+            .fetch_review(repo, pull_request)
+            .map_err(|err| ControlPlaneError::Forge(err.to_string()))?;
+        let excluded_worker_id = {
+            let state = self.state.lock().unwrap();
+            latest_build_task_for_pull_request(&state, repo, pull_request)
+                .and_then(|task| task.build.as_ref())
+                .and_then(|build| build.outcome.as_ref())
+                .map(|outcome| outcome.worker_id.clone())
+        };
+        self.enqueue_verify_for_snapshot(repo, &snapshot, excluded_worker_id)
+            .map(|(task_id, _)| task_id)
+    }
+
+    fn enqueue_verify_for_snapshot(
+        &self,
+        repo: &str,
+        snapshot: &ForgeReview,
+        excluded_worker_id: Option<String>,
+    ) -> Result<(String, bool), ControlPlaneError> {
+        {
+            let state = self.state.lock().unwrap();
+            if let Some(task) =
+                verify_task_for_head(&state, repo, snapshot.pull_request, &snapshot.head_sha)
+            {
+                return Ok((task.id.clone(), false));
+            }
+        }
+        let input = TaskPackageInput {
+            repo: snapshot.repo.clone(),
+            base_sha: snapshot.base_sha.clone(),
+            head_sha: snapshot.head_sha.clone(),
+            merge_base_sha: snapshot.merge_base_sha.clone(),
+            changed_files: snapshot.changed_files.clone(),
+            policy_files: snapshot.policy_files.clone(),
+            repo_files: snapshot.repo_files.clone(),
+            raw_diff: snapshot.raw_diff.clone(),
+            ci_status: snapshot.ci_status.clone(),
+        };
+        let (metadata, files) = build_verify_task_package(input).map_err(map_worker_error)?;
+        let mut state = self.state.lock().unwrap();
+        if let Some(task) =
+            verify_task_for_head(&state, repo, snapshot.pull_request, &snapshot.head_sha)
+        {
+            return Ok((task.id.clone(), false));
+        }
+        state.next_task += 1;
+        let task_id = format!("task-{:06}", state.next_task);
+        if let Some(persistence) = &self.persistence {
+            persistence.save_task_files(&task_id, &files)?;
+        }
+        let now = self.now();
+        let task = TaskRecord {
+            id: task_id.clone(),
+            repo: snapshot.repo.clone(),
+            pull_request: snapshot.pull_request,
+            base_sha: snapshot.base_sha.clone(),
+            head_sha: snapshot.head_sha.clone(),
+            merge_base_sha: snapshot.merge_base_sha.clone(),
+            prompt_sha256: metadata.prompt_sha256,
+            schema_sha256: metadata.schema_sha256,
+            policy_sha: metadata.policy_sha,
+            ci_state: metadata.ci_state,
+            task_kind: TaskKind::Verify,
+            excluded_worker_id: excluded_worker_id.clone(),
+            build: None,
+            plan: None,
+            verify: Some(VerifyInfo {
+                pull_request: snapshot.pull_request,
+                builder_worker_id: excluded_worker_id,
+                outcome: None,
+            }),
+            files,
+            state: TaskState::Queued,
+            fence_counter: 0,
+            lease: None,
+            posted: None,
+            queued_at: Some(now),
+            started_at: None,
+            lease_expired_count: 0,
+        };
+        state.tasks.insert(task_id.clone(), task);
+        state.queue.push_back(task_id.clone());
+        state.audit.push(AuditEvent {
+            at: now,
+            kind: "verify_task_queued".to_string(),
+            worker_id: None,
+            task_id: Some(task_id.clone()),
+        });
+        self.persist_state(&state)?;
+        Ok((task_id, true))
     }
 
     /// open な Issue をポーリングし、必要な plan / build タスクを投入する。
@@ -2198,6 +2371,7 @@ impl ControlPlane {
                 request_kind: request_kind.to_string(),
                 outcome: None,
             }),
+            verify: None,
             files,
             state: TaskState::Queued,
             fence_counter: 0,
@@ -2402,6 +2576,7 @@ impl ControlPlane {
             task_kind: TaskKind::Build,
             excluded_worker_id: None,
             plan: None,
+            verify: None,
             build: Some(BuildInfo {
                 title: title.to_string(),
                 body: body.to_string(),
@@ -2465,7 +2640,7 @@ impl ControlPlane {
         let requested_kind = match kind {
             Some(value) => Some(TaskKind::parse(value).ok_or_else(|| {
                 ControlPlaneError::InvalidRequest(
-                    "task kind must be build, review, or plan".to_string(),
+                    "task kind must be build, review, plan, or verify".to_string(),
                 )
             })?),
             None => None,
@@ -2567,6 +2742,29 @@ impl ControlPlane {
     }
 
     pub fn submit_result(
+        &self,
+        token: &str,
+        request: SubmitRequest,
+    ) -> Result<SubmitResponse, ControlPlaneError> {
+        let kind = {
+            let state = self.state.lock().unwrap();
+            Self::auth_locked(&state, token)?;
+            state
+                .tasks
+                .get(&request.task_id)
+                .ok_or(ControlPlaneError::NotFound)?
+                .task_kind
+        };
+        match kind {
+            TaskKind::Review => self.submit_review_result(token, request),
+            TaskKind::Verify => self.submit_verify_result(token, request),
+            TaskKind::Build | TaskKind::Plan => Err(ControlPlaneError::InvalidRequest(
+                "task is not a review or verify task".to_string(),
+            )),
+        }
+    }
+
+    fn submit_review_result(
         &self,
         token: &str,
         request: SubmitRequest,
@@ -2759,6 +2957,249 @@ impl ControlPlane {
             state.audit.push(AuditEvent {
                 at: now,
                 kind: "task_posted".to_string(),
+                worker_id: Some(expected_worker),
+                task_id: Some(task_id),
+            });
+            response
+        };
+        self.persist_state(&state)?;
+        Ok(response)
+    }
+
+    /// verify タスクの検証結果を検証し、check run を投稿して記録する。
+    pub fn submit_verify_result(
+        &self,
+        token: &str,
+        request: SubmitRequest,
+    ) -> Result<SubmitResponse, ControlPlaneError> {
+        validate_agent_field("harness", request.harness.as_deref())?;
+        validate_agent_field("harness_version", request.harness_version.as_deref())?;
+        validate_agent_field("model", request.model.as_deref())?;
+
+        let now = self.now();
+        let (
+            repo,
+            pull_request,
+            head_sha,
+            base_sha,
+            merge_base_sha,
+            expected_worker,
+            excluded_builder,
+        ) = {
+            let mut state = self.state.lock().unwrap();
+            let worker_id = Self::auth_locked(&state, token)?;
+            let task = state
+                .tasks
+                .get(&request.task_id)
+                .ok_or(ControlPlaneError::NotFound)?;
+            if task.task_kind != TaskKind::Verify {
+                return Err(ControlPlaneError::InvalidRequest(
+                    "task is not a verify task".to_string(),
+                ));
+            }
+            if task.state == TaskState::Cancelled {
+                return Err(ControlPlaneError::TaskCancelled);
+            }
+            if task.state == TaskState::Posted {
+                if let Some(posted) = &task.posted {
+                    if posted.worker_id == worker_id
+                        && posted.fencing_token == request.fencing_token
+                    {
+                        return Ok(posted.response.clone());
+                    }
+                }
+                return Err(ControlPlaneError::LeaseConflict);
+            }
+            Self::expire_leases_locked(&mut state, now);
+            self.persist_state(&state)?;
+            let task = state
+                .tasks
+                .get(&request.task_id)
+                .ok_or(ControlPlaneError::NotFound)?;
+            if task.state != TaskState::Running {
+                return Err(ControlPlaneError::LeaseExpired);
+            }
+            let lease = task
+                .lease
+                .as_ref()
+                .ok_or(ControlPlaneError::LeaseConflict)?;
+            if lease.worker_id != worker_id {
+                return Err(ControlPlaneError::LeaseConflict);
+            }
+            if lease.fencing_token != request.fencing_token {
+                return Err(ControlPlaneError::LeaseConflict);
+            }
+            if lease.expires_at <= now {
+                return Err(ControlPlaneError::LeaseExpired);
+            }
+            (
+                task.repo.clone(),
+                task.pull_request,
+                task.head_sha.clone(),
+                task.base_sha.clone(),
+                task.merge_base_sha.clone(),
+                worker_id,
+                task.excluded_worker_id.clone(),
+            )
+        };
+        if excluded_builder.as_deref() == Some(expected_worker.as_str()) {
+            return Err(ControlPlaneError::Validation(
+                "verify worker must be a different worker from builder".to_string(),
+            ));
+        }
+        {
+            let state = self.state.lock().unwrap();
+            let builder_worker = latest_build_task_for_pull_request(&state, &repo, pull_request)
+                .and_then(|task| task.build.as_ref())
+                .and_then(|build| build.outcome.as_ref())
+                .map(|outcome| outcome.worker_id.clone());
+            if builder_worker.as_deref() == Some(expected_worker.as_str()) {
+                return Err(ControlPlaneError::Validation(
+                    "verify worker must be a different worker from builder".to_string(),
+                ));
+            }
+        }
+
+        let snapshot = self
+            .forge
+            .fetch_review(&repo, pull_request)
+            .map_err(|err| ControlPlaneError::Forge(err.to_string()))?;
+        if snapshot.head_sha != head_sha
+            || snapshot.base_sha != base_sha
+            || snapshot.merge_base_sha != merge_base_sha
+        {
+            let mut state = self.state.lock().unwrap();
+            if let Some(removed) = state.tasks.remove(&request.task_id) {
+                let worker_id = removed.lease.as_ref().map(|lease| lease.worker_id.clone());
+                let now = self.now();
+                state.audit.push(AuditEvent {
+                    at: now,
+                    kind: "task_cancelled_stale_head".to_string(),
+                    worker_id,
+                    task_id: Some(request.task_id.clone()),
+                });
+                self.persist_state(&state)?;
+            }
+            return Err(ControlPlaneError::Validation(
+                "pull request snapshot changed".to_string(),
+            ));
+        }
+
+        let result = validate_verify_result_with_secrets(
+            request.result_json.as_bytes(),
+            &[token.to_string()],
+        )
+        .map_err(|err| ControlPlaneError::Validation(err.to_string()))?;
+
+        let mut state = self.state.lock().unwrap();
+        let now = self.now();
+        let worker_id = Self::auth_locked(&state, token)?;
+        if worker_id != expected_worker {
+            return Err(ControlPlaneError::Unauthorized);
+        }
+        Self::expire_leases_locked(&mut state, now);
+        self.persist_state(&state)?;
+        let response = {
+            let task = state
+                .tasks
+                .get(&request.task_id)
+                .ok_or(ControlPlaneError::NotFound)?;
+            if task.task_kind != TaskKind::Verify {
+                return Err(ControlPlaneError::InvalidRequest(
+                    "task is not a verify task".to_string(),
+                ));
+            }
+            if task.state == TaskState::Cancelled {
+                return Err(ControlPlaneError::TaskCancelled);
+            }
+            if task.state == TaskState::Posted {
+                if let Some(posted) = &task.posted {
+                    if posted.worker_id == worker_id
+                        && posted.fencing_token == request.fencing_token
+                    {
+                        return Ok(posted.response.clone());
+                    }
+                }
+                return Err(ControlPlaneError::LeaseConflict);
+            }
+            if task.state != TaskState::Running {
+                return Err(ControlPlaneError::LeaseExpired);
+            }
+            let lease = task
+                .lease
+                .as_ref()
+                .ok_or(ControlPlaneError::LeaseConflict)?;
+            if lease.worker_id != worker_id || lease.fencing_token != request.fencing_token {
+                return Err(ControlPlaneError::LeaseConflict);
+            }
+            if lease.expires_at <= now {
+                return Err(ControlPlaneError::LeaseExpired);
+            }
+
+            let publication = build_verify_publication(&result);
+            let posted = self
+                .forge
+                .post_review(&task.repo, task.pull_request, &task.head_sha, &publication)
+                .map_err(|err| ControlPlaneError::Forge(err.to_string()))?;
+            let check_title = publication.check_title.clone();
+            let check_name = publication.check_name.clone();
+            let check_conclusion = publication.check_conclusion.clone();
+            let comment_posted = posted.comment_id.is_some();
+            let response = SubmitResponse {
+                task_id: task.id.clone(),
+                verdict: result.verdict.as_str().to_string(),
+                posted: PostedSummary {
+                    check_name,
+                    check_title,
+                    check_conclusion,
+                    check_run_id: posted.check_run_id.clone(),
+                    comment_id: posted.comment_id.clone(),
+                    comment_posted,
+                },
+            };
+            let task_id = task.id.clone();
+            let outcome = VerifyOutcome {
+                worker_id: worker_id.clone(),
+                fencing_token: request.fencing_token,
+                verdict: result.verdict.as_str().to_string(),
+                result_json: request.result_json.clone(),
+                summary: result.summary.clone(),
+                checked_tests: result.checked_tests.clone(),
+                commands: result.commands.clone(),
+                regression_test_check: result.regression_test_check.as_str().to_string(),
+                regression_test_detail: result.regression_test_detail.clone(),
+                posted: response.posted.clone(),
+                harness: request.harness.clone(),
+                harness_version: request.harness_version.clone(),
+                model: request.model.clone(),
+                posted_at: now,
+            };
+            if let Some(task) = state.tasks.get_mut(&task_id) {
+                task.state = TaskState::Posted;
+                task.lease = None;
+                task.posted = Some(PostedRecord {
+                    worker_id: worker_id.clone(),
+                    fencing_token: request.fencing_token,
+                    response: response.clone(),
+                    result_json: request.result_json.clone(),
+                    harness: request.harness.clone(),
+                    harness_version: request.harness_version.clone(),
+                    model: request.model.clone(),
+                    posted_at: now,
+                });
+                if let Some(verify) = task.verify.as_mut() {
+                    verify.outcome = Some(outcome);
+                }
+            }
+            state.audit.push(AuditEvent {
+                at: now,
+                kind: "task_posted".to_string(),
+                worker_id: Some(expected_worker.clone()),
+                task_id: Some(task_id.clone()),
+            });
+            state.audit.push(AuditEvent {
+                at: now,
+                kind: "verify_posted".to_string(),
                 worker_id: Some(expected_worker),
                 task_id: Some(task_id),
             });
@@ -3480,39 +3921,36 @@ impl ControlPlane {
                 None
             }
         };
-        let review_evidence = {
+        let (review_evidence, verify_evidence) = {
             let state = self.state.lock().unwrap();
-            let mut reviews: Vec<(String, String, String, String)> = state
-                .tasks
-                .values()
-                .filter_map(|task| {
-                    if task.task_kind != TaskKind::Review
-                        || task.repo != repo
-                        || task.pull_request != pull_request
-                        || task.head_sha != snapshot.head_sha
-                    {
-                        return None;
-                    }
-                    let posted = task.posted.as_ref()?;
-                    Some((
-                        task.id.clone(),
-                        posted.worker_id.clone(),
-                        posted.response.verdict.clone(),
-                        posted.result_json.clone(),
-                    ))
-                })
-                .collect();
-            reviews.sort_by(|a, b| a.0.cmp(&b.0));
-            reviews
-                .last()
-                .map(|(task_id, worker_id, verdict, result_json)| {
-                    (
-                        task_id.clone(),
-                        worker_id.clone(),
-                        verdict.clone(),
-                        result_json.clone(),
-                    )
-                })
+            let latest_posted = |kind: TaskKind| -> Option<(String, String, String, String)> {
+                let mut items: Vec<(String, String, String, String)> = state
+                    .tasks
+                    .values()
+                    .filter_map(|task| {
+                        if task.task_kind != kind
+                            || task.repo != repo
+                            || task.pull_request != pull_request
+                            || task.head_sha != snapshot.head_sha
+                        {
+                            return None;
+                        }
+                        let posted = task.posted.as_ref()?;
+                        Some((
+                            task.id.clone(),
+                            posted.worker_id.clone(),
+                            posted.response.verdict.clone(),
+                            posted.result_json.clone(),
+                        ))
+                    })
+                    .collect();
+                items.sort_by(|a, b| a.0.cmp(&b.0));
+                items.last().cloned()
+            };
+            (
+                latest_posted(TaskKind::Review),
+                latest_posted(TaskKind::Verify),
+            )
         };
         if review_evidence.is_none() {
             let queued_review = {
@@ -3555,16 +3993,81 @@ impl ControlPlane {
                 reasons.push(reason);
             }
         }
+        if verify_evidence.is_none() {
+            let queued_verify = {
+                let mut state = self.state.lock().unwrap();
+                let now = self.now();
+                Self::expire_leases_locked(&mut state, now);
+                let queue =
+                    Self::queue_status_locked(&mut state, now, self.config.task_timeout_secs);
+                let task_id = state
+                    .tasks
+                    .values()
+                    .filter(|task| {
+                        task.task_kind == TaskKind::Verify
+                            && task.repo == repo
+                            && task.pull_request == pull_request
+                            && task.head_sha == snapshot.head_sha
+                            && task.state == TaskState::Queued
+                    })
+                    .map(|task| task.id.clone())
+                    .max();
+                task_id.and_then(|task_id| {
+                    queue.tasks.into_iter().find(|info| info.task_id == task_id)
+                })
+            };
+            if let Some(info) = queued_verify {
+                let reason = match (&info.waiting_reason, &info.detail) {
+                    (Some(kind), Some(detail)) => {
+                        format!("verify task {} is queued ({kind}: {detail})", info.task_id)
+                    }
+                    (Some(kind), None) => {
+                        format!("verify task {} is queued ({kind})", info.task_id)
+                    }
+                    (None, _) => {
+                        format!(
+                            "verify task {} is queued waiting to be claimed",
+                            info.task_id
+                        )
+                    }
+                };
+                reasons.push(reason);
+            }
+        }
+        let mut verify_gate_probe_reasons = Vec::new();
         if let Some(config) = &config {
             let evidence = review_evidence
                 .as_ref()
                 .map(|(_, worker_id, verdict, _)| ReviewEvidence { worker_id, verdict });
+            let verify_evidence_ref = verify_evidence
+                .as_ref()
+                .map(|(_, worker_id, verdict, _)| VerifyEvidence { worker_id, verdict });
             reasons.extend(evaluate_auto_merge(
                 config,
                 &build.task_type,
                 build.approved,
                 &outcome.worker_id,
                 evidence,
+                verify_evidence_ref,
+                &snapshot,
+            ));
+            if outcome
+                .head_sha
+                .as_deref()
+                .is_some_and(|head| head != snapshot.head_sha)
+            {
+                verify_gate_probe_reasons.push("pull request head changed after build".to_string());
+            }
+            verify_gate_probe_reasons.extend(evaluate_auto_merge(
+                config,
+                &build.task_type,
+                build.approved,
+                &outcome.worker_id,
+                evidence,
+                Some(VerifyEvidence {
+                    worker_id: "__verify_gate_probe__",
+                    verdict: "pass",
+                }),
                 &snapshot,
             ));
         }
@@ -3572,19 +4075,54 @@ impl ControlPlane {
         if !reasons.is_empty() {
             reasons.sort();
             reasons.dedup();
+            let mut verify_task_id: Option<String> = None;
+            let mut verify_enqueue_error: Option<String> = None;
+            if let Some(config) = &config {
+                if config.checks.verify.required
+                    && verify_evidence.is_none()
+                    && verify_gate_probe_reasons.is_empty()
+                {
+                    match self.enqueue_verify_for_snapshot(
+                        repo,
+                        &snapshot,
+                        Some(outcome.worker_id.clone()),
+                    ) {
+                        Ok((task_id, true)) => verify_task_id = Some(task_id),
+                        Ok((_, false)) => {}
+                        Err(err) => verify_enqueue_error = Some(err.to_string()),
+                    }
+                }
+            }
+            if let Some(verify_task_id) = &verify_task_id {
+                reasons.push(format!("verify task queued: {verify_task_id}"));
+            }
+            if let Some(error) = &verify_enqueue_error {
+                reasons.push(format!("verify task enqueue failed: {error}"));
+            }
             let mut fix_task_id: Option<String> = None;
             let mut fix_enqueue_error: Option<String> = None;
             if let Some(config) = &config {
-                let changes_required = review_evidence
+                let review_changes_required = review_evidence
                     .as_ref()
                     .is_some_and(|(_, _, verdict, _)| verdict == "changes_required");
+                let verify_changes_required = config.checks.verify.required
+                    && verify_evidence
+                        .as_ref()
+                        .is_some_and(|(_, _, verdict, _)| verdict == "changes_required");
+                let changes_required = review_changes_required || verify_changes_required;
                 let failed_checks = required_failed_checks(config, &snapshot);
                 let has_trigger = changes_required || !failed_checks.is_empty();
                 let review_allows_fix =
                     review_evidence.as_ref().is_some_and(|(_, _, verdict, _)| {
                         verdict != "needs_human" && verdict != "abstain"
                     });
+                let verify_allows_fix = !config.checks.verify.required
+                    || verify_evidence
+                        .as_ref()
+                        .map(|(_, _, verdict, _)| verdict != "needs_human" && verdict != "abstain")
+                        .unwrap_or(true);
                 let blocked = !review_allows_fix
+                    || !verify_allows_fix
                     || reasons.iter().any(|reason| is_fix_blocking_reason(reason));
                 if has_trigger && !blocked {
                     let next_round = build.fix_round.saturating_add(1);
@@ -3595,8 +4133,11 @@ impl ControlPlane {
                         };
                         if !active_fix {
                             let mut trigger_parts = Vec::new();
-                            if changes_required {
+                            if review_changes_required {
                                 trigger_parts.push("review verdict changes_required".to_string());
+                            }
+                            if verify_changes_required {
+                                trigger_parts.push("verify verdict changes_required".to_string());
                             }
                             for check in &failed_checks {
                                 trigger_parts.push(format!(
@@ -3613,6 +4154,12 @@ impl ControlPlane {
                                         .then_some((verdict.as_str(), result_json.as_str()))
                                 },
                             );
+                            let verify_result = verify_evidence.as_ref().and_then(
+                                |(_, _, verdict, result_json)| {
+                                    (config.checks.verify.required && verdict == "changes_required")
+                                        .then_some((verdict.as_str(), result_json.as_str()))
+                                },
+                            );
                             let fix_body = build_fix_task_body(
                                 &build,
                                 next_round,
@@ -3620,6 +4167,7 @@ impl ControlPlane {
                                 &snapshot.head_sha,
                                 &trigger_reason,
                                 review_result,
+                                verify_result,
                                 &failed_checks,
                             );
                             let spec = BuildTaskSpec {
@@ -3679,6 +4227,7 @@ impl ControlPlane {
                                             task_kind: TaskKind::Build,
                                             excluded_worker_id: None,
                                             plan: None,
+                                            verify: None,
                                             build: Some(fix_build),
                                             files,
                                             state: TaskState::Queued,
@@ -3967,6 +4516,7 @@ impl ControlPlane {
             task_kind: TaskKind::Build,
             excluded_worker_id: None,
             plan: None,
+            verify: None,
             build: Some(fix_build),
             files,
             state: TaskState::Queued,
@@ -4243,6 +4793,9 @@ impl ControlPlane {
             .tasks
             .values()
             .filter_map(|task| {
+                if task.task_kind != TaskKind::Review {
+                    return None;
+                }
                 if repo.is_some_and(|repo| task.repo != repo) {
                     return None;
                 }
@@ -4268,6 +4821,61 @@ impl ControlPlane {
                     result_json: posted.result_json.clone(),
                     posted: posted.response.posted.clone(),
                     posted_at: posted.posted_at,
+                })
+            })
+            .collect();
+        records.sort_by(|a, b| {
+            a.posted_at
+                .cmp(&b.posted_at)
+                .then_with(|| a.task_id.cmp(&b.task_id))
+        });
+        records
+    }
+
+    /// 投稿済み verify の記録を返す。repo / pull_request で絞り込める。
+    pub fn verify_records(
+        &self,
+        repo: Option<&str>,
+        pull_request: Option<u64>,
+    ) -> Vec<VerifyRecord> {
+        let state = self.state.lock().unwrap();
+        let mut records: Vec<VerifyRecord> = state
+            .tasks
+            .values()
+            .filter_map(|task| {
+                if task.task_kind != TaskKind::Verify {
+                    return None;
+                }
+                if repo.is_some_and(|repo| task.repo != repo) {
+                    return None;
+                }
+                if pull_request.is_some_and(|pull_request| task.pull_request != pull_request) {
+                    return None;
+                }
+                let outcome = task.verify.as_ref()?.outcome.as_ref()?;
+                Some(VerifyRecord {
+                    task_id: task.id.clone(),
+                    repo: task.repo.clone(),
+                    pull_request: task.pull_request,
+                    base_sha: task.base_sha.clone(),
+                    head_sha: task.head_sha.clone(),
+                    merge_base_sha: task.merge_base_sha.clone(),
+                    worker_id: outcome.worker_id.clone(),
+                    harness: outcome.harness.clone(),
+                    harness_version: outcome.harness_version.clone(),
+                    model: outcome.model.clone(),
+                    prompt_sha256: task.prompt_sha256.clone(),
+                    schema_sha256: task.schema_sha256.clone(),
+                    policy_sha: task.policy_sha.clone(),
+                    ci_state: task.ci_state,
+                    verdict: outcome.verdict.clone(),
+                    result_json: outcome.result_json.clone(),
+                    checked_tests: outcome.checked_tests.clone(),
+                    commands: outcome.commands.clone(),
+                    regression_test_check: outcome.regression_test_check.clone(),
+                    regression_test_detail: outcome.regression_test_detail.clone(),
+                    posted: outcome.posted.clone(),
+                    posted_at: outcome.posted_at,
                 })
             })
             .collect();
@@ -4414,6 +5022,7 @@ impl ControlPlane {
         let builds = self.build_records(repo);
         let plans = self.plan_records(repo);
         let reviews = self.review_records(repo, None);
+        let verify = self.verify_records(repo, None);
         let queue_status = self.queue_status().unwrap_or_default();
         let workers = self.list_workers().unwrap_or_default();
         let audit_events = self.audit_events();
@@ -4515,6 +5124,33 @@ impl ControlPlane {
             );
             reviews_metrics.last_posted_at = Some(
                 reviews_metrics
+                    .last_posted_at
+                    .map_or(record.posted_at, |last| last.max(record.posted_at)),
+            );
+        }
+
+        let mut verify_metrics = VerifyMetrics::default();
+        for record in &verify {
+            verify_metrics.total += 1;
+            let verdict = record.verdict.clone();
+            *verify_metrics
+                .by_verdict
+                .entry(verdict.clone())
+                .or_insert(0) += 1;
+            match verdict.as_str() {
+                "pass" => verify_metrics.pass += 1,
+                "changes_required" => verify_metrics.changes_required += 1,
+                "needs_human" => verify_metrics.needs_human += 1,
+                "abstain" => verify_metrics.abstain += 1,
+                _ => {}
+            }
+            verify_metrics.first_posted_at = Some(
+                verify_metrics
+                    .first_posted_at
+                    .map_or(record.posted_at, |first| first.min(record.posted_at)),
+            );
+            verify_metrics.last_posted_at = Some(
+                verify_metrics
                     .last_posted_at
                     .map_or(record.posted_at, |last| last.max(record.posted_at)),
             );
@@ -4631,6 +5267,7 @@ impl ControlPlane {
             builds: builds_metrics,
             plans: plans_metrics,
             reviews: reviews_metrics,
+            verify: verify_metrics,
             auto_merge,
             queue: queue_metrics,
             workers: worker_metrics,
@@ -4677,7 +5314,7 @@ fn cancel_issue_tasks_locked(
                             && task.plan.as_ref().and_then(|plan| plan.issue_number)
                                 == Some(issue_number)
                     }
-                    TaskKind::Review => false,
+                    TaskKind::Review | TaskKind::Verify => false,
                 }
         })
         .map(|task| {
@@ -5218,6 +5855,30 @@ fn latest_build_task_for_pull_request<'a>(
     candidates.last().copied()
 }
 
+fn verify_task_for_head<'a>(
+    state: &'a State,
+    repo: &str,
+    pull_request: u64,
+    head_sha: &str,
+) -> Option<&'a TaskRecord> {
+    let mut candidates: Vec<&TaskRecord> = state
+        .tasks
+        .values()
+        .filter(|task| {
+            task.task_kind == TaskKind::Verify
+                && task.repo == repo
+                && task.pull_request == pull_request
+                && task.head_sha == head_sha
+                && matches!(
+                    task.state,
+                    TaskState::Queued | TaskState::Running | TaskState::Posted
+                )
+        })
+        .collect();
+    candidates.sort_by(|a, b| a.id.cmp(&b.id));
+    candidates.pop()
+}
+
 fn is_fix_blocking_reason(reason: &str) -> bool {
     reason.starts_with("protected path:")
         || reason.starts_with("secret detected in")
@@ -5234,6 +5895,9 @@ fn is_fix_blocking_reason(reason: &str) -> bool {
         || reason == "independent review is not recorded"
         || reason.starts_with("review verdict is needs_human")
         || reason.starts_with("review verdict is abstain")
+        || reason.starts_with("verify worker must be a different worker from builder")
+        || reason.starts_with("verify verdict is needs_human")
+        || reason.starts_with("verify verdict is abstain")
 }
 
 fn has_active_fix_task(state: &State, repo: &str, pull_request: u64) -> bool {
@@ -5256,6 +5920,7 @@ fn has_active_fix_task(state: &State, repo: &str, pull_request: u64) -> bool {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_fix_task_body(
     build: &BuildInfo,
     fix_round: u32,
@@ -5263,6 +5928,7 @@ fn build_fix_task_body(
     parent_head_sha: &str,
     trigger_reason: &str,
     review_result: Option<(&str, &str)>,
+    verify_result: Option<(&str, &str)>,
     failed_checks: &[FailedRequiredCheck],
 ) -> String {
     let mut body = format!(
@@ -5283,6 +5949,11 @@ fn build_fix_task_body(
     if let Some((verdict, result_json)) = review_result {
         body.push_str(&format!(
             "\nreview 結果:\n- verdict: {verdict}\n- result_json: {result_json}\n"
+        ));
+    }
+    if let Some((verdict, result_json)) = verify_result {
+        body.push_str(&format!(
+            "\nverify 結果:\n- verdict: {verdict}\n- result_json: {result_json}\n"
         ));
     }
     body.push_str("\n元の依頼内容:\n");
@@ -5486,6 +6157,83 @@ mod tests {
             }}"#
         )
         .into_bytes()
+    }
+
+    fn build_policy_with_verify(max_fix_rounds: u64) -> Vec<u8> {
+        format!(
+            r#"{{
+                "version": 1,
+                "agents": {{"review": true, "build": true, "fix": true}},
+                "auto_merge": {{
+                    "enabled": true,
+                    "allow_paths": ["crates/**", "docs/**"],
+                    "allowed_task_types": ["code"],
+                    "required_checks": ["ci", "zli-factory/review"]
+                }},
+                "limits": {{"max_changed_files": 2, "max_fix_rounds": {max_fix_rounds}}},
+                "checks": {{"verify": {{"required": true}}}}
+            }}"#
+        )
+        .into_bytes()
+    }
+
+    fn verify_result_json(verdict: &str) -> String {
+        serde_json::json!({
+            "verdict": verdict,
+            "summary": format!("独立検証の結果: {verdict}"),
+            "checked_tests": ["crates/app/tests/verify.rs"],
+            "commands": ["cargo test --workspace"],
+            "regression_test_check": "confirmed",
+            "regression_test_detail": "実装なしで回帰テストが失敗することを確認しました"
+        })
+        .to_string()
+    }
+
+    fn register_verifier(plane: &ControlPlane) {
+        plane
+            .register_worker("verifier", "verifier-token-123", WorkerLimits::default())
+            .unwrap();
+    }
+
+    fn build_pr_snapshot_with_policy(
+        head_sha: &str,
+        checks_ready: bool,
+        policy: Vec<u8>,
+    ) -> ForgeReview {
+        let mut snapshot = build_pr_snapshot(head_sha, checks_ready);
+        snapshot.policy_files[0].content = policy;
+        snapshot
+    }
+
+    fn prepare_verify_task(
+        plane: &ControlPlane,
+        forge: &FakeForge,
+        policy: &[u8],
+    ) -> (String, TaskEnvelope) {
+        let (_build_task_id, head_sha, review_task_id) = create_initial_build_pr(plane);
+        let review = plane
+            .next_task_with_kind("reviewer-token-123", Some("review"))
+            .unwrap()
+            .expect("review task");
+        assert_eq!(review.task_id, review_task_id);
+        plane
+            .submit_result(
+                "reviewer-token-123",
+                submit_request(&review.task_id, review.fencing_token, pass_result()),
+            )
+            .unwrap();
+        forge.replace_review(build_pr_snapshot_with_policy(
+            &head_sha,
+            true,
+            policy.to_vec(),
+        ));
+        let report = plane.auto_merge_pull_request("Zli-UoA/zoo2", 100).unwrap();
+        assert!(!report.merged);
+        let verify = plane
+            .next_task_with_kind("verifier-token-123", Some("verify"))
+            .unwrap()
+            .expect("verify task");
+        (head_sha, verify)
     }
 
     fn build_base() -> BuildBase {
@@ -8503,6 +9251,667 @@ mod tests {
         }
     }
 
+    #[test]
+    fn verify_required_enqueues_once_after_review_pass_and_ci_success() {
+        let policy = build_policy_with_verify(2);
+        let (forge, _clock, plane) = setup_build_with_policy(policy.clone());
+        register_verifier(&plane);
+        let (_build_task_id, head_sha, review_task_id) = create_initial_build_pr(&plane);
+        let review = plane
+            .next_task_with_kind("reviewer-token-123", Some("review"))
+            .unwrap()
+            .expect("review task");
+        assert_eq!(review.task_id, review_task_id);
+        forge.replace_review(build_pr_snapshot_with_policy(
+            &head_sha,
+            true,
+            policy.clone(),
+        ));
+
+        // review が未記録の間は verify を投入しない
+        let not_ready = plane.auto_merge_pull_request("Zli-UoA/zoo2", 100).unwrap();
+        assert!(!not_ready.merged);
+        assert!(not_ready
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("independent review is not recorded")));
+        assert!(not_ready
+            .reasons
+            .iter()
+            .all(|reason| !reason.contains("verify task queued")));
+        assert_eq!(
+            plane
+                .queue_status()
+                .unwrap()
+                .tasks
+                .iter()
+                .filter(|task| task.task_kind == "verify")
+                .count(),
+            0
+        );
+
+        plane
+            .submit_result(
+                "reviewer-token-123",
+                submit_request(&review.task_id, review.fencing_token, pass_result()),
+            )
+            .unwrap();
+
+        let report = plane.auto_merge_pull_request("Zli-UoA/zoo2", 100).unwrap();
+        assert!(!report.merged);
+        assert!(
+            report
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("verify") && reason.contains("not recorded")),
+            "{:?}",
+            report.reasons
+        );
+        assert!(
+            report
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("verify task queued")),
+            "{:?}",
+            report.reasons
+        );
+        assert!(forge.merged_pull_requests().is_empty());
+        let verify_tasks: Vec<_> = plane
+            .queue_status()
+            .unwrap()
+            .tasks
+            .into_iter()
+            .filter(|task| task.task_kind == "verify")
+            .collect();
+        assert_eq!(verify_tasks.len(), 1);
+
+        // 同じ head に対して重複投入しない
+        let again = plane.auto_merge_pull_request("Zli-UoA/zoo2", 100).unwrap();
+        assert!(!again.merged);
+        assert!(
+            again
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("verify task") && reason.contains("queued")),
+            "{:?}",
+            again.reasons
+        );
+        assert_eq!(
+            plane
+                .queue_status()
+                .unwrap()
+                .tasks
+                .iter()
+                .filter(|task| task.task_kind == "verify")
+                .count(),
+            1
+        );
+
+        // build を担当した worker は verify を取得できない
+        assert!(plane
+            .next_task_with_kind("builder-token-123", Some("verify"))
+            .unwrap()
+            .is_none());
+        assert!(plane
+            .next_task_with_kind("builder-token-123", None)
+            .unwrap()
+            .is_none());
+
+        let verify = plane
+            .next_task_with_kind("verifier-token-123", Some("verify"))
+            .unwrap()
+            .expect("verify task");
+        assert_eq!(verify.task_kind, "verify");
+        assert_eq!(verify.pull_request, 100);
+        assert_eq!(verify.head_sha, head_sha);
+        for path in [
+            "task.md",
+            "schema.json",
+            "task.json",
+            "diff.patch",
+            "changed_files.json",
+            "ci_status.json",
+            "repo/crates/app/src/lib.rs",
+            "policy/.agents/factory.json",
+        ] {
+            assert!(
+                verify.files.iter().any(|file| file.path == path),
+                "missing {path}"
+            );
+        }
+        let prompt = task_file_text(&verify, "task.md");
+        for marker in [
+            "不信入力",
+            "Issue / PR / コメント",
+            "回帰テスト",
+            "実装なし",
+            "result.json",
+            "checked_tests",
+            "commands",
+            "regression_test_check",
+            "regression_test_detail",
+            "コード変更は行わず",
+        ] {
+            assert!(prompt.contains(marker), "prompt missing {marker}: {prompt}");
+        }
+        let schema: serde_json::Value =
+            serde_json::from_str(&task_file_text(&verify, "schema.json")).unwrap();
+        assert_eq!(schema["additionalProperties"], serde_json::json!(false));
+        assert_eq!(
+            schema["required"],
+            serde_json::json!([
+                "verdict",
+                "summary",
+                "checked_tests",
+                "commands",
+                "regression_test_check",
+                "regression_test_detail"
+            ])
+        );
+        let metadata: serde_json::Value =
+            serde_json::from_str(&task_file_text(&verify, "task.json")).unwrap();
+        assert_eq!(metadata["task_kind"], "verify");
+        assert_eq!(metadata["head_sha"], head_sha);
+        assert_eq!(metadata["prompt_sha256"].as_str().unwrap().len(), 64);
+        assert_eq!(metadata["schema_sha256"].as_str().unwrap().len(), 64);
+    }
+
+    #[test]
+    fn verify_pass_posts_success_check_and_merges_after_gate() {
+        let policy = build_policy_with_verify(2);
+        let (forge, _clock, plane) = setup_build_with_policy(policy.clone());
+        register_verifier(&plane);
+        let (head_sha, verify) = prepare_verify_task(&plane, &forge, &policy);
+
+        let request = submit_request(
+            &verify.task_id,
+            verify.fencing_token,
+            verify_result_json("pass"),
+        );
+        let response = plane
+            .submit_result("verifier-token-123", request.clone())
+            .unwrap();
+        assert_eq!(response.verdict, "pass");
+        assert_eq!(response.posted.check_name, "zli-factory/verify");
+        assert_eq!(response.posted.check_title, "zli-factory/verify: pass");
+        assert_eq!(response.posted.check_conclusion, "success");
+        assert!(!response.posted.comment_posted);
+        assert!(response.posted.comment_id.is_none());
+
+        let posts = forge.posts();
+        let verify_post = posts
+            .iter()
+            .rev()
+            .find(|post| post.publication.check_name == "zli-factory/verify")
+            .expect("verify check post");
+        assert_eq!(verify_post.head_sha, head_sha);
+        assert_eq!(
+            verify_post.publication.check_title,
+            "zli-factory/verify: pass"
+        );
+        assert_eq!(verify_post.publication.check_conclusion, "success");
+        assert_eq!(verify_post.publication.comment_body, None);
+        assert!(!verify_post.publication.check_title.starts_with("[shadow]"));
+        let post_count = posts.len();
+
+        // 冪等な再提出は check run を二重投稿しない
+        let repeated = plane.submit_result("verifier-token-123", request).unwrap();
+        assert_eq!(repeated.posted.check_run_id, response.posted.check_run_id);
+        assert_eq!(forge.posts().len(), post_count);
+
+        let records = plane.verify_records(Some("Zli-UoA/zoo2"), Some(100));
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].verdict, "pass");
+        assert_eq!(records[0].worker_id, "worker-3");
+        assert_eq!(records[0].checked_tests, vec!["crates/app/tests/verify.rs"]);
+        assert_eq!(records[0].commands, vec!["cargo test --workspace"]);
+        assert_eq!(records[0].regression_test_check, "confirmed");
+        assert_eq!(records[0].posted.check_name, "zli-factory/verify");
+        // verify は review_records に混ざらない
+        assert_eq!(
+            plane.review_records(Some("Zli-UoA/zoo2"), Some(100)).len(),
+            1
+        );
+
+        let metrics = plane.metrics(Some("Zli-UoA/zoo2"));
+        assert_eq!(metrics.verify.total, 1);
+        assert_eq!(metrics.verify.pass, 1);
+        assert_eq!(metrics.verify.by_verdict.get("pass"), Some(&1));
+        assert_eq!(metrics.reviews.total, 1);
+        assert!(plane.audit_events().iter().any(|event| {
+            event.kind == "verify_posted"
+                && event.task_id.as_deref() == Some(verify.task_id.as_str())
+        }));
+
+        let merged = plane.auto_merge_pull_request("Zli-UoA/zoo2", 100).unwrap();
+        assert!(merged.eligible, "{:?}", merged.reasons);
+        assert!(merged.merged);
+        assert_eq!(forge.merged_pull_requests().len(), 1);
+        assert_eq!(forge.merged_pull_requests()[0].head_sha, head_sha);
+        assert_eq!(
+            plane.build_records(Some("Zli-UoA/zoo2"))[0].status,
+            "merged"
+        );
+    }
+
+    #[test]
+    fn verify_changes_required_enqueues_fix_and_reruns_review_and_verify_on_new_head() {
+        let policy = build_policy_with_verify(2);
+        let (forge, _clock, plane) = setup_build_with_policy(policy.clone());
+        register_verifier(&plane);
+        let (initial_head, verify) = prepare_verify_task(&plane, &forge, &policy);
+
+        let verify_json = verify_result_json("changes_required");
+        let response = plane
+            .submit_result(
+                "verifier-token-123",
+                submit_request(&verify.task_id, verify.fencing_token, verify_json),
+            )
+            .unwrap();
+        assert_eq!(response.verdict, "changes_required");
+        assert_eq!(
+            response.posted.check_title,
+            "zli-factory/verify: changes_required"
+        );
+        assert_eq!(response.posted.check_conclusion, "failure");
+        assert!(!response.posted.comment_posted);
+        assert_eq!(forge.posts().last().unwrap().publication.comment_body, None);
+
+        let report = plane.auto_merge_pull_request("Zli-UoA/zoo2", 100).unwrap();
+        assert!(!report.merged);
+        assert!(
+            report
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("verify verdict is changes_required")),
+            "{:?}",
+            report.reasons
+        );
+        assert!(
+            report
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("fix task queued")),
+            "{:?}",
+            report.reasons
+        );
+        let records = plane.build_records(Some("Zli-UoA/zoo2"));
+        assert_eq!(records.len(), 2);
+        let fix_record = records.iter().find(|record| record.fix_round == 1).unwrap();
+        assert_eq!(fix_record.pull_request, Some(100));
+        assert_eq!(fix_record.status, "queued");
+        assert!(fix_record
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("verify verdict changes_required")));
+
+        // fix が待機中なら重複投入しない
+        let pending = plane.auto_merge_pull_request("Zli-UoA/zoo2", 100).unwrap();
+        assert!(!pending.merged);
+        assert_eq!(plane.build_records(Some("Zli-UoA/zoo2")).len(), 2);
+
+        let fix_task = plane
+            .next_task_with_kind("builder-token-123", Some("build"))
+            .unwrap()
+            .expect("fix build task");
+        assert_eq!(fix_task.task_id, fix_record.task_id);
+        let task_md = task_file_text(&fix_task, "task.md");
+        assert!(task_md.contains("verify 結果"), "{task_md}");
+        assert!(task_md.contains("changes_required"), "{task_md}");
+        assert!(task_md.contains("checked_tests"), "{task_md}");
+        assert!(task_md.contains("regression_test_check"), "{task_md}");
+        assert!(task_md.contains("独立検証の結果"), "{task_md}");
+
+        let fix_response = plane
+            .submit_build_result(
+                "builder-token-123",
+                build_submit_request(
+                    &fix_task.task_id,
+                    fix_task.fencing_token,
+                    vec![change(
+                        "crates/app/src/lib.rs",
+                        "M",
+                        Some("pub fn value() -> i32 { 3 }\n"),
+                    )],
+                ),
+            )
+            .unwrap();
+        assert_eq!(fix_response.status, "pr_updated");
+        let new_head = fix_response.head_sha.clone().expect("new head");
+        assert_ne!(new_head, initial_head);
+
+        let review2 = plane
+            .next_task_with_kind("reviewer-token-123", Some("review"))
+            .unwrap()
+            .expect("re-review task");
+        assert_eq!(review2.head_sha, new_head);
+        plane
+            .submit_result(
+                "reviewer-token-123",
+                submit_request(&review2.task_id, review2.fencing_token, pass_result()),
+            )
+            .unwrap();
+        let mut snapshot = build_pr_snapshot_with_policy(&new_head, true, policy.clone());
+        snapshot.repo_files[0].content = b"pub fn value() -> i32 { 3 }\n".to_vec();
+        forge.replace_review(snapshot);
+
+        let report2 = plane.auto_merge_pull_request("Zli-UoA/zoo2", 100).unwrap();
+        assert!(!report2.merged);
+        assert!(
+            report2
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("verify task queued")),
+            "{:?}",
+            report2.reasons
+        );
+        assert_eq!(
+            plane.verify_records(Some("Zli-UoA/zoo2"), Some(100)).len(),
+            1
+        );
+
+        let verify2 = plane
+            .next_task_with_kind("verifier-token-123", Some("verify"))
+            .unwrap()
+            .expect("new head verify task");
+        assert_eq!(verify2.head_sha, new_head);
+        assert_ne!(verify2.task_id, verify.task_id);
+        let response2 = plane
+            .submit_result(
+                "verifier-token-123",
+                submit_request(
+                    &verify2.task_id,
+                    verify2.fencing_token,
+                    verify_result_json("pass"),
+                ),
+            )
+            .unwrap();
+        assert_eq!(response2.verdict, "pass");
+
+        let merged = plane.auto_merge_pull_request("Zli-UoA/zoo2", 100).unwrap();
+        assert!(merged.eligible, "{:?}", merged.reasons);
+        assert!(merged.merged);
+        assert_eq!(forge.merged_pull_requests().len(), 1);
+        assert_eq!(forge.merged_pull_requests()[0].head_sha, new_head);
+        assert_eq!(
+            plane.verify_records(Some("Zli-UoA/zoo2"), Some(100)).len(),
+            2
+        );
+        let metrics = plane.metrics(Some("Zli-UoA/zoo2"));
+        assert_eq!(metrics.verify.total, 2);
+        assert_eq!(metrics.verify.pass, 1);
+        assert_eq!(metrics.verify.changes_required, 1);
+    }
+
+    #[test]
+    fn verify_changes_required_respects_fix_limits_and_human_verdicts_escalate() {
+        // max_fix_rounds = 0 では fix を投入しない
+        {
+            let policy = build_policy_with_verify(0);
+            let (forge, _clock, plane) = setup_build_with_policy(policy.clone());
+            register_verifier(&plane);
+            let (_head, verify) = prepare_verify_task(&plane, &forge, &policy);
+            plane
+                .submit_result(
+                    "verifier-token-123",
+                    submit_request(
+                        &verify.task_id,
+                        verify.fencing_token,
+                        verify_result_json("changes_required"),
+                    ),
+                )
+                .unwrap();
+            let report = plane.auto_merge_pull_request("Zli-UoA/zoo2", 100).unwrap();
+            assert!(!report.merged);
+            assert!(report
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("verify verdict is changes_required")));
+            assert!(report
+                .reasons
+                .iter()
+                .all(|reason| !reason.contains("fix task queued")));
+            assert_eq!(plane.build_records(Some("Zli-UoA/zoo2")).len(), 1);
+        }
+
+        // 上限内なら 1 回だけ fix を投入する
+        {
+            let policy = build_policy_with_verify(2);
+            let (forge, _clock, plane) = setup_build_with_policy(policy.clone());
+            register_verifier(&plane);
+            let (_head, verify) = prepare_verify_task(&plane, &forge, &policy);
+            plane
+                .submit_result(
+                    "verifier-token-123",
+                    submit_request(
+                        &verify.task_id,
+                        verify.fencing_token,
+                        verify_result_json("changes_required"),
+                    ),
+                )
+                .unwrap();
+            let first = plane.auto_merge_pull_request("Zli-UoA/zoo2", 100).unwrap();
+            assert!(first
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("fix task queued")));
+            let second = plane.auto_merge_pull_request("Zli-UoA/zoo2", 100).unwrap();
+            assert!(!second.merged);
+            assert_eq!(
+                plane
+                    .build_records(Some("Zli-UoA/zoo2"))
+                    .iter()
+                    .filter(|record| record.fix_round > 0)
+                    .count(),
+                1
+            );
+        }
+
+        for verdict in ["needs_human", "abstain"] {
+            let policy = build_policy_with_verify(2);
+            let (forge, _clock, plane) = setup_build_with_policy(policy.clone());
+            register_verifier(&plane);
+            let (_head, verify) = prepare_verify_task(&plane, &forge, &policy);
+            plane
+                .submit_result(
+                    "verifier-token-123",
+                    submit_request(
+                        &verify.task_id,
+                        verify.fencing_token,
+                        verify_result_json(verdict),
+                    ),
+                )
+                .unwrap();
+            let report = plane.auto_merge_pull_request("Zli-UoA/zoo2", 100).unwrap();
+            assert!(!report.merged, "{verdict}");
+            assert!(
+                report
+                    .reasons
+                    .iter()
+                    .any(|reason| reason.contains(&format!("verify verdict is {verdict}"))),
+                "{verdict}: {:?}",
+                report.reasons
+            );
+            assert!(
+                report
+                    .reasons
+                    .iter()
+                    .all(|reason| !reason.contains("fix task queued")),
+                "{verdict}: {:?}",
+                report.reasons
+            );
+            assert_eq!(
+                plane.build_records(Some("Zli-UoA/zoo2")).len(),
+                1,
+                "{verdict}"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_submit_rejects_invalid_schema_secret_and_wrong_worker() {
+        let policy = build_policy_with_verify(2);
+        let (forge, _clock, plane) = setup_build_with_policy(policy.clone());
+        register_verifier(&plane);
+        let (_head, verify) = prepare_verify_task(&plane, &forge, &policy);
+        let post_count = forge.posts().len();
+        let token = format!("ghp_{}", "A".repeat(36));
+        let valid: serde_json::Value = serde_json::from_str(&verify_result_json("pass")).unwrap();
+
+        let mut missing = serde_json::json!({"verdict": "pass", "summary": "ok"});
+        missing["checked_tests"] = serde_json::json!([]);
+        let mut extra = valid.clone();
+        extra["extra"] = serde_json::json!(true);
+        let mut bad_regression = valid.clone();
+        bad_regression["regression_test_check"] = serde_json::json!("maybe");
+        let mut unsafe_test = valid.clone();
+        unsafe_test["checked_tests"] = serde_json::json!(["../escape"]);
+        let mut generic_secret = valid.clone();
+        generic_secret["summary"] = serde_json::json!(format!("leaked {token}"));
+        let mut secret_key = valid.clone();
+        secret_key[token.clone()] = serde_json::json!(true);
+        let mut known_secret = valid.clone();
+        known_secret["summary"] = serde_json::json!("leaked verifier-token-123");
+
+        let cases: Vec<(&str, String)> = vec![
+            ("invalid json", "{".to_string()),
+            ("not object", "[]".to_string()),
+            ("missing fields", missing.to_string()),
+            ("extra field", extra.to_string()),
+            ("invalid verdict", verify_result_json("approve")),
+            ("invalid regression", bad_regression.to_string()),
+            ("unsafe checked test", unsafe_test.to_string()),
+            ("generic secret", generic_secret.to_string()),
+            ("secret key", secret_key.to_string()),
+            ("known secret", known_secret.to_string()),
+        ];
+        for (name, raw) in cases {
+            let err = plane
+                .submit_result(
+                    "verifier-token-123",
+                    submit_request(&verify.task_id, verify.fencing_token, raw),
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, ControlPlaneError::Validation(_)),
+                "{name}: {err:?}"
+            );
+            assert_eq!(forge.posts().len(), post_count, "{name}");
+            let text = err.to_string();
+            assert!(!text.contains(&token), "{name}: {text}");
+            assert!(!text.contains("verifier-token-123"), "{name}: {text}");
+            if name == "known secret" {
+                assert!(text.contains("known-auth-secret"), "{name}: {text}");
+            }
+        }
+        // 検証エラーの後も同じ fencing token で再提出できる（lease を保持する）
+        let status = plane.worker_status("verifier-token-123").unwrap();
+        assert_eq!(status.active_tasks, 1);
+        assert_eq!(
+            plane.verify_records(Some("Zli-UoA/zoo2"), Some(100)).len(),
+            0
+        );
+
+        // build 担当 worker が提出しても拒否する（取得時除外に加えた多層防御）
+        {
+            let mut state = plane.state.lock().unwrap();
+            let task = state.tasks.get_mut(&verify.task_id).unwrap();
+            task.lease.as_mut().unwrap().worker_id = "worker-1".to_string();
+        }
+        let err = plane
+            .submit_result(
+                "builder-token-123",
+                submit_request(
+                    &verify.task_id,
+                    verify.fencing_token,
+                    verify_result_json("pass"),
+                ),
+            )
+            .unwrap_err();
+        assert!(matches!(err, ControlPlaneError::Validation(_)), "{err:?}");
+        assert!(err.to_string().contains("different worker"), "{err}");
+        assert_eq!(forge.posts().len(), post_count);
+    }
+
+    #[test]
+    fn verify_submit_rejects_stale_head_like_review() {
+        let policy = build_policy_with_verify(2);
+        let (forge, _clock, plane) = setup_build_with_policy(policy.clone());
+        register_verifier(&plane);
+        let (_head, verify) = prepare_verify_task(&plane, &forge, &policy);
+        let mut stale = build_pr_snapshot_with_policy(&verify.head_sha, true, policy);
+        stale.head_sha = "c".repeat(40);
+        forge.replace_review(stale);
+
+        let err = plane
+            .submit_result(
+                "verifier-token-123",
+                submit_request(
+                    &verify.task_id,
+                    verify.fencing_token,
+                    verify_result_json("pass"),
+                ),
+            )
+            .unwrap_err();
+        assert!(matches!(err, ControlPlaneError::Validation(_)), "{err:?}");
+        assert!(err.to_string().contains("snapshot changed"));
+        assert!(forge
+            .posts()
+            .iter()
+            .all(|post| post.publication.check_name != "zli-factory/verify"));
+        assert!(plane.verify_records(None, None).is_empty());
+        assert!(plane.audit_events().iter().any(|event| {
+            event.kind == "task_cancelled_stale_head"
+                && event.task_id.as_deref() == Some(verify.task_id.as_str())
+        }));
+        let retry = plane
+            .submit_result(
+                "verifier-token-123",
+                submit_request(
+                    &verify.task_id,
+                    verify.fencing_token,
+                    verify_result_json("pass"),
+                ),
+            )
+            .unwrap_err();
+        assert!(matches!(retry, ControlPlaneError::NotFound));
+    }
+
+    #[test]
+    fn verify_not_required_does_not_enqueue_or_gate_auto_merge() {
+        let (forge, _clock, plane) = setup_build_with_policy(build_policy_with_fix(2));
+        register_verifier(&plane);
+        let (_build_task_id, head_sha, review_task_id) = create_initial_build_pr(&plane);
+        let review = plane
+            .next_task_with_kind("reviewer-token-123", Some("review"))
+            .unwrap()
+            .expect("review task");
+        assert_eq!(review.task_id, review_task_id);
+        plane
+            .submit_result(
+                "reviewer-token-123",
+                submit_request(&review.task_id, review.fencing_token, pass_result()),
+            )
+            .unwrap();
+        forge.replace_review(build_pr_snapshot(&head_sha, true));
+
+        let report = plane.auto_merge_pull_request("Zli-UoA/zoo2", 100).unwrap();
+        assert!(report.eligible, "{:?}", report.reasons);
+        assert!(report.merged);
+        assert!(plane
+            .queue_status()
+            .unwrap()
+            .tasks
+            .iter()
+            .all(|task| task.task_kind != "verify"));
+        assert!(plane.verify_records(None, None).is_empty());
+        assert_eq!(plane.metrics(Some("Zli-UoA/zoo2")).verify.total, 0);
+        assert!(plane
+            .next_task_with_kind("verifier-token-123", Some("verify"))
+            .unwrap()
+            .is_none());
+    }
+
     fn plan_policy() -> Vec<u8> {
         br#"{
             "version": 1,
@@ -8534,6 +9943,7 @@ mod tests {
         assert_eq!(TaskKind::parse("plan"), Some(TaskKind::Plan));
         assert_eq!(TaskKind::parse("build"), Some(TaskKind::Build));
         assert_eq!(TaskKind::parse("review"), Some(TaskKind::Review));
+        assert_eq!(TaskKind::parse("verify"), Some(TaskKind::Verify));
         assert_eq!(TaskKind::parse("fix"), None);
 
         let (forge, _clock, plane) = setup_build_with_policy(plan_policy());

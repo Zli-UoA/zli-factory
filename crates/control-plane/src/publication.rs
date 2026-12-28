@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 use zli_factory_core::{Finding, ReviewResult, Verdict};
+use zli_factory_worker::VerifyResult;
 
 pub const REVIEW_CHECK_NAME: &str = "zli-factory/review";
+pub const VERIFY_CHECK_NAME: &str = "zli-factory/verify";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewPublication {
@@ -76,10 +78,50 @@ pub fn build_publication(result: &ReviewResult, shadow: bool) -> ReviewPublicati
     }
 }
 
+/// verify 結果を check run の投稿内容にする。
+///
+/// review の shadow 運用と異なり、verify は verdict をそのまま conclusion に反映し、
+/// PR コメントは投稿しない。
+pub fn build_verify_publication(result: &VerifyResult) -> ReviewPublication {
+    let check_title = format!("{VERIFY_CHECK_NAME}: {}", result.verdict.as_str());
+    let check_conclusion = match result.verdict {
+        Verdict::Pass => "success",
+        Verdict::ChangesRequired => "failure",
+        Verdict::NeedsHuman | Verdict::Abstain => "neutral",
+    };
+    let mut body = String::new();
+    body.push_str(result.summary.trim());
+    if !result.checked_tests.is_empty() {
+        body.push_str("\n\n### Checked tests\n");
+        for test in &result.checked_tests {
+            body.push_str(&format!("- `{test}`\n"));
+        }
+    }
+    if !result.commands.is_empty() {
+        body.push_str("\n### Commands\n");
+        for command in &result.commands {
+            body.push_str(&format!("- `{command}`\n"));
+        }
+    }
+    body.push_str(&format!(
+        "\n### Regression test check\n- {}: {}",
+        result.regression_test_check.as_str(),
+        result.regression_test_detail.trim()
+    ));
+    ReviewPublication {
+        check_name: VERIFY_CHECK_NAME.to_string(),
+        check_title,
+        check_conclusion: check_conclusion.to_string(),
+        body,
+        comment_body: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use zli_factory_core::{ReviewResult, Severity, Verdict};
+    use zli_factory_worker::{RegressionTestCheck, VerifyResult};
 
     fn finding(severity: Severity, summary: &str) -> Finding {
         Finding {
@@ -143,5 +185,36 @@ mod tests {
             build_publication(&result, false).check_conclusion,
             "failure"
         );
+    }
+
+    fn verify_result(verdict: Verdict) -> VerifyResult {
+        VerifyResult {
+            verdict,
+            summary: "検証しました".to_string(),
+            checked_tests: vec!["crates/core/tests/review.rs".to_string()],
+            commands: vec!["cargo test --workspace".to_string()],
+            regression_test_check: RegressionTestCheck::Confirmed,
+            regression_test_detail: "実装なしで失敗を確認".to_string(),
+        }
+    }
+
+    #[test]
+    fn verify_publication_maps_verdict_and_never_comments() {
+        for (verdict, conclusion) in [
+            (Verdict::Pass, "success"),
+            (Verdict::ChangesRequired, "failure"),
+            (Verdict::NeedsHuman, "neutral"),
+            (Verdict::Abstain, "neutral"),
+        ] {
+            let publication = build_verify_publication(&verify_result(verdict));
+            assert_eq!(publication.check_name, "zli-factory/verify");
+            assert_eq!(
+                publication.check_title,
+                format!("zli-factory/verify: {}", verdict.as_str())
+            );
+            assert_eq!(publication.check_conclusion, conclusion);
+            assert_eq!(publication.comment_body, None);
+            assert!(!publication.check_title.starts_with("[shadow]"));
+        }
     }
 }

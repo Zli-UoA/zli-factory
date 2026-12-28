@@ -4,6 +4,7 @@ use zli_factory_worker::BuildResult;
 
 pub(crate) const MAX_BUILD_FILE_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const REVIEW_CHECK_NAME: &str = "zli-factory/review";
+pub(crate) const VERIFY_CHECK_NAME: &str = "zli-factory/verify";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CandidateFile {
@@ -15,6 +16,12 @@ pub(crate) struct CandidateFile {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ReviewEvidence<'a> {
+    pub worker_id: &'a str,
+    pub verdict: &'a str,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct VerifyEvidence<'a> {
     pub worker_id: &'a str,
     pub verdict: &'a str,
 }
@@ -149,6 +156,7 @@ pub(crate) fn evaluate_auto_merge(
     approved: bool,
     builder_worker_id: &str,
     review: Option<ReviewEvidence<'_>>,
+    verify: Option<VerifyEvidence<'_>>,
     snapshot: &ForgeReview,
 ) -> Vec<String> {
     let mut reasons = Vec::new();
@@ -238,6 +246,9 @@ pub(crate) fn evaluate_auto_merge(
         if required == REVIEW_CHECK_NAME {
             continue;
         }
+        if required == VERIFY_CHECK_NAME && config.checks.verify.required {
+            continue;
+        }
         if !check_success(required) {
             reasons.push(format!("required check is not successful: {required}"));
         }
@@ -251,6 +262,20 @@ pub(crate) fn evaluate_auto_merge(
             }
             if evidence.verdict != "pass" {
                 reasons.push(format!("review verdict is {}", evidence.verdict));
+            }
+        }
+    }
+    if config.checks.verify.required {
+        match verify {
+            None => reasons.push("independent verify is not recorded".to_string()),
+            Some(evidence) => {
+                if evidence.worker_id == builder_worker_id {
+                    reasons
+                        .push("verify worker must be a different worker from builder".to_string());
+                }
+                if evidence.verdict != "pass" {
+                    reasons.push(format!("verify verdict is {}", evidence.verdict));
+                }
             }
         }
     }
@@ -460,14 +485,15 @@ mod tests {
             worker_id: "reviewer",
             verdict: "pass",
         };
-        let ok = evaluate_auto_merge(&cfg, "code", true, "builder", Some(evidence), &snap);
+        let ok = evaluate_auto_merge(&cfg, "code", true, "builder", Some(evidence), None, &snap);
         assert!(ok.is_empty(), "{ok:?}");
 
         let same_owner = ReviewEvidence {
             worker_id: "builder",
             verdict: "pass",
         };
-        let reasons = evaluate_auto_merge(&cfg, "code", true, "builder", Some(same_owner), &snap);
+        let reasons =
+            evaluate_auto_merge(&cfg, "code", true, "builder", Some(same_owner), None, &snap);
         assert!(reasons
             .iter()
             .any(|reason| reason.contains("different worker")));
@@ -476,13 +502,21 @@ mod tests {
             worker_id: "reviewer",
             verdict: "changes_required",
         };
-        let reasons =
-            evaluate_auto_merge(&cfg, "code", true, "builder", Some(failed_review), &snap);
+        let reasons = evaluate_auto_merge(
+            &cfg,
+            "code",
+            true,
+            "builder",
+            Some(failed_review),
+            None,
+            &snap,
+        );
         assert!(reasons
             .iter()
             .any(|reason| reason.contains("changes_required")));
 
-        let unapproved = evaluate_auto_merge(&cfg, "code", false, "builder", Some(evidence), &snap);
+        let unapproved =
+            evaluate_auto_merge(&cfg, "code", false, "builder", Some(evidence), None, &snap);
         assert!(unapproved
             .iter()
             .any(|reason| reason.contains("not approved")));
@@ -498,6 +532,7 @@ mod tests {
                 worker_id: "reviewer",
                 verdict: "pass",
             }),
+            None,
             &failed_check,
         );
         assert!(reasons.iter().any(|reason| reason.contains("ci")));
@@ -517,6 +552,7 @@ mod tests {
                 worker_id: "reviewer",
                 verdict: "pass",
             }),
+            None,
             &protected,
         );
         assert!(reasons
@@ -534,8 +570,99 @@ mod tests {
                 worker_id: "reviewer",
                 verdict: "pass",
             }),
+            None,
             &snap,
         );
         assert!(reasons.iter().any(|reason| reason.contains("disabled")));
+    }
+
+    #[test]
+    fn auto_merge_gate_requires_verify_only_when_policy_requires_it() {
+        let cfg = FactoryConfig::from_slice(
+            br#"{
+                "version": 1,
+                "agents": {"review": true, "build": true},
+                "auto_merge": {
+                    "enabled": true,
+                    "allow_paths": ["crates/**"],
+                    "allowed_task_types": ["code"],
+                    "required_checks": ["ci", "zli-factory/verify"]
+                },
+                "checks": {"verify": {"required": true}}
+            }"#,
+        )
+        .unwrap();
+        let snap = snapshot();
+        let review = ReviewEvidence {
+            worker_id: "reviewer",
+            verdict: "pass",
+        };
+
+        let missing = evaluate_auto_merge(&cfg, "code", true, "builder", Some(review), None, &snap);
+        assert!(missing
+            .iter()
+            .any(|reason| reason.contains("verify") && reason.contains("not recorded")));
+
+        let same_worker = VerifyEvidence {
+            worker_id: "builder",
+            verdict: "pass",
+        };
+        let reasons = evaluate_auto_merge(
+            &cfg,
+            "code",
+            true,
+            "builder",
+            Some(review),
+            Some(same_worker),
+            &snap,
+        );
+        assert!(reasons
+            .iter()
+            .any(|reason| reason.contains("verify") && reason.contains("different worker")));
+
+        let changes = VerifyEvidence {
+            worker_id: "verifier",
+            verdict: "changes_required",
+        };
+        let reasons = evaluate_auto_merge(
+            &cfg,
+            "code",
+            true,
+            "builder",
+            Some(review),
+            Some(changes),
+            &snap,
+        );
+        assert!(reasons
+            .iter()
+            .any(|reason| reason.contains("verify verdict is changes_required")));
+
+        let pass = VerifyEvidence {
+            worker_id: "verifier",
+            verdict: "pass",
+        };
+        let ok = evaluate_auto_merge(
+            &cfg,
+            "code",
+            true,
+            "builder",
+            Some(review),
+            Some(pass),
+            &snap,
+        );
+        assert!(ok.is_empty(), "{ok:?}");
+
+        // required=false なら verify が未記録でも理由にならない
+        let not_required = config();
+        let reasons = evaluate_auto_merge(
+            &not_required,
+            "code",
+            true,
+            "builder",
+            Some(review),
+            None,
+            &snap,
+        );
+        assert!(reasons.is_empty(), "{reasons:?}");
     }
 }
