@@ -86,6 +86,7 @@ struct FakeState {
     fail_update_pr: bool,
     fail_merge: bool,
     fail_merge_pull_request: Option<u64>,
+    merge_conflict_pull_request: Option<u64>,
     created_pull_requests: Vec<FakeCreatedPullRequest>,
     updated_pull_requests: Vec<FakeUpdatedPullRequest>,
     merged_pull_requests: Vec<FakeMergedPullRequest>,
@@ -245,6 +246,11 @@ impl FakeForge {
 
     pub fn set_fail_merge_pull_request(&self, pull_request: Option<u64>) {
         self.state.lock().unwrap().fail_merge_pull_request = pull_request;
+    }
+
+    /// 指定した PR のマージをコンフリクトエラーで失敗させる。
+    pub fn set_merge_conflict_pull_request(&self, pull_request: Option<u64>) {
+        self.state.lock().unwrap().merge_conflict_pull_request = pull_request;
     }
 
     pub fn created_pull_requests(&self) -> Vec<FakeCreatedPullRequest> {
@@ -710,6 +716,19 @@ impl Forge for FakeForge {
                 "PR の head SHA が parent_sha と一致しません".to_string(),
             ));
         }
+        let tree_base = if let Some(tree_base_sha) = request.tree_base_sha.as_deref() {
+            let base = state
+                .build_bases
+                .values()
+                .find(|base| base.repo == request.repo && base.base_sha == tree_base_sha)
+                .cloned()
+                .ok_or_else(|| {
+                    ForgeError(format!("tree base が見つかりません: {tree_base_sha}"))
+                })?;
+            Some(base)
+        } else {
+            None
+        };
         let created_info = state
             .created_pull_requests
             .iter()
@@ -742,6 +761,12 @@ impl Forge for FakeForge {
         state.next_update_number += 1;
         let head_sha = format!("{:040x}", 700_000 + state.next_update_number);
         let review = state.reviews.get_mut(&key).unwrap();
+        if let Some(base) = tree_base {
+            review.base_sha = base.base_sha.clone();
+            review.repo_files = base.repo_files;
+            review.policy_files = base.policy_files;
+            review.changed_files.clear();
+        }
         apply_changes_to_changed_files(&mut review.changed_files, &request.changes);
         apply_changes_to_files(&mut review.repo_files, &request.changes, true);
         apply_changes_to_files(&mut review.policy_files, &request.changes, false);
@@ -773,6 +798,11 @@ impl Forge for FakeForge {
         head_sha: &str,
     ) -> Result<MergeOutcome, ForgeError> {
         let mut state = self.state.lock().unwrap();
+        if state.merge_conflict_pull_request == Some(pull_request) {
+            return Err(ForgeError(
+                "PR が base ブランチとコンフリクトしているためマージできません".to_string(),
+            ));
+        }
         if state.fail_merge || state.fail_merge_pull_request == Some(pull_request) {
             return Err(ForgeError("fake merge failure".to_string()));
         }
