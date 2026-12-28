@@ -1,7 +1,11 @@
 use crate::clock::{Clock, SystemClock};
 use crate::error::ControlPlaneError;
-use crate::forge::{Forge, ForgeFileChange, NewPullRequest, NewSweepIssue, SweepIssue};
-use crate::gate::{evaluate_auto_merge, validate_candidate, CandidateFile, ReviewEvidence};
+use crate::forge::{
+    Forge, ForgeFileChange, NewPullRequest, NewSweepIssue, SweepIssue, UpdatePullRequest,
+};
+use crate::gate::{
+    evaluate_auto_merge, validate_candidate, CandidateFile, ReviewEvidence, REVIEW_CHECK_NAME,
+};
 use crate::publication::build_publication;
 use crate::store::Persistence;
 use crate::sweep::{body_has_marker, detect_problems};
@@ -157,6 +161,10 @@ pub struct BuildRecord {
     pub harness: Option<String>,
     pub harness_version: Option<String>,
     pub model: Option<String>,
+    pub fix_round: u32,
+    pub parent_head_sha: Option<String>,
+    pub source_build_task_id: Option<String>,
+    pub fix_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -255,6 +263,21 @@ struct BuildInfo {
     approved: bool,
     #[serde(default)]
     outcome: Option<BuildOutcome>,
+    /// fix タスクの対象 PR。初回 build は None。
+    #[serde(default)]
+    pull_request: Option<u64>,
+    /// fix タスクが親とする現在の PR head SHA。
+    #[serde(default)]
+    parent_head_sha: Option<String>,
+    /// 0 は初回 build、1 以上は fix round。
+    #[serde(default)]
+    fix_round: u32,
+    /// fix タスクを投入した元の build タスク ID。
+    #[serde(default)]
+    source_build_task_id: Option<String>,
+    /// fix タスクを投入した理由。
+    #[serde(default)]
+    fix_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -820,6 +843,11 @@ impl ControlPlane {
                 task_type: task_type.to_string(),
                 approved: true,
                 outcome: None,
+                pull_request: None,
+                parent_head_sha: None,
+                fix_round: 0,
+                source_build_task_id: None,
+                fix_reason: None,
             }),
             files,
             state: TaskState::Queued,
@@ -1149,7 +1177,7 @@ impl ControlPlane {
         validate_agent_field("model", request.model.as_deref())?;
 
         let now = self.now();
-        let (worker_id, repo, base_sha, task_id, build, config) = {
+        let (worker_id, repo, base_sha, task_id, build, config, base_contents) = {
             let mut state = self.state.lock().unwrap();
             let worker_id = Self::auth_locked(&state, token)?;
             let task = state
@@ -1200,6 +1228,17 @@ impl ControlPlane {
                 .map(|file| file.content.as_slice());
             let config = validate_build_config(raw_config)
                 .map_err(|err| ControlPlaneError::Validation(err.to_string()))?;
+            let base_contents: HashMap<String, Vec<u8>> = request
+                .changes
+                .iter()
+                .filter_map(|change| {
+                    let base_path = format!("repo/{}", change.path);
+                    task.files
+                        .iter()
+                        .find(|file| file.path == base_path)
+                        .map(|file| (change.path.clone(), file.content.clone()))
+                })
+                .collect();
             (
                 worker_id,
                 task.repo.clone(),
@@ -1207,6 +1246,7 @@ impl ControlPlane {
                 task.id.clone(),
                 build,
                 config,
+                base_contents,
             )
         };
 
@@ -1231,6 +1271,7 @@ impl ControlPlane {
             candidates.push(CandidateFile {
                 path: change.path.clone(),
                 status: change.status.clone(),
+                base_content: base_contents.get(&change.path).cloned(),
                 content,
             });
         }
@@ -1285,21 +1326,41 @@ impl ControlPlane {
             if lease.expires_at <= now {
                 return Err(ControlPlaneError::LeaseExpired);
             }
-            let created = self
-                .forge
-                .create_draft_pull_request(&NewPullRequest {
-                    repo: repo.clone(),
-                    base_sha: base_sha.clone(),
-                    base_branch: build.base_branch.clone(),
-                    branch: build.branch.clone(),
-                    changes: forge_changes,
-                    title,
-                    body: pr_body,
-                    commit_message,
-                })
-                .map_err(|err| ControlPlaneError::Forge(err.to_string()))?;
+            let is_fix = build.fix_round > 0;
+            let created = if is_fix {
+                let pull_request = build.pull_request.ok_or_else(|| {
+                    ControlPlaneError::Internal("fix task is missing pull_request".to_string())
+                })?;
+                let parent_sha = build.parent_head_sha.clone().ok_or_else(|| {
+                    ControlPlaneError::Internal("fix task is missing parent_head_sha".to_string())
+                })?;
+                self.forge
+                    .update_draft_pull_request(&UpdatePullRequest {
+                        repo: repo.clone(),
+                        pull_request,
+                        parent_sha,
+                        branch: build.branch.clone(),
+                        changes: forge_changes,
+                        commit_message,
+                    })
+                    .map_err(|err| ControlPlaneError::Forge(err.to_string()))?
+            } else {
+                self.forge
+                    .create_draft_pull_request(&NewPullRequest {
+                        repo: repo.clone(),
+                        base_sha: base_sha.clone(),
+                        base_branch: build.base_branch.clone(),
+                        branch: build.branch.clone(),
+                        changes: forge_changes,
+                        title,
+                        body: pr_body,
+                        commit_message,
+                    })
+                    .map_err(|err| ControlPlaneError::Forge(err.to_string()))?
+            };
+            let status = if is_fix { "pr_updated" } else { "pr_created" };
             let outcome = BuildOutcome {
-                status: "pr_created".to_string(),
+                status: status.to_string(),
                 pull_request: Some(created.number),
                 pr_node_id: Some(created.node_id.clone()),
                 head_sha: Some(created.head_sha.clone()),
@@ -1323,7 +1384,11 @@ impl ControlPlane {
             }
             state.audit.push(AuditEvent {
                 at: now,
-                kind: "build_pr_created".to_string(),
+                kind: if is_fix {
+                    "build_pr_updated".to_string()
+                } else {
+                    "build_pr_created".to_string()
+                },
                 worker_id: Some(worker_id.clone()),
                 task_id: Some(request.task_id.clone()),
             });
@@ -1374,29 +1439,62 @@ impl ControlPlane {
         }
         let (task_id, build, outcome) = {
             let state = self.state.lock().unwrap();
-            let task = state
+            let mut candidates: Vec<&TaskRecord> = state
                 .tasks
                 .values()
-                .find(|task| {
-                    task.task_kind == TaskKind::Build
-                        && task.repo == repo
-                        && task
-                            .build
-                            .as_ref()
-                            .and_then(|build| build.outcome.as_ref())
-                            .and_then(|outcome| outcome.pull_request)
-                            == Some(pull_request)
+                .filter(|task| {
+                    if task.task_kind != TaskKind::Build || task.repo != repo {
+                        return false;
+                    }
+                    let Some(build) = task.build.as_ref() else {
+                        return false;
+                    };
+                    let target_pr = build
+                        .outcome
+                        .as_ref()
+                        .and_then(|outcome| outcome.pull_request)
+                        .or(build.pull_request);
+                    target_pr == Some(pull_request)
                 })
+                .collect();
+            candidates.sort_by(|left, right| {
+                let left_round = left
+                    .build
+                    .as_ref()
+                    .map(|build| build.fix_round)
+                    .unwrap_or(0);
+                let right_round = right
+                    .build
+                    .as_ref()
+                    .map(|build| build.fix_round)
+                    .unwrap_or(0);
+                (left_round, left.id.as_str()).cmp(&(right_round, right.id.as_str()))
+            });
+            let task = candidates
+                .last()
+                .copied()
                 .ok_or(ControlPlaneError::NotFound)?;
             let build = task
                 .build
                 .clone()
                 .ok_or_else(|| ControlPlaneError::Internal("build info missing".to_string()))?;
-            let outcome = build
-                .outcome
-                .clone()
-                .ok_or_else(|| ControlPlaneError::Internal("build outcome missing".to_string()))?;
+            let outcome = build.outcome.clone();
             (task.id.clone(), build, outcome)
+        };
+        let Some(outcome) = outcome else {
+            let reason = if build.fix_round > 0 {
+                format!("fix task is pending: {task_id}")
+            } else {
+                format!("build task is pending: {task_id}")
+            };
+            return Ok(AutoMergeReport {
+                repo: repo.to_string(),
+                pull_request,
+                eligible: false,
+                merged: false,
+                reasons: vec![reason],
+                merge_sha: None,
+            });
         };
         if outcome.status == "merged" {
             return Ok(AutoMergeReport {
@@ -1439,7 +1537,7 @@ impl ControlPlane {
         };
         let review_evidence = {
             let state = self.state.lock().unwrap();
-            let mut reviews: Vec<(String, String, String)> = state
+            let mut reviews: Vec<(String, String, String, String)> = state
                 .tasks
                 .values()
                 .filter_map(|task| {
@@ -1455,18 +1553,26 @@ impl ControlPlane {
                         task.id.clone(),
                         posted.worker_id.clone(),
                         posted.response.verdict.clone(),
+                        posted.result_json.clone(),
                     ))
                 })
                 .collect();
             reviews.sort_by(|a, b| a.0.cmp(&b.0));
             reviews
                 .last()
-                .map(|(_, worker_id, verdict)| (worker_id.clone(), verdict.clone()))
+                .map(|(task_id, worker_id, verdict, result_json)| {
+                    (
+                        task_id.clone(),
+                        worker_id.clone(),
+                        verdict.clone(),
+                        result_json.clone(),
+                    )
+                })
         };
         if let Some(config) = &config {
             let evidence = review_evidence
                 .as_ref()
-                .map(|(worker_id, verdict)| ReviewEvidence { worker_id, verdict });
+                .map(|(_, worker_id, verdict, _)| ReviewEvidence { worker_id, verdict });
             reasons.extend(evaluate_auto_merge(
                 config,
                 &build.task_type,
@@ -1480,6 +1586,143 @@ impl ControlPlane {
         if !reasons.is_empty() {
             reasons.sort();
             reasons.dedup();
+            let mut fix_task_id: Option<String> = None;
+            let mut fix_enqueue_error: Option<String> = None;
+            if let Some(config) = &config {
+                let changes_required = review_evidence
+                    .as_ref()
+                    .is_some_and(|(_, _, verdict, _)| verdict == "changes_required");
+                let failed_checks = required_failed_checks(config, &snapshot);
+                let has_trigger = changes_required || !failed_checks.is_empty();
+                let review_allows_fix =
+                    review_evidence.as_ref().is_some_and(|(_, _, verdict, _)| {
+                        verdict != "needs_human" && verdict != "abstain"
+                    });
+                let blocked = !review_allows_fix
+                    || reasons.iter().any(|reason| is_fix_blocking_reason(reason));
+                if has_trigger && !blocked {
+                    let next_round = build.fix_round.saturating_add(1);
+                    if u64::from(next_round) <= config.limits.max_fix_rounds {
+                        let active_fix = {
+                            let state = self.state.lock().unwrap();
+                            has_active_fix_task(&state, repo, pull_request)
+                        };
+                        if !active_fix {
+                            let mut trigger_parts = Vec::new();
+                            if changes_required {
+                                trigger_parts.push("review verdict changes_required".to_string());
+                            }
+                            for check in &failed_checks {
+                                trigger_parts.push(format!(
+                                    "required check failed: {} (status={}, conclusion={})",
+                                    check.name,
+                                    check.status,
+                                    check.conclusion.as_deref().unwrap_or("unknown")
+                                ));
+                            }
+                            let trigger_reason = trigger_parts.join("; ");
+                            let review_result = review_evidence.as_ref().and_then(
+                                |(_, _, verdict, result_json)| {
+                                    (verdict == "changes_required")
+                                        .then_some((verdict.as_str(), result_json.as_str()))
+                                },
+                            );
+                            let fix_body = build_fix_task_body(
+                                &build,
+                                next_round,
+                                pull_request,
+                                &snapshot.head_sha,
+                                &trigger_reason,
+                                review_result,
+                                &failed_checks,
+                            );
+                            let spec = BuildTaskSpec {
+                                repo: repo.to_string(),
+                                base_sha: snapshot.head_sha.clone(),
+                                base_branch: build.base_branch.clone(),
+                                title: build.title.clone(),
+                                body: fix_body.clone(),
+                                issue_number: build.issue_number,
+                                task_type: build.task_type.clone(),
+                            };
+                            let input = BuildTaskInput {
+                                spec,
+                                policy_files: snapshot.policy_files.clone(),
+                                repo_files: snapshot.repo_files.clone(),
+                            };
+                            match build_task_package(input) {
+                                Ok((metadata, files)) => {
+                                    let mut state = self.state.lock().unwrap();
+                                    if !has_active_fix_task(&state, repo, pull_request) {
+                                        state.next_task += 1;
+                                        let new_fix_task_id =
+                                            format!("task-{:06}", state.next_task);
+                                        if let Some(persistence) = &self.persistence {
+                                            persistence
+                                                .save_task_files(&new_fix_task_id, &files)?;
+                                        }
+                                        let fix_build = BuildInfo {
+                                            title: build.title.clone(),
+                                            body: fix_body,
+                                            issue_number: build.issue_number,
+                                            base_branch: build.base_branch.clone(),
+                                            branch: build.branch.clone(),
+                                            task_type: build.task_type.clone(),
+                                            approved: build.approved,
+                                            outcome: None,
+                                            pull_request: Some(pull_request),
+                                            parent_head_sha: Some(snapshot.head_sha.clone()),
+                                            fix_round: next_round,
+                                            source_build_task_id: Some(task_id.clone()),
+                                            fix_reason: Some(trigger_reason.clone()),
+                                        };
+                                        let fix_task = TaskRecord {
+                                            id: new_fix_task_id.clone(),
+                                            repo: repo.to_string(),
+                                            pull_request,
+                                            base_sha: snapshot.head_sha.clone(),
+                                            head_sha: snapshot.head_sha.clone(),
+                                            merge_base_sha: snapshot.head_sha.clone(),
+                                            prompt_sha256: metadata.prompt_sha256,
+                                            schema_sha256: metadata.schema_sha256,
+                                            policy_sha: metadata.policy_sha,
+                                            ci_state: metadata.ci_state,
+                                            task_kind: TaskKind::Build,
+                                            excluded_worker_id: None,
+                                            build: Some(fix_build),
+                                            files,
+                                            state: TaskState::Queued,
+                                            fence_counter: 0,
+                                            lease: None,
+                                            posted: None,
+                                        };
+                                        state.tasks.insert(new_fix_task_id.clone(), fix_task);
+                                        state.queue.push_back(new_fix_task_id.clone());
+                                        let now = self.now();
+                                        state.audit.push(AuditEvent {
+                                            at: now,
+                                            kind: "fix_task_queued".to_string(),
+                                            worker_id: None,
+                                            task_id: Some(new_fix_task_id.clone()),
+                                        });
+                                        self.persist_state(&state)?;
+                                        fix_task_id = Some(new_fix_task_id);
+                                    }
+                                }
+                                Err(err) => {
+                                    fix_enqueue_error = Some(err.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(fix_task_id) = &fix_task_id {
+                reasons.push(format!("fix task queued: {fix_task_id}"));
+            }
+            if let Some(error) = &fix_enqueue_error {
+                reasons.push(format!("fix task enqueue failed: {error}"));
+            }
             {
                 let mut state = self.state.lock().unwrap();
                 if let Some(outcome) = state
@@ -1793,6 +2036,19 @@ impl ControlPlane {
                 }
                 let build = task.build.as_ref()?;
                 let outcome = build.outcome.as_ref();
+                let status = outcome
+                    .map(|outcome| outcome.status.clone())
+                    .unwrap_or_else(|| {
+                        if task.state == TaskState::Running {
+                            "running".to_string()
+                        } else {
+                            "queued".to_string()
+                        }
+                    });
+                let reasons = match outcome {
+                    Some(outcome) if !outcome.reasons.is_empty() => outcome.reasons.clone(),
+                    _ => build.fix_reason.clone().into_iter().collect(),
+                };
                 Some(BuildRecord {
                     task_id: task.id.clone(),
                     repo: task.repo.clone(),
@@ -1805,20 +2061,24 @@ impl ControlPlane {
                     issue_number: build.issue_number,
                     title: build.title.clone(),
                     approved: build.approved,
-                    status: outcome
-                        .map(|outcome| outcome.status.clone())
-                        .unwrap_or_else(|| "queued".to_string()),
-                    pull_request: outcome.and_then(|outcome| outcome.pull_request),
+                    status,
+                    pull_request: outcome
+                        .and_then(|outcome| outcome.pull_request)
+                        .or(build.pull_request),
                     head_sha: outcome.and_then(|outcome| outcome.head_sha.clone()),
                     review_task_id: outcome.and_then(|outcome| outcome.review_task_id.clone()),
-                    build_worker_id: outcome.map(|outcome| outcome.worker_id.clone()),
-                    reasons: outcome
-                        .map(|outcome| outcome.reasons.clone())
-                        .unwrap_or_default(),
+                    build_worker_id: outcome
+                        .map(|outcome| outcome.worker_id.clone())
+                        .or_else(|| task.lease.as_ref().map(|lease| lease.worker_id.clone())),
+                    reasons,
                     result_json: outcome.map(|outcome| outcome.result_json.clone()),
                     harness: outcome.and_then(|outcome| outcome.harness.clone()),
                     harness_version: outcome.and_then(|outcome| outcome.harness_version.clone()),
                     model: outcome.and_then(|outcome| outcome.model.clone()),
+                    fix_round: build.fix_round,
+                    parent_head_sha: build.parent_head_sha.clone(),
+                    source_build_task_id: build.source_build_task_id.clone(),
+                    fix_reason: build.fix_reason.clone(),
                 })
             })
             .collect();
@@ -1889,6 +2149,132 @@ fn build_pr_body(
     lines.push(String::new());
     lines.push(result.summary.trim().to_string());
     lines.join("\n")
+}
+
+const FAILED_CHECK_CONCLUSIONS: &[&str] = &[
+    "failure",
+    "timed_out",
+    "cancelled",
+    "action_required",
+    "startup_failure",
+    "stale",
+];
+
+struct FailedRequiredCheck {
+    name: String,
+    status: String,
+    conclusion: Option<String>,
+}
+
+fn is_failed_check_conclusion(conclusion: Option<&str>) -> bool {
+    conclusion.is_some_and(|conclusion| FAILED_CHECK_CONCLUSIONS.contains(&conclusion))
+}
+
+fn required_failed_checks(
+    config: &FactoryConfig,
+    snapshot: &crate::forge::ForgeReview,
+) -> Vec<FailedRequiredCheck> {
+    let mut names: Vec<&str> = vec![REVIEW_CHECK_NAME];
+    for required in &config.auto_merge.required_checks {
+        if required != REVIEW_CHECK_NAME && !names.contains(&required.as_str()) {
+            names.push(required.as_str());
+        }
+    }
+    let mut failed = Vec::new();
+    for name in names {
+        let checks: Vec<_> = snapshot
+            .ci_status
+            .checks
+            .iter()
+            .filter(|check| check.name == name)
+            .collect();
+        let success = checks.iter().any(|check| {
+            check.status == "completed" && check.conclusion.as_deref() == Some("success")
+        });
+        if success {
+            continue;
+        }
+        if let Some(check) = checks.iter().find(|check| {
+            check.status == "completed" && is_failed_check_conclusion(check.conclusion.as_deref())
+        }) {
+            failed.push(FailedRequiredCheck {
+                name: name.to_string(),
+                status: check.status.clone(),
+                conclusion: check.conclusion.clone(),
+            });
+        }
+    }
+    failed
+}
+
+fn is_fix_blocking_reason(reason: &str) -> bool {
+    reason.starts_with("protected path:")
+        || reason.starts_with("secret detected in")
+        || reason.starts_with("path is outside allowed paths:")
+        || reason.starts_with("too many changed files:")
+        || reason.starts_with("base policy")
+        || reason.starts_with("invalid base policy")
+        || reason.starts_with("task type ")
+        || reason == "task is not approved"
+        || reason == "auto_merge is disabled by base policy"
+        || reason == "pull request has no changed files"
+        || reason == "reviewer must be a different worker from builder"
+        || reason == "pull request head changed after build"
+        || reason == "independent review is not recorded"
+        || reason.starts_with("review verdict is needs_human")
+        || reason.starts_with("review verdict is abstain")
+}
+
+fn has_active_fix_task(state: &State, repo: &str, pull_request: u64) -> bool {
+    state.tasks.values().any(|task| {
+        if task.task_kind != TaskKind::Build || task.repo != repo || task.state == TaskState::Posted
+        {
+            return false;
+        }
+        task.build.as_ref().is_some_and(|build| {
+            build.fix_round > 0
+                && (build.pull_request == Some(pull_request)
+                    || build
+                        .outcome
+                        .as_ref()
+                        .and_then(|outcome| outcome.pull_request)
+                        == Some(pull_request))
+        })
+    })
+}
+
+fn build_fix_task_body(
+    build: &BuildInfo,
+    fix_round: u32,
+    pull_request: u64,
+    parent_head_sha: &str,
+    trigger_reason: &str,
+    review_result: Option<(&str, &str)>,
+    failed_checks: &[FailedRequiredCheck],
+) -> String {
+    let mut body = format!(
+        "修正ラウンド {fix_round} の fix タスクです。同じ PR #{pull_request} の head ブランチ `{}` を更新してください。\n現在の head: {parent_head_sha}\n修正理由: {trigger_reason}\n",
+        build.branch
+    );
+    if !failed_checks.is_empty() {
+        body.push_str("\n失敗した必須チェック:\n");
+        for check in failed_checks {
+            body.push_str(&format!(
+                "- {}: status={}, conclusion={}\n",
+                check.name,
+                check.status,
+                check.conclusion.as_deref().unwrap_or("unknown")
+            ));
+        }
+    }
+    if let Some((verdict, result_json)) = review_result {
+        body.push_str(&format!(
+            "\nreview 結果:\n- verdict: {verdict}\n- result_json: {result_json}\n"
+        ));
+    }
+    body.push_str("\n元の依頼内容:\n");
+    body.push_str(build.body.trim());
+    body
 }
 
 enum SweepAction {
@@ -1998,6 +2384,18 @@ mod tests {
         r#"{"verdict":"changes_required","summary":"要修正","findings":[{"severity":"P2","path":"src/app.js","line":1,"summary":"確認してください","rationale":"条件を確認してください"}]}"#.to_string()
     }
 
+    fn build_changes_result() -> String {
+        r#"{"verdict":"changes_required","summary":"要修正","findings":[{"severity":"P2","path":"crates/app/src/lib.rs","line":1,"summary":"確認してください","rationale":"条件を確認してください"}]}"#.to_string()
+    }
+
+    fn needs_human_result() -> String {
+        r#"{"verdict":"needs_human","summary":"人間の判断が必要","findings":[]}"#.to_string()
+    }
+
+    fn abstain_result() -> String {
+        r#"{"verdict":"abstain","summary":"判断できません","findings":[]}"#.to_string()
+    }
+
     fn submit_request(task_id: &str, fencing_token: u64, result_json: String) -> SubmitRequest {
         SubmitRequest {
             task_id: task_id.to_string(),
@@ -2024,6 +2422,23 @@ mod tests {
         .to_vec()
     }
 
+    fn build_policy_with_fix(max_fix_rounds: u64) -> Vec<u8> {
+        format!(
+            r#"{{
+                "version": 1,
+                "agents": {{"review": true, "build": true, "fix": true}},
+                "auto_merge": {{
+                    "enabled": true,
+                    "allow_paths": ["crates/**", "docs/**"],
+                    "allowed_task_types": ["code"],
+                    "required_checks": ["ci", "zli-factory/review"]
+                }},
+                "limits": {{"max_changed_files": 2, "max_fix_rounds": {max_fix_rounds}}}
+            }}"#
+        )
+        .into_bytes()
+    }
+
     fn build_base() -> BuildBase {
         BuildBase {
             repo: "Zli-UoA/zoo2".to_string(),
@@ -2038,6 +2453,12 @@ mod tests {
                 content: b"pub fn value() -> i32 { 1 }\n".to_vec(),
             }],
         }
+    }
+
+    fn build_base_with_policy(policy: Vec<u8>) -> BuildBase {
+        let mut base = build_base();
+        base.policy_files[0].content = policy;
+        base
     }
 
     fn build_submit_request(
@@ -2067,8 +2488,12 @@ mod tests {
     }
 
     fn setup_build() -> (Arc<FakeForge>, Arc<TestClock>, ControlPlane) {
+        setup_build_with_policy(build_policy())
+    }
+
+    fn setup_build_with_policy(policy: Vec<u8>) -> (Arc<FakeForge>, Arc<TestClock>, ControlPlane) {
         let forge = Arc::new(FakeForge::new());
-        forge.put_build_base(build_base());
+        forge.put_build_base(build_base_with_policy(policy));
         let clock = Arc::new(TestClock::new(5_000));
         let plane = ControlPlane::with_clock(
             forge.clone(),
@@ -2086,6 +2511,51 @@ mod tests {
             .register_worker("reviewer", "reviewer-token-123", WorkerLimits::default())
             .unwrap();
         (forge, clock, plane)
+    }
+
+    fn create_initial_build_pr(plane: &ControlPlane) -> (String, String, String) {
+        let task_id = plane
+            .enqueue_build(
+                "Zli-UoA/zoo2",
+                "main",
+                "Change value",
+                "Make it 2",
+                Some(7),
+                Some("code"),
+            )
+            .unwrap();
+        let build = plane.next_task("builder-token-123").unwrap().unwrap();
+        let response = plane
+            .submit_build_result(
+                "builder-token-123",
+                build_submit_request(
+                    &task_id,
+                    build.fencing_token,
+                    vec![change(
+                        "crates/app/src/lib.rs",
+                        "M",
+                        Some("pub fn value() -> i32 { 2 }\n"),
+                    )],
+                ),
+            )
+            .unwrap();
+        let head_sha = response.head_sha.unwrap();
+        let review_task_id = response.review_task_id.unwrap();
+        (task_id, head_sha, review_task_id)
+    }
+
+    fn task_file_text(task: &TaskEnvelope, path: &str) -> String {
+        let file = task
+            .files
+            .iter()
+            .find(|file| file.path == path)
+            .unwrap_or_else(|| panic!("missing task file {path}"));
+        String::from_utf8(
+            base64::engine::general_purpose::STANDARD
+                .decode(file.content_base64.as_bytes())
+                .unwrap(),
+        )
+        .unwrap()
     }
 
     fn setup() -> (Arc<FakeForge>, Arc<TestClock>, ControlPlane) {
@@ -2287,7 +2757,10 @@ mod tests {
         let task_id = plane.enqueue_review("Zli-UoA/zoo2", 42).unwrap();
         let envelope = plane.next_task("alice-token-123").unwrap().unwrap();
 
-        let secret_result = r#"{"verdict":"needs_human","summary":"token ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","findings":[]}"#.to_string();
+        let secret_token = format!("ghp_{}", "A".repeat(36));
+        let secret_result = format!(
+            r#"{{"verdict":"needs_human","summary":"token {secret_token}","findings":[]}}"#
+        );
         let err = plane
             .submit_result(
                 "alice-token-123",
@@ -3072,17 +3545,15 @@ mod tests {
         assert!(matches!(protected, ControlPlaneError::Validation(_)));
         assert!(forge.created_pull_requests().is_empty());
 
+        let fake_token = format!("ghp_{}", "A".repeat(36));
+        let fake_file = format!("const TOKEN: &str = \"{fake_token}\";\n");
         let secret = plane
             .submit_build_result(
                 "builder-token-123",
                 build_submit_request(
                     &task_id,
                     envelope.fencing_token,
-                    vec![change(
-                        "crates/app/src/lib.rs",
-                        "M",
-                        Some("const TOKEN: &str = \"ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\";\n"),
-                    )],
+                    vec![change("crates/app/src/lib.rs", "M", Some(&fake_file))],
                 ),
             )
             .unwrap_err();
@@ -3204,6 +3675,558 @@ mod tests {
             .audit_events()
             .iter()
             .any(|event| event.kind == "auto_merge_merged"));
+    }
+
+    #[test]
+    fn fix_round_updates_same_pr_branch_then_rereview_and_merge() {
+        let (forge, _clock, plane) = setup_build_with_policy(build_policy_with_fix(2));
+        let (build_task_id, initial_head, review_task_id) = create_initial_build_pr(&plane);
+        let review = plane
+            .next_task("reviewer-token-123")
+            .unwrap()
+            .expect("review task");
+        assert_eq!(review.task_id, review_task_id);
+        plane
+            .submit_result(
+                "reviewer-token-123",
+                submit_request(
+                    &review.task_id,
+                    review.fencing_token,
+                    build_changes_result(),
+                ),
+            )
+            .unwrap();
+
+        let report = plane.auto_merge_pull_request("Zli-UoA/zoo2", 100).unwrap();
+        assert!(!report.eligible);
+        assert!(!report.merged);
+        assert!(
+            report
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("changes_required")),
+            "{:?}",
+            report.reasons
+        );
+        assert!(
+            report
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("fix task queued")),
+            "{:?}",
+            report.reasons
+        );
+        assert_eq!(forge.created_pull_requests().len(), 1);
+        assert!(forge.updated_pull_requests().is_empty());
+
+        let records = plane.build_records(Some("Zli-UoA/zoo2"));
+        assert_eq!(records.len(), 2);
+        let fix_record = records
+            .iter()
+            .find(|record| record.fix_round == 1)
+            .expect("fix record");
+        assert_eq!(fix_record.pull_request, Some(100));
+        assert_eq!(
+            fix_record.source_build_task_id.as_deref(),
+            Some(build_task_id.as_str())
+        );
+        assert_eq!(fix_record.branch, format!("zli-factory/{build_task_id}"));
+        assert_eq!(
+            fix_record.parent_head_sha.as_deref(),
+            Some(initial_head.as_str())
+        );
+        assert!(fix_record
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("changes_required")));
+        assert_eq!(fix_record.status, "queued");
+
+        let fix_task = plane
+            .next_task("builder-token-123")
+            .unwrap()
+            .expect("fix build task");
+        assert_eq!(fix_task.task_kind, "build");
+        assert_eq!(fix_task.task_id, fix_record.task_id);
+        assert_eq!(fix_task.pull_request, 100);
+        let task_md = task_file_text(&fix_task, "task.md");
+        assert!(task_md.contains("Make it 2"), "{task_md}");
+        assert!(task_md.contains("要修正"), "{task_md}");
+        assert!(task_md.contains("確認してください"), "{task_md}");
+        assert!(task_md.contains("changes_required"), "{task_md}");
+
+        let fix_submit = build_submit_request(
+            &fix_task.task_id,
+            fix_task.fencing_token,
+            vec![change(
+                "crates/app/src/lib.rs",
+                "M",
+                Some("pub fn value() -> i32 { 3 }\n"),
+            )],
+        );
+        let fix_response = plane
+            .submit_build_result("builder-token-123", fix_submit.clone())
+            .unwrap();
+        assert_eq!(fix_response.status, "pr_updated");
+        assert_eq!(fix_response.pull_request, Some(100));
+        assert_eq!(fix_response.branch, format!("zli-factory/{build_task_id}"));
+        let new_head = fix_response.head_sha.clone().expect("new head");
+        assert_ne!(new_head, initial_head);
+        assert!(fix_response.review_task_id.is_some());
+        assert_eq!(forge.created_pull_requests().len(), 1);
+        let updated = forge.updated_pull_requests();
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].request.pull_request, 100);
+        assert_eq!(updated[0].request.parent_sha, initial_head);
+        assert_eq!(
+            updated[0].request.branch,
+            format!("zli-factory/{build_task_id}")
+        );
+        assert_eq!(updated[0].updated.head_sha, new_head);
+
+        // 冪等 submit は PR を重複更新しない
+        let repeated = plane
+            .submit_build_result("builder-token-123", fix_submit)
+            .unwrap();
+        assert_eq!(repeated.head_sha, Some(new_head.clone()));
+        assert_eq!(forge.updated_pull_requests().len(), 1);
+
+        let snapshot = forge.fetch_review("Zli-UoA/zoo2", 100).unwrap();
+        assert_eq!(snapshot.head_sha, new_head);
+        assert!(snapshot.repo_files.iter().any(|file| {
+            file.path == "crates/app/src/lib.rs" && file.content == b"pub fn value() -> i32 { 3 }\n"
+        }));
+
+        // fix を担当した worker は新しい review タスクを取得できない
+        assert!(plane.next_task("builder-token-123").unwrap().is_none());
+        let review2 = plane
+            .next_task("reviewer-token-123")
+            .unwrap()
+            .expect("re-review task");
+        assert_eq!(
+            review2.task_id,
+            fix_response.review_task_id.clone().unwrap()
+        );
+        assert_eq!(review2.head_sha, new_head);
+        plane
+            .submit_result(
+                "reviewer-token-123",
+                submit_request(&review2.task_id, review2.fencing_token, pass_result()),
+            )
+            .unwrap();
+        let mut merged_snapshot = build_pr_snapshot(&new_head, true);
+        merged_snapshot.repo_files[0].content = b"pub fn value() -> i32 { 3 }\n".to_vec();
+        forge.replace_review(merged_snapshot);
+
+        let merged = plane.auto_merge_pull_request("Zli-UoA/zoo2", 100).unwrap();
+        assert!(merged.eligible, "{:?}", merged.reasons);
+        assert!(merged.merged);
+        assert_eq!(forge.merged_pull_requests().len(), 1);
+        assert_eq!(forge.merged_pull_requests()[0].head_sha, new_head);
+        let fix_final = plane
+            .build_records(Some("Zli-UoA/zoo2"))
+            .into_iter()
+            .find(|record| record.fix_round == 1)
+            .unwrap();
+        assert_eq!(fix_final.status, "merged");
+    }
+
+    #[test]
+    fn failed_required_ci_check_enqueues_fix_task() {
+        let (forge, _clock, plane) = setup_build_with_policy(build_policy_with_fix(2));
+        let (_build_task_id, head_sha, _review_task_id) = create_initial_build_pr(&plane);
+        let review = plane
+            .next_task("reviewer-token-123")
+            .unwrap()
+            .expect("review task");
+        plane
+            .submit_result(
+                "reviewer-token-123",
+                submit_request(&review.task_id, review.fencing_token, pass_result()),
+            )
+            .unwrap();
+        let mut snapshot = build_pr_snapshot(&head_sha, true);
+        snapshot.policy_files[0].content = build_policy_with_fix(2);
+        snapshot.ci_status.checks[0].conclusion = Some("failure".to_string());
+        snapshot.ci_status = CiStatus::from_checks(snapshot.ci_status.checks.clone());
+        forge.replace_review(snapshot);
+
+        let report = plane.auto_merge_pull_request("Zli-UoA/zoo2", 100).unwrap();
+        assert!(!report.eligible);
+        assert!(!report.merged);
+        assert!(
+            report
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("required check is not successful: ci")),
+            "{:?}",
+            report.reasons
+        );
+        assert!(
+            report
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("fix task queued")),
+            "{:?}",
+            report.reasons
+        );
+        let records = plane.build_records(Some("Zli-UoA/zoo2"));
+        assert_eq!(records.len(), 2);
+        let fix_record = records
+            .iter()
+            .find(|record| record.fix_round == 1)
+            .expect("fix record");
+        assert!(fix_record
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("ci")));
+        let fix_task = plane
+            .next_task("builder-token-123")
+            .unwrap()
+            .expect("fix build task");
+        assert_eq!(fix_task.task_id, fix_record.task_id);
+        let task_md = task_file_text(&fix_task, "task.md");
+        assert!(task_md.contains("ci"), "{task_md}");
+        assert!(task_md.contains("failure"), "{task_md}");
+        assert!(task_md.contains("completed"), "{task_md}");
+    }
+
+    #[test]
+    fn max_fix_rounds_prevents_additional_fix_task() {
+        let (forge, _clock, plane) = setup_build_with_policy(build_policy_with_fix(1));
+        let (_build_task_id, _initial_head, _review_task_id) = create_initial_build_pr(&plane);
+        let review = plane
+            .next_task("reviewer-token-123")
+            .unwrap()
+            .expect("review task");
+        plane
+            .submit_result(
+                "reviewer-token-123",
+                submit_request(
+                    &review.task_id,
+                    review.fencing_token,
+                    build_changes_result(),
+                ),
+            )
+            .unwrap();
+        let first = plane.auto_merge_pull_request("Zli-UoA/zoo2", 100).unwrap();
+        assert!(first
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("fix task queued")));
+
+        let fix_task = plane
+            .next_task("builder-token-123")
+            .unwrap()
+            .expect("fix build task");
+        let fix_response = plane
+            .submit_build_result(
+                "builder-token-123",
+                build_submit_request(
+                    &fix_task.task_id,
+                    fix_task.fencing_token,
+                    vec![change(
+                        "crates/app/src/lib.rs",
+                        "M",
+                        Some("pub fn value() -> i32 { 3 }\n"),
+                    )],
+                ),
+            )
+            .unwrap();
+        assert_eq!(fix_response.status, "pr_updated");
+        let review2 = plane
+            .next_task("reviewer-token-123")
+            .unwrap()
+            .expect("re-review task");
+        plane
+            .submit_result(
+                "reviewer-token-123",
+                submit_request(
+                    &review2.task_id,
+                    review2.fencing_token,
+                    build_changes_result(),
+                ),
+            )
+            .unwrap();
+
+        let second = plane.auto_merge_pull_request("Zli-UoA/zoo2", 100).unwrap();
+        assert!(!second.eligible);
+        assert!(!second.merged);
+        assert!(
+            second
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("changes_required")),
+            "{:?}",
+            second.reasons
+        );
+        assert!(
+            second
+                .reasons
+                .iter()
+                .all(|reason| !reason.contains("fix task queued")),
+            "{:?}",
+            second.reasons
+        );
+        let records = plane.build_records(Some("Zli-UoA/zoo2"));
+        assert_eq!(records.len(), 2);
+        assert_eq!(
+            records.iter().map(|record| record.fix_round).max().unwrap(),
+            1
+        );
+        assert_eq!(forge.updated_pull_requests().len(), 1);
+        assert_eq!(
+            plane
+                .audit_events()
+                .iter()
+                .filter(|event| event.kind == "fix_task_queued")
+                .count(),
+            1
+        );
+        assert_eq!(
+            records
+                .iter()
+                .find(|record| record.fix_round == 1)
+                .unwrap()
+                .status,
+            "escalated"
+        );
+    }
+
+    #[test]
+    fn active_fix_task_is_not_duplicated() {
+        let (forge, _clock, plane) = setup_build_with_policy(build_policy_with_fix(2));
+        let (_build_task_id, _initial_head, _review_task_id) = create_initial_build_pr(&plane);
+        let review = plane
+            .next_task("reviewer-token-123")
+            .unwrap()
+            .expect("review task");
+        plane
+            .submit_result(
+                "reviewer-token-123",
+                submit_request(
+                    &review.task_id,
+                    review.fencing_token,
+                    build_changes_result(),
+                ),
+            )
+            .unwrap();
+        let first = plane.auto_merge_pull_request("Zli-UoA/zoo2", 100).unwrap();
+        assert!(first
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("fix task queued")));
+
+        let pending = plane.auto_merge_pull_request("Zli-UoA/zoo2", 100).unwrap();
+        assert!(!pending.eligible);
+        assert!(!pending.merged);
+        assert!(pending
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("fix task is pending")));
+        assert_eq!(plane.build_records(Some("Zli-UoA/zoo2")).len(), 2);
+
+        let fix_task = plane
+            .next_task("builder-token-123")
+            .unwrap()
+            .expect("fix build task");
+        assert_eq!(fix_task.task_kind, "build");
+        let running = plane.run_auto_merge("Zli-UoA/zoo2").unwrap();
+        assert_eq!(running.len(), 1);
+        assert!(!running[0].merged);
+        assert!(running[0]
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("fix task is pending")));
+        assert_eq!(plane.build_records(Some("Zli-UoA/zoo2")).len(), 2);
+        assert_eq!(
+            plane
+                .audit_events()
+                .iter()
+                .filter(|event| event.kind == "fix_task_queued")
+                .count(),
+            1
+        );
+        assert!(forge.updated_pull_requests().is_empty());
+    }
+
+    #[test]
+    fn auto_merge_does_not_enqueue_fix_for_human_verdicts_pending_checks_or_missing_review() {
+        // review 未記録
+        {
+            let (forge, _clock, plane) = setup_build_with_policy(build_policy_with_fix(2));
+            let (_build_task_id, head_sha, _review_task_id) = create_initial_build_pr(&plane);
+            forge.replace_review(build_pr_snapshot(&head_sha, true));
+            let report = plane.auto_merge_pull_request("Zli-UoA/zoo2", 100).unwrap();
+            assert!(!report.merged);
+            assert!(report
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("independent review is not recorded")));
+            assert!(report
+                .reasons
+                .iter()
+                .all(|reason| !reason.contains("fix task queued")));
+            assert_eq!(plane.build_records(Some("Zli-UoA/zoo2")).len(), 1);
+        }
+        // needs_human
+        {
+            let (forge, _clock, plane) = setup_build_with_policy(build_policy_with_fix(2));
+            let (_build_task_id, head_sha, _review_task_id) = create_initial_build_pr(&plane);
+            let review = plane
+                .next_task("reviewer-token-123")
+                .unwrap()
+                .expect("review task");
+            plane
+                .submit_result(
+                    "reviewer-token-123",
+                    submit_request(&review.task_id, review.fencing_token, needs_human_result()),
+                )
+                .unwrap();
+            forge.replace_review(build_pr_snapshot(&head_sha, true));
+            let report = plane.auto_merge_pull_request("Zli-UoA/zoo2", 100).unwrap();
+            assert!(!report.merged);
+            assert!(report
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("needs_human")));
+            assert!(report
+                .reasons
+                .iter()
+                .all(|reason| !reason.contains("fix task queued")));
+            assert_eq!(plane.build_records(Some("Zli-UoA/zoo2")).len(), 1);
+        }
+        // abstain
+        {
+            let (forge, _clock, plane) = setup_build_with_policy(build_policy_with_fix(2));
+            let (_build_task_id, head_sha, _review_task_id) = create_initial_build_pr(&plane);
+            let review = plane
+                .next_task("reviewer-token-123")
+                .unwrap()
+                .expect("review task");
+            plane
+                .submit_result(
+                    "reviewer-token-123",
+                    submit_request(&review.task_id, review.fencing_token, abstain_result()),
+                )
+                .unwrap();
+            forge.replace_review(build_pr_snapshot(&head_sha, true));
+            let report = plane.auto_merge_pull_request("Zli-UoA/zoo2", 100).unwrap();
+            assert!(!report.merged);
+            assert!(report
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("abstain")));
+            assert!(report
+                .reasons
+                .iter()
+                .all(|reason| !reason.contains("fix task queued")));
+            assert_eq!(plane.build_records(Some("Zli-UoA/zoo2")).len(), 1);
+        }
+        // check pending
+        {
+            let (forge, _clock, plane) = setup_build_with_policy(build_policy_with_fix(2));
+            let (_build_task_id, head_sha, _review_task_id) = create_initial_build_pr(&plane);
+            let review = plane
+                .next_task("reviewer-token-123")
+                .unwrap()
+                .expect("review task");
+            plane
+                .submit_result(
+                    "reviewer-token-123",
+                    submit_request(&review.task_id, review.fencing_token, pass_result()),
+                )
+                .unwrap();
+            let mut snapshot = build_pr_snapshot(&head_sha, true);
+            snapshot.ci_status.checks[0].status = "in_progress".to_string();
+            snapshot.ci_status.checks[0].conclusion = None;
+            snapshot.ci_status = CiStatus::from_checks(snapshot.ci_status.checks.clone());
+            forge.replace_review(snapshot);
+            let report = plane.auto_merge_pull_request("Zli-UoA/zoo2", 100).unwrap();
+            assert!(!report.merged);
+            assert!(report
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("required check is not successful: ci")));
+            assert!(report
+                .reasons
+                .iter()
+                .all(|reason| !reason.contains("fix task queued")));
+            assert_eq!(plane.build_records(Some("Zli-UoA/zoo2")).len(), 1);
+        }
+    }
+
+    #[test]
+    fn protected_path_and_secret_failures_do_not_enqueue_fix_task() {
+        // 保護パス違反
+        {
+            let (forge, _clock, plane) = setup_build_with_policy(build_policy_with_fix(2));
+            let (_build_task_id, head_sha, _review_task_id) = create_initial_build_pr(&plane);
+            let review = plane
+                .next_task("reviewer-token-123")
+                .unwrap()
+                .expect("review task");
+            plane
+                .submit_result(
+                    "reviewer-token-123",
+                    submit_request(
+                        &review.task_id,
+                        review.fencing_token,
+                        build_changes_result(),
+                    ),
+                )
+                .unwrap();
+            let mut snapshot = build_pr_snapshot(&head_sha, true);
+            snapshot.changed_files.push(ChangedFile {
+                status: "M".to_string(),
+                path: ".agents/factory.json".to_string(),
+                old_path: None,
+            });
+            forge.replace_review(snapshot);
+            let report = plane.auto_merge_pull_request("Zli-UoA/zoo2", 100).unwrap();
+            assert!(report
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("protected path")));
+            assert!(report
+                .reasons
+                .iter()
+                .all(|reason| !reason.contains("fix task queued")));
+            assert_eq!(plane.build_records(Some("Zli-UoA/zoo2")).len(), 1);
+        }
+        // Secret 検出
+        {
+            let (forge, _clock, plane) = setup_build_with_policy(build_policy_with_fix(2));
+            let (_build_task_id, head_sha, _review_task_id) = create_initial_build_pr(&plane);
+            let review = plane
+                .next_task("reviewer-token-123")
+                .unwrap()
+                .expect("review task");
+            plane
+                .submit_result(
+                    "reviewer-token-123",
+                    submit_request(
+                        &review.task_id,
+                        review.fencing_token,
+                        build_changes_result(),
+                    ),
+                )
+                .unwrap();
+            let mut snapshot = build_pr_snapshot(&head_sha, true);
+            let fake_token = format!("ghp_{}", "A".repeat(36));
+            snapshot.repo_files[0].content =
+                format!("const TOKEN: &str = \"{fake_token}\";\n").into_bytes();
+            forge.replace_review(snapshot);
+            let report = plane.auto_merge_pull_request("Zli-UoA/zoo2", 100).unwrap();
+            assert!(report
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("secret detected")));
+            assert!(report
+                .reasons
+                .iter()
+                .all(|reason| !reason.contains("fix task queued")));
+            assert_eq!(plane.build_records(Some("Zli-UoA/zoo2")).len(), 1);
+        }
     }
 
     #[test]

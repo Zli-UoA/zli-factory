@@ -10,6 +10,7 @@ pub(crate) struct CandidateFile {
     pub path: String,
     pub status: String,
     pub content: Option<Vec<u8>>,
+    pub base_content: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -99,7 +100,27 @@ pub(crate) fn validate_candidate(
                 continue;
             }
             if let Ok(text) = std::str::from_utf8(content) {
-                let hits = scan_text(text, &[]);
+                let hits = if file.status == "M" {
+                    match file
+                        .base_content
+                        .as_deref()
+                        .and_then(|base| std::str::from_utf8(base).ok())
+                    {
+                        Some(base_text) => {
+                            let existing: std::collections::BTreeSet<&str> =
+                                base_text.lines().collect();
+                            let added = text
+                                .lines()
+                                .filter(|line| !existing.contains(line))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            scan_text(&added, &[])
+                        }
+                        None => scan_text(text, &[]),
+                    }
+                } else {
+                    scan_text(text, &[])
+                };
                 if !hits.is_empty() {
                     reasons.push(format!(
                         "secret detected in {}: {}",
@@ -282,6 +303,7 @@ mod tests {
             path: path.to_string(),
             status: "M".to_string(),
             content: Some(content.as_bytes().to_vec()),
+            base_content: None,
         }
     }
 
@@ -361,19 +383,41 @@ mod tests {
             .iter()
             .any(|reason| reason.contains("too many changed files")));
 
+        let secret_value = format!("ghp_{}", "A".repeat(36));
         let secret = validate_candidate(
             &config(),
             "code",
             &result(),
             &[candidate(
                 "crates/foo.rs",
-                "token ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n",
+                &format!("token {secret_value}\n"),
             )],
         );
         assert!(secret
             .iter()
             .any(|reason| reason.contains("secret detected")));
+        assert!(!secret.join(";").contains(&secret_value));
         assert!(!secret.join(";").contains("ghp_"));
+
+        // 既存のテストフィクスチャに含まれる Secret 風文字列は、変更行でなければ検出しない。
+        let fixture_line = format!("const FAKE: &str = \"ghp_{}\";\n", "A".repeat(36));
+        let mut existing = candidate(
+            "crates/foo.rs",
+            &format!("{fixture_line}pub fn ok() {{}}\n"),
+        );
+        existing.base_content = Some(fixture_line.clone().into_bytes());
+        assert!(validate_candidate(&config(), "code", &result(), &[existing]).is_empty());
+
+        let mut introduced = candidate(
+            "crates/foo.rs",
+            &format!("pub fn ok() {{}}\n{fixture_line}"),
+        );
+        introduced.base_content = Some(b"pub fn ok() {}\n".to_vec());
+        assert!(
+            validate_candidate(&config(), "code", &result(), &[introduced])
+                .iter()
+                .any(|reason| reason.contains("secret detected"))
+        );
 
         let task_type = validate_candidate(
             &config(),

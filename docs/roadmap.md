@@ -17,6 +17,7 @@
 - 実 GitHub App で `Zli-UoA/zli-factory` の PR #2 を zli-factory の review タスクに投入し、OpenCode でレビュー、指摘の修正、再レビューまで dogfooding した。2 種類目ハーネスは #1 で他メンバーに依頼する
 - **2026-12-28 の決定**: zli-factory 自身の自律開発を優先するため、Phase 1 の shadow 評価・2 人目メンバー確認と並行して Phase 2 の build / fix・独立レビュー・auto-merge を前倒しする。理由は、オーナーが zli-factory リポジトリでの自動マージを許可し、zli-factory で zli-factory の開発を進める方針にしたため。影響として、Phase 1 の zoo2 shadow と評価の exit criteria は引き続き残るが、zli-factory 自身の自律レーン実装をブロックしない。ポリシー・ゲート・保護パスの変更は引き続き自動マージせず人間の領域に残す
 - Phase 2 自律レーンの MVP（Issue の `plan: approved` / 運用者 API からの build タスク投入、事前ゲート、GitHub App による draft PR 作成、別 worker owner の独立レビュー、base ポリシーと必須チェックに基づく auto-merge 判定・squash merge、管理 API と定期判定）を実装し、zli-factory 自身の `.agents/factory.json` と CI を追加した。zli-factory 自身のドキュメント更新を build タスクとして実行し、独立レビューと auto-merge までを dogfooding する
+- Phase 2 の fix round を実装した。review の verdict が `changes_required`、または必須 CI check が完了して失敗した場合に、base ポリシーの `limits.max_fix_rounds` の範囲で同じ draft PR の head ブランチを更新する fix build タスクを制御盤が自動投入し、事前ゲート通過後に現在の head を親とするコミットを追加する。未完了・重複中の fix は投入せず、`needs_human` / `abstain`、CI 未完了、review 未記録、保護パス・Secret・許可外パス違反、上限超過は人間へエスカレーションする。fix 後は新しい head で独立レビューを再実行し、pass と必須 CI 成功後に auto-merge する
 - 2 種類以上のハーネス確認、テスト用リポジトリでの本格 shadow 運用、評価ラベル付けはこれから
 
 ## フェーズ計画
@@ -102,7 +103,7 @@ exit criteria:
 - 事前ゲート（範囲・保護パス・スキーマ・Secret 検査・対象検査・上限）を通った候補だけを draft PR にする。失敗試行では PR を作らない。1 タスク 1 PR、fix round は同じ PR の head ブランチを更新する
 - CI と独立レビュー（build と別 worker owner。必要に応じて別ハーネス / モデルも条件にできる）を実行する
 - コアが auto-merge 適格性を判定し、適格なら draft を ready にして squash merge する。条件は [product.md](product.md) の「自律性と人間の関与」と base ポリシーに従う
-- 不適格、`needs_human`、`abstain`、`changes_required`、CI 失敗、許可外パス、保護パス、高リスク変更は人間へエスカレーションする
+- 不適格時、`changes_required` または必須 CI 失敗かつ `max_fix_rounds` の上限内なら fix タスクを同じ PR の head ブランチへ自動投入し、再レビュー・CI 成功後に auto-merge を再判定する。`needs_human`、`abstain`、上限超過、CI 未完了、review 未記録、許可外パス、保護パス、高リスク変更は人間へエスカレーションする
 - 最初の auto-merge 対象は docs・生成物・テストのみの追加・修正から始め、問題がなければ依存更新などへ広げる
 - ゲートの変更は人間がレビューし、bot の承認を人間の承認と数えないテスト、事前承認も条件充足もない PR が auto-merge されないテストを置く
 - zli-factory 自身の実装は Phase 2 の後半から dogfooding する。ポリシー・ゲート・保護パスは常に人間レビューとし、zli-factory 自身の auto_merge を有効にするかは Phase 3 で判断する

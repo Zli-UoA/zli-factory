@@ -1,7 +1,7 @@
 use crate::forge::{
     BuildBase, CreatedPullRequest, CreatedSweepComment, CreatedSweepIssue, Forge, ForgeError,
-    ForgeReview, MergeOutcome, NewPullRequest, NewSweepIssue, PostedReview, SweepIssue,
-    SweepIssueComment, SweepSnapshot,
+    ForgeFileChange, ForgeReview, MergeOutcome, NewPullRequest, NewSweepIssue, PostedReview,
+    SweepIssue, SweepIssueComment, SweepSnapshot, UpdatePullRequest,
 };
 use crate::publication::ReviewPublication;
 use std::collections::HashMap;
@@ -42,6 +42,13 @@ pub struct FakeCreatedPullRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FakeUpdatedPullRequest {
+    pub repo: String,
+    pub request: UpdatePullRequest,
+    pub updated: CreatedPullRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FakeMergedPullRequest {
     pub repo: String,
     pub pull_request: u64,
@@ -66,10 +73,13 @@ struct FakeState {
     build_bases: HashMap<(String, String), BuildBase>,
     fail_build_base: bool,
     fail_create_pr: bool,
+    fail_update_pr: bool,
     fail_merge: bool,
     created_pull_requests: Vec<FakeCreatedPullRequest>,
+    updated_pull_requests: Vec<FakeUpdatedPullRequest>,
     merged_pull_requests: Vec<FakeMergedPullRequest>,
     next_pull_request_number: u64,
+    next_update_number: u64,
 }
 
 #[derive(Default)]
@@ -148,6 +158,10 @@ impl FakeForge {
         self.state.lock().unwrap().fail_create_pr = fail;
     }
 
+    pub fn set_fail_update_pr(&self, fail: bool) {
+        self.state.lock().unwrap().fail_update_pr = fail;
+    }
+
     pub fn set_fail_merge(&self, fail: bool) {
         self.state.lock().unwrap().fail_merge = fail;
     }
@@ -156,8 +170,69 @@ impl FakeForge {
         self.state.lock().unwrap().created_pull_requests.clone()
     }
 
+    pub fn updated_pull_requests(&self) -> Vec<FakeUpdatedPullRequest> {
+        self.state.lock().unwrap().updated_pull_requests.clone()
+    }
+
     pub fn merged_pull_requests(&self) -> Vec<FakeMergedPullRequest> {
         self.state.lock().unwrap().merged_pull_requests.clone()
+    }
+}
+
+fn apply_changes_to_files(files: &mut Vec<TaskFile>, changes: &[ForgeFileChange], add_new: bool) {
+    for change in changes {
+        match change.status.as_str() {
+            "D" => files.retain(|file| file.path != change.path),
+            "A" | "M" => {
+                let content = change.content.clone().unwrap_or_default();
+                if let Some(existing) = files.iter_mut().find(|file| file.path == change.path) {
+                    existing.content = content;
+                } else if add_new {
+                    files.push(TaskFile {
+                        path: change.path.clone(),
+                        content,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn apply_changes_to_changed_files(files: &mut Vec<ChangedFile>, changes: &[ForgeFileChange]) {
+    for change in changes {
+        match change.status.as_str() {
+            "D" => {
+                if let Some(index) = files.iter().position(|file| file.path == change.path) {
+                    if files[index].status == "A" {
+                        files.remove(index);
+                    } else {
+                        files[index].status = "D".to_string();
+                        files[index].old_path = None;
+                    }
+                } else {
+                    files.push(ChangedFile {
+                        status: "D".to_string(),
+                        path: change.path.clone(),
+                        old_path: None,
+                    });
+                }
+            }
+            "A" | "M" => {
+                if let Some(existing) = files.iter_mut().find(|file| file.path == change.path) {
+                    if existing.status == "D" {
+                        existing.status = "M".to_string();
+                    }
+                } else {
+                    files.push(ChangedFile {
+                        status: "A".to_string(),
+                        path: change.path.clone(),
+                        old_path: None,
+                    });
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -397,6 +472,121 @@ impl Forge for FakeForge {
         }
 
         Ok(created)
+    }
+
+    fn update_draft_pull_request(
+        &self,
+        request: &UpdatePullRequest,
+    ) -> Result<CreatedPullRequest, ForgeError> {
+        let mut state = self.state.lock().unwrap();
+        if state.fail_update_pr {
+            return Err(ForgeError("fake update pull request failure".to_string()));
+        }
+        if request.repo.trim().is_empty()
+            || request.pull_request == 0
+            || request.parent_sha.trim().is_empty()
+            || request.branch.trim().is_empty()
+            || request.commit_message.trim().is_empty()
+            || request.changes.is_empty()
+        {
+            return Err(ForgeError("invalid update pull request".to_string()));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for change in &request.changes {
+            if change.path.trim().is_empty() || !seen.insert(change.path.clone()) {
+                return Err(ForgeError(
+                    "invalid update pull request changes".to_string(),
+                ));
+            }
+            match change.status.as_str() {
+                "A" | "M" if change.content.is_none() => {
+                    return Err(ForgeError(
+                        "invalid update pull request changes".to_string(),
+                    ));
+                }
+                "D" if change.content.is_some() => {
+                    return Err(ForgeError(
+                        "invalid update pull request changes".to_string(),
+                    ));
+                }
+                "A" | "M" | "D" => {}
+                _ => {
+                    return Err(ForgeError(
+                        "invalid update pull request changes".to_string(),
+                    ));
+                }
+            }
+        }
+        let key = (request.repo.clone(), request.pull_request);
+        let current_head = state
+            .reviews
+            .get(&key)
+            .map(|review| review.head_sha.clone())
+            .ok_or_else(|| {
+                ForgeError(format!(
+                    "review not found: {}#{}",
+                    request.repo, request.pull_request
+                ))
+            })?;
+        if current_head != request.parent_sha {
+            return Err(ForgeError(
+                "PR の head SHA が parent_sha と一致しません".to_string(),
+            ));
+        }
+        let created_info = state
+            .created_pull_requests
+            .iter()
+            .find(|item| item.repo == request.repo && item.created.number == request.pull_request)
+            .map(|item| {
+                (
+                    item.created.node_id.clone(),
+                    item.created.html_url.clone(),
+                    item.request.branch.clone(),
+                )
+            });
+        if let Some((_, _, branch)) = &created_info {
+            if *branch != request.branch {
+                return Err(ForgeError(
+                    "PR の head branch が branch と一致しません".to_string(),
+                ));
+            }
+        }
+        let (node_id, html_url) = created_info
+            .map(|(node_id, html_url, _)| (node_id, html_url))
+            .unwrap_or_else(|| {
+                (
+                    format!("PR_node_{}", request.pull_request),
+                    format!(
+                        "https://github.com/{}/pull/{}",
+                        request.repo, request.pull_request
+                    ),
+                )
+            });
+        state.next_update_number += 1;
+        let head_sha = format!("{:040x}", 700_000 + state.next_update_number);
+        let review = state.reviews.get_mut(&key).unwrap();
+        apply_changes_to_changed_files(&mut review.changed_files, &request.changes);
+        apply_changes_to_files(&mut review.repo_files, &request.changes, true);
+        apply_changes_to_files(&mut review.policy_files, &request.changes, false);
+        for change in &request.changes {
+            review
+                .raw_diff
+                .extend_from_slice(format!("diff --git a/{0} b/{0}\n", change.path).as_bytes());
+        }
+        review.head_sha = head_sha.clone();
+        let updated = CreatedPullRequest {
+            number: request.pull_request,
+            node_id,
+            head_sha,
+            branch: request.branch.clone(),
+            html_url,
+        };
+        state.updated_pull_requests.push(FakeUpdatedPullRequest {
+            repo: request.repo.clone(),
+            request: request.clone(),
+            updated: updated.clone(),
+        });
+        Ok(updated)
     }
 
     fn merge_pull_request(

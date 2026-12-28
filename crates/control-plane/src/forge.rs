@@ -160,6 +160,19 @@ pub struct CreatedPullRequest {
     pub html_url: String,
 }
 
+/// 既存の draft PR の head ブランチに新しいコミットを積むための入力。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdatePullRequest {
+    pub repo: String,
+    pub pull_request: u64,
+    /// 更新前の PR head SHA。この SHA と現在の PR head が一致するときだけ更新する。
+    pub parent_sha: String,
+    pub branch: String,
+    /// 今回追加する変更ファイル（A/M/D）
+    pub changes: Vec<ForgeFileChange>,
+    pub commit_message: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergeOutcome {
     pub merged: bool,
@@ -222,6 +235,18 @@ pub trait Forge: Send + Sync {
         let _ = request;
         Err(ForgeError(
             "create_draft_pull_request はこの Forge では利用できません".to_string(),
+        ))
+    }
+
+    /// 既存の draft PR の head ブランチに、現在の PR head を親とするコミットを追加して更新する。
+    /// PR を新規作成せず、draft のまま更新する。
+    fn update_draft_pull_request(
+        &self,
+        request: &UpdatePullRequest,
+    ) -> Result<CreatedPullRequest, ForgeError> {
+        let _ = request;
+        Err(ForgeError(
+            "update_draft_pull_request はこの Forge では利用できません".to_string(),
         ))
     }
 
