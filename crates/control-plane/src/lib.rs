@@ -16,8 +16,9 @@ mod sweep;
 pub use auto_merge_log::AutoMergeLogTracker;
 pub use clock::{Clock, SystemClock};
 pub use control_plane::{
-    AuditEvent, AutoMergeReport, BuildRecord, ControlPlane, ControlPlaneConfig, ReviewRecord,
-    SweepConfig, SweepReport, WorkerLimits, DEFAULT_BUILD_BASE_BRANCH, PLAN_APPROVED_LABEL,
+    AuditEvent, AutoMergeReport, BuildRecord, ControlPlane, ControlPlaneConfig, QueueStatus,
+    QueuedTaskInfo, ReviewRecord, SweepConfig, SweepReport, WorkerLimits, WorkerUpdate,
+    DEFAULT_BUILD_BASE_BRANCH, PLAN_APPROVED_LABEL,
 };
 pub use error::ControlPlaneError;
 pub use fake::{FakeCreatedIssue, FakeForge, FakeIssueComment, FakeUpdatedPullRequest};

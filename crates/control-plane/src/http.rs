@@ -1,7 +1,7 @@
-use crate::control_plane::{ControlPlane, WorkerLimits};
+use crate::control_plane::{ControlPlane, QueueStatus, WorkerLimits, WorkerUpdate};
 use crate::error::ControlPlaneError;
 use axum::body::Bytes;
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -56,6 +56,20 @@ struct AdminWorkerRequest {
 struct NextTaskRequest {
     #[serde(default)]
     kind: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdminWorkerUpdateRequest {
+    #[serde(default)]
+    max_concurrent: Option<u32>,
+    #[serde(default)]
+    max_tasks_per_day: Option<u32>,
+    #[serde(default, alias = "daily_count")]
+    daily_tasks: Option<u32>,
+    #[serde(default)]
+    paused: Option<bool>,
+    #[serde(default, alias = "reset")]
+    reset_daily_tasks: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -340,6 +354,56 @@ async fn admin_worker_handler(
         StatusCode::CREATED,
         Json(serde_json::json!({ "worker_id": worker_id })),
     ))
+}
+
+async fn admin_workers_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<WorkerStatus>>, ApiFailure> {
+    check_admin_token(&state, &headers)?;
+    let plane = state.plane.clone();
+    let workers = run_blocking(move || plane.list_workers()).await?;
+    Ok(Json(workers))
+}
+
+async fn admin_worker_get_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(worker_id): Path<String>,
+) -> Result<Json<WorkerStatus>, ApiFailure> {
+    check_admin_token(&state, &headers)?;
+    let plane = state.plane.clone();
+    let status = run_blocking(move || plane.worker_status_by_id(&worker_id)).await?;
+    Ok(Json(status))
+}
+
+async fn admin_worker_update_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(worker_id): Path<String>,
+    Json(request): Json<AdminWorkerUpdateRequest>,
+) -> Result<Json<WorkerStatus>, ApiFailure> {
+    check_admin_token(&state, &headers)?;
+    let update = WorkerUpdate {
+        max_concurrent: request.max_concurrent,
+        max_tasks_per_day: request.max_tasks_per_day,
+        daily_tasks: request.daily_tasks,
+        paused: request.paused,
+        reset_daily_tasks: request.reset_daily_tasks,
+    };
+    let plane = state.plane.clone();
+    let status = run_blocking(move || plane.update_worker(&worker_id, update)).await?;
+    Ok(Json(status))
+}
+
+async fn admin_queue_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<QueueStatus>, ApiFailure> {
+    check_admin_token(&state, &headers)?;
+    let plane = state.plane.clone();
+    let status = run_blocking(move || plane.queue_status()).await?;
+    Ok(Json(status))
 }
 
 async fn admin_review_handler(
@@ -653,7 +717,25 @@ pub fn router_with_options(plane: Arc<ControlPlane>, options: HttpOptions) -> Ro
         .route("/api/tasks/fail", post(fail_task_handler));
     if admin_enabled {
         router = router
-            .route("/api/admin/workers", post(admin_worker_handler))
+            .route(
+                "/api/admin/workers",
+                post(admin_worker_handler).get(admin_workers_handler),
+            )
+            .route(
+                "/api/admin/workers/{worker_id}",
+                get(admin_worker_get_handler)
+                    .patch(admin_worker_update_handler)
+                    .post(admin_worker_update_handler),
+            )
+            .route(
+                "/api/admin/workers/{worker_id}/limits",
+                post(admin_worker_update_handler),
+            )
+            .route(
+                "/api/admin/workers/{worker_id}/daily-count",
+                post(admin_worker_update_handler),
+            )
+            .route("/api/admin/queue", get(admin_queue_handler))
             .route("/api/admin/reviews", post(admin_review_handler))
             .route("/api/admin/tasks/cancel", post(admin_cancel_task_handler))
             .route("/api/admin/sweep", post(admin_sweep_handler))
@@ -958,6 +1040,174 @@ mod tests {
         assert_eq!(admin_review.status(), StatusCode::ACCEPTED);
         let admin_review: serde_json::Value = response_json(admin_review).await;
         assert_eq!(admin_review["task_id"], task_id);
+    }
+
+    #[tokio::test]
+    async fn admin_workers_list_update_and_queue_status_are_available() {
+        let forge = Arc::new(FakeForge::new());
+        forge.put_review(review());
+        let mut second = review();
+        second.pull_request = 43;
+        forge.put_review(second);
+        let plane = Arc::new(ControlPlane::new(
+            forge.clone(),
+            ControlPlaneConfig::default(),
+        ));
+        plane
+            .register_worker(
+                "bob",
+                "bob-token-123",
+                WorkerLimits {
+                    max_concurrent: 1,
+                    max_tasks_per_day: 1,
+                },
+            )
+            .unwrap();
+        let first_task = plane.enqueue_review("Zli-UoA/zoo2", 42).unwrap();
+        let envelope = plane.next_task("bob-token-123").unwrap().unwrap();
+        plane
+            .submit_result(
+                "bob-token-123",
+                SubmitRequest {
+                    task_id: first_task,
+                    fencing_token: envelope.fencing_token,
+                    result_json: r#"{"verdict":"pass","summary":"ok","findings":[]}"#.to_string(),
+                    harness: Some("opencode".to_string()),
+                    harness_version: None,
+                    model: None,
+                },
+            )
+            .unwrap();
+        plane.enqueue_review("Zli-UoA/zoo2", 43).unwrap();
+        let app = router_with_options(
+            plane.clone(),
+            HttpOptions {
+                github_webhook_secret: None,
+                admin_token: Some("admin-token-value".to_string()),
+            },
+        );
+
+        let denied = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/admin/workers")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+
+        let listed = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/admin/workers")
+                    .header(header::AUTHORIZATION, "Bearer admin-token-value")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(listed.status(), StatusCode::OK);
+        let workers: Vec<WorkerStatus> = response_json(listed).await;
+        assert_eq!(workers.len(), 1);
+        assert_eq!(workers[0].worker_id, "worker-1");
+        assert_eq!(workers[0].name, "bob");
+        assert_eq!(workers[0].daily_tasks, 1);
+        assert_eq!(workers[0].max_tasks_per_day, 1);
+        assert!(workers[0].daily_limit_reached);
+        assert_eq!(
+            workers[0].wait_blocked_reason.as_deref(),
+            Some("daily_limit")
+        );
+        assert_eq!(workers[0].queued_tasks, 1);
+        assert_eq!(workers[0].queued_tasks_waiting_for_limit, 1);
+
+        let queue = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/admin/queue")
+                    .header(header::AUTHORIZATION, "Bearer admin-token-value")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(queue.status(), StatusCode::OK);
+        let queue: QueueStatus = response_json(queue).await;
+        assert_eq!(queue.queued_tasks, 1);
+        assert_eq!(queue.waiting_for_worker_limit, 1);
+        assert_eq!(
+            queue.tasks[0].waiting_reason.as_deref(),
+            Some("worker_daily_limit")
+        );
+
+        let updated = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/api/admin/workers/worker-1")
+                    .header(header::AUTHORIZATION, "Bearer admin-token-value")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"max_tasks_per_day":2}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.status(), StatusCode::OK);
+        let updated: WorkerStatus = response_json(updated).await;
+        assert_eq!(updated.max_tasks_per_day, 2);
+        assert!(!updated.daily_limit_reached);
+
+        let reset = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/workers/worker-1/daily-count")
+                    .header(header::AUTHORIZATION, "Bearer admin-token-value")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"reset":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reset.status(), StatusCode::OK);
+        let reset: WorkerStatus = response_json(reset).await;
+        assert_eq!(reset.daily_tasks, 0);
+
+        let invalid = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/api/admin/workers/worker-1")
+                    .header(header::AUTHORIZATION, "Bearer admin-token-value")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"daily_tasks":1,"reset_daily_tasks":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+
+        let missing = app
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/api/admin/workers/worker-999")
+                    .header(header::AUTHORIZATION, "Bearer admin-token-value")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"max_tasks_per_day":3}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

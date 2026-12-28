@@ -121,6 +121,27 @@ pub struct WorkerStatus {
     pub max_concurrent: u32,
     pub max_tasks_per_day: u32,
     pub queued_tasks: usize,
+    /// 実行中タスクの ID（決定的な順序）。
+    #[serde(default)]
+    pub active_task_ids: Vec<String>,
+    /// 次に日次カウントが UTC 日付境界でリセットされる時刻（Unix 秒）。
+    #[serde(default)]
+    pub daily_reset_at: u64,
+    /// 当日の日次上限に達している。
+    #[serde(default)]
+    pub daily_limit_reached: bool,
+    /// 並列上限に達している。
+    #[serde(default)]
+    pub concurrent_limit_reached: bool,
+    /// 日次または並列上限のいずれかでタスクを取得できない。
+    #[serde(default)]
+    pub limit_blocked: bool,
+    /// タスクを取得できない理由。例: "paused", "daily_limit", "concurrent_limit"。
+    #[serde(default)]
+    pub wait_blocked_reason: Option<String>,
+    /// キュー内でワーカーの上限待ちになっているタスク数。
+    #[serde(default)]
+    pub queued_tasks_waiting_for_limit: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

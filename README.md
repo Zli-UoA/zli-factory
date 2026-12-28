@@ -41,6 +41,7 @@ Zli-UoA の複数リポジトリ（zoo2、zeee、AuthZ、emoji、oki、zoo2-infr
 
 - [docs/product.md](docs/product.md): 何を作るか。目的、利用者、機能、自律性、振る舞い、安全境界、非目標
 - [docs/roadmap.md](docs/roadmap.md): フェーズ計画、exit criteria、成功指標、未決定事項、直近のバックログ
+- [docs/operations.md](docs/operations.md): 常駐ワーカーの上限の推奨値、状態確認・上限変更の管理 API、キュー待機理由の見方
 - [eval/README.md](eval/README.md): 評価の考え方、ベースライン、合否基準
 - [AGENTS.md](AGENTS.md): このリポジトリで作業するエージェント向けのルール
 
