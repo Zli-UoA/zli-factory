@@ -4,7 +4,7 @@ use crate::forge::{
     SweepIssue, SweepIssueComment, SweepSnapshot, UpdatePullRequest,
 };
 use crate::publication::ReviewPublication;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use zli_factory_core::ChangedFile;
 use zli_factory_worker::{CiStatus, TaskFile};
@@ -58,6 +58,7 @@ pub struct FakeMergedPullRequest {
 #[derive(Default)]
 struct FakeState {
     reviews: HashMap<(String, u64), ForgeReview>,
+    stale_reviews: HashMap<(String, u64), VecDeque<ForgeReview>>,
     posts: Vec<FakePost>,
     next_id: u64,
     fail_posts: bool,
@@ -99,6 +100,19 @@ impl FakeForge {
 
     pub fn replace_review(&self, review: ForgeReview) {
         self.put_review(review);
+    }
+
+    /// 次の `fetch_review` 呼び出しから順に、実際のレビューより先に古いスナップショットを返す。
+    /// キューが尽きると通常のレビューを返すため、一時的に古い head が見える状況を再現できる。
+    pub fn queue_stale_review(&self, review: ForgeReview) {
+        let key = (review.repo.clone(), review.pull_request);
+        self.state
+            .lock()
+            .unwrap()
+            .stale_reviews
+            .entry(key)
+            .or_default()
+            .push_back(review);
     }
 
     pub fn posts(&self) -> Vec<FakePost> {
@@ -238,13 +252,21 @@ fn apply_changes_to_changed_files(files: &mut Vec<ChangedFile>, changes: &[Forge
 
 impl Forge for FakeForge {
     fn fetch_review(&self, repo: &str, pull_request: u64) -> Result<ForgeReview, ForgeError> {
-        let state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         if state.fail_fetches {
             return Err(ForgeError("fake fetch failure".to_string()));
         }
+        let key = (repo.to_string(), pull_request);
+        if let Some(stale) = state
+            .stale_reviews
+            .get_mut(&key)
+            .and_then(|queue| queue.pop_front())
+        {
+            return Ok(stale);
+        }
         state
             .reviews
-            .get(&(repo.to_string(), pull_request))
+            .get(&key)
             .cloned()
             .ok_or_else(|| ForgeError(format!("review not found: {repo}#{pull_request}")))
     }
