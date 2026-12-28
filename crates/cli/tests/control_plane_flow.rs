@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use zli_factory_control_plane::forge::BuildBase;
 use zli_factory_control_plane::{
-    ControlPlane, ControlPlaneConfig, FakeForge, ForgeReview, WorkerLimits,
+    ControlPlane, ControlPlaneConfig, FakeForge, ForgeReview, HttpOptions, WorkerLimits,
 };
 use zli_factory_core::ChangedFile;
 use zli_factory_worker::{BuildSubmitResponse, CiStatus, SubmitResponse, TaskFile, WorkerStatus};
@@ -88,6 +88,14 @@ fn start_server(prs: &[u64]) -> TestServer {
 }
 
 fn start_plane_server(plane: Arc<ControlPlane>, forge: Arc<FakeForge>) -> TestServer {
+    start_plane_server_with_options(plane, forge, HttpOptions::default())
+}
+
+fn start_plane_server_with_options(
+    plane: Arc<ControlPlane>,
+    forge: Arc<FakeForge>,
+    options: HttpOptions,
+) -> TestServer {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -98,7 +106,7 @@ fn start_plane_server(plane: Arc<ControlPlane>, forge: Arc<FakeForge>) -> TestSe
     let listener =
         runtime.block_on(async { tokio::net::TcpListener::from_std(std_listener).unwrap() });
     runtime.spawn(async move {
-        let _ = zli_factory_control_plane::serve(listener, plane).await;
+        let _ = zli_factory_control_plane::serve_with_options(listener, plane, options).await;
     });
     wait_for_server(addr);
     TestServer {
@@ -809,6 +817,99 @@ fn cli_release_and_fail_unblock_worker_after_validation_error() {
     assert_eq!(status.active_tasks, 0);
     let none = assert_success(&run_cli(&config_dir, &["task", "next", "--json"]));
     assert!(none["task"].is_null());
+
+    server.runtime.shutdown_background();
+}
+
+#[test]
+fn cli_admin_task_cancel_cancels_running_task_and_rejects_submit() {
+    const ADMIN_TOKEN: &str = "admin-token-value";
+    let forge = Arc::new(FakeForge::new());
+    forge.put_review(review(42));
+    let plane = Arc::new(ControlPlane::new(
+        forge.clone(),
+        ControlPlaneConfig::default(),
+    ));
+    plane
+        .register_worker("alice", TOKEN, Default::default())
+        .unwrap();
+    let task_id = plane.enqueue_review(REPO, 42).unwrap();
+    let server = start_plane_server_with_options(
+        plane,
+        forge,
+        HttpOptions {
+            github_webhook_secret: None,
+            admin_token: Some(ADMIN_TOKEN.to_string()),
+        },
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let config_dir = temp.path().join("config");
+    let task_dir = temp.path().join("task");
+    let server_url = format!("http://{}", server.addr);
+
+    assert_success(&run_cli(
+        &config_dir,
+        &["login", "--server", &server_url, "--token", TOKEN, "--json"],
+    ));
+    let next = assert_success(&run_cli(
+        &config_dir,
+        &[
+            "task",
+            "next",
+            "--task-dir",
+            task_dir.to_str().unwrap(),
+            "--json",
+        ],
+    ));
+    assert_eq!(next["task"]["task_id"], task_id);
+    std::fs::write(
+        task_dir.join("result.json"),
+        r#"{"verdict":"pass","summary":"ok","findings":[]}"#,
+    )
+    .unwrap();
+
+    // server はログイン済み設定から、admin トークンはコマンドラインから使う
+    let cancelled = run_cli(
+        &config_dir,
+        &[
+            "admin",
+            "task",
+            "cancel",
+            "--task-id",
+            &task_id,
+            "--admin-token",
+            ADMIN_TOKEN,
+            "--json",
+        ],
+    );
+    let cancelled_output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&cancelled.stdout),
+        String::from_utf8_lossy(&cancelled.stderr)
+    );
+    assert!(!cancelled_output.contains(ADMIN_TOKEN));
+    let cancelled = assert_success(&cancelled);
+    assert_eq!(cancelled["task_id"], task_id);
+    assert_eq!(cancelled["status"], "cancelled");
+
+    let rejected = run_cli(
+        &config_dir,
+        &[
+            "task",
+            "submit",
+            "--task-dir",
+            task_dir.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(rejected.status.code(), Some(5));
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&rejected.stdout),
+        String::from_utf8_lossy(&rejected.stderr)
+    );
+    assert!(combined.contains("task_cancelled"));
+    assert!(server.forge.posts().is_empty());
 
     server.runtime.shutdown_background();
 }

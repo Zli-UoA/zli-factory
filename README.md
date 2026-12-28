@@ -35,6 +35,8 @@ Zli-UoA の複数リポジトリ（zoo2、zeee、AuthZ、emoji、oki、zoo2-infr
 - build タスクは常駐ワーカーが CLI で取得し、`repo/` を実装して結果を提出する。制御盤の検証を通った候補は draft PR になる
 - 常駐ワーカーは `task next` / `task wait` に `--kind build` / `--kind review` を指定して取得するタスク種別を絞り込める。無指定時は build / review の両方を処理する
 - draft PR は別 worker による独立レビューと CI が成功すると auto-merge される
+- Issue が close されたり `plan: approved` が外れたりすると、その Issue の未実行（queued / running）の build タスクはポーリング時にキャンセルされ、PR は作られない。作成済みの PR は自動で閉じない
+- 運用者は運用者 API または CLI（`zli-factory admin task cancel`）で queued / running の build・review タスクをキャンセルできる
 - 失敗や人間の判断が必要な場合は自動マージせず、人間へエスカレーションされる
 
 ## ドキュメント

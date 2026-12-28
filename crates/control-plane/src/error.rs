@@ -14,6 +14,8 @@ pub enum ControlPlaneError {
     LeaseExpired,
     #[error("lease conflict")]
     LeaseConflict,
+    #[error("task is cancelled")]
+    TaskCancelled,
     #[error("forge error: {0}")]
     Forge(String),
     #[error("config error: {0}")]

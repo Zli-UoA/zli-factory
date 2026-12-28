@@ -92,6 +92,8 @@ zoo2 は 2026 年 12 月だけで 100 件以上マージされ、個人が LLM �
 
 - 承認済みタスクだけを対象にする。タスク投入は Issue の `plan: approved` ラベルまたは運用者 API から行う
 - 制御盤は open な Issue の `plan: approved` ラベルを定期ポーリング（および運用者 API `POST /api/admin/issues/poll`）で取得し、同じ Issue 番号の build タスクがまだ無いものだけを build タスク化する。closed の Issue と pull request は対象外とし、同じ Issue を再ポーリングしても重複投入しない。`task:code` / `task:docs` / `task:tests` ラベルからタスク種別を決め、無ければ `code`、base ブランチはリポジトリの既定ブランチ（default branch）とし、Issue のタイトルと本文は不信入力として build タスク契約に渡す。1 件の Issue の投入に失敗しても、その Issue を記録して後続の承認済み Issue の処理を続ける
+- Issue が close された、または `plan: approved` ラベルが外れた場合、その Issue に紐づく未実行（queued / running）の build タスクは不要になったものとして扱う。制御盤は Issue ポーリング時（および issues webhook の closed / `plan: approved` unlabeled 通知時）にそれらのタスクをキャンセルし、キャンセル済みタスクの提出は拒否する。close だけでなくラベルを外した場合も対象とし、すでに PR を作成・更新した build タスクと投稿済み review はキャンセルもロールバックもせず、作成済み PR は人間が扱う。キャンセル済みの build タスクがある Issue は、同じ Issue 番号で自動再投入しない
+- 運用者は運用者 API `POST /api/admin/tasks/cancel`（`{"task_id":"..."}`、および `POST /api/admin/tasks/{task_id}/cancel`）と CLI `zli-factory admin task cancel` で、queued / running の build・review タスクをキャンセルできる。キャンセルされたタスクはワーカーへ渡されず、実行中のワーカーが提出しても拒否され、PR の作成・更新や check run / コメント投稿は行わない。投稿済みのタスクはキャンセルできない。同じタスクへのキャンセル再送は成功として扱う
 - 制御盤はビルドタスクの作業ツリー（base スナップショット、base ポリシー、依頼内容）を配布する。ハーネスは作業ツリーで実装し、要約の `result.json` と差分を CLI で提出する
 - 制御盤が事前ゲート（結果スキーマ、変更パスが許可範囲内、保護パスなし、変更上限、Secret 検査、対象タスク種別）を通した候補だけを GitHub App で draft PR にする。失敗試行では PR を開かない
 - 1 タスク 1 PR。fix round は新しい PR を作らず、同じ draft PR の head ブランチに現在の head を親とするコミットを追加して更新する

@@ -4,9 +4,9 @@ use reqwest::Method;
 use serde::de::DeserializeOwned;
 use std::time::Duration;
 use zli_factory_worker::{
-    ApiError, BuildSubmitResponse, ErrorKind, NextTaskResponse, Result, SubmitBuildRequest,
-    SubmitRequest, SubmitResponse, TaskActionRequest, TaskActionResponse, WorkerError,
-    WorkerStatus,
+    ApiError, BuildSubmitResponse, CancelTaskResponse, ErrorKind, NextTaskResponse, Result,
+    SubmitBuildRequest, SubmitRequest, SubmitResponse, TaskActionRequest, TaskActionResponse,
+    WorkerError, WorkerStatus,
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -112,6 +112,14 @@ impl ApiClient {
 
     pub fn fail_task(&self, task_id: &str, fencing_token: u64) -> Result<TaskActionResponse> {
         self.task_action("/api/tasks/fail", task_id, fencing_token)
+    }
+
+    pub fn cancel_task(&self, task_id: &str) -> Result<CancelTaskResponse> {
+        self.request(
+            Method::POST,
+            "/api/admin/tasks/cancel",
+            Some(serde_json::json!({ "task_id": task_id })),
+        )
     }
 }
 
@@ -374,6 +382,27 @@ mod tests {
         assert_eq!(sent["changes"][0]["status"], "M");
         assert_eq!(sent["changes"][0]["content_base64"], "aGk=");
         assert_eq!(sent["harness"], "opencode");
+    }
+
+    #[test]
+    fn cancel_task_posts_to_admin_endpoint_with_bearer_and_json_body() {
+        let body = r#"{"task_id":"task-000001","status":"cancelled"}"#;
+        let (url, handle) = mock_server("200 OK", body);
+        let client = ApiClient::new(&url, "admin-token-value").unwrap();
+        let response = client.cancel_task("task-000001").unwrap();
+        let raw = handle.join().unwrap();
+
+        assert_eq!(response.task_id, "task-000001");
+        assert_eq!(response.status, "cancelled");
+
+        let (head, request_body) = raw.split_once("\r\n\r\n").unwrap();
+        let request_line = head.lines().next().unwrap();
+        assert_eq!(request_line, "POST /api/admin/tasks/cancel HTTP/1.1");
+        let lower = head.to_ascii_lowercase();
+        assert!(lower.contains("authorization: bearer admin-token-value"));
+        assert!(lower.contains("content-type: application/json"));
+        let sent: serde_json::Value = serde_json::from_str(request_body).unwrap();
+        assert_eq!(sent["task_id"], "task-000001");
     }
 
     #[test]

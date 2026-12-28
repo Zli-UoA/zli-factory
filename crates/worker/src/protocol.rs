@@ -111,6 +111,13 @@ pub struct TaskActionResponse {
     pub status: String,
 }
 
+/// 運用者によるタスクキャンセルの結果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelTaskResponse {
+    pub task_id: String,
+    pub status: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerStatus {
     pub worker_id: String,

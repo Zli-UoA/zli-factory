@@ -138,16 +138,19 @@ impl FakeForge {
     }
 
     pub fn put_issue(&self, repo: &str, issue: ForgeIssue) {
-        self.state
-            .lock()
-            .unwrap()
-            .issues
-            .entry(repo.to_string())
-            .or_default()
-            .push(StoredIssue {
+        let mut state = self.state.lock().unwrap();
+        let issues = state.issues.entry(repo.to_string()).or_default();
+        if let Some(existing) = issues
+            .iter_mut()
+            .find(|stored| !stored.is_pull_request && stored.issue.number == issue.number)
+        {
+            existing.issue = issue;
+        } else {
+            issues.push(StoredIssue {
                 issue,
                 is_pull_request: false,
             });
+        }
     }
 
     pub fn put_pull_request_issue(&self, repo: &str, issue: ForgeIssue) {
