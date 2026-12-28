@@ -19,6 +19,8 @@
 - Phase 2 自律レーンの MVP（Issue の `plan: approved` / 運用者 API からの build タスク投入、事前ゲート、GitHub App による draft PR 作成、別 worker owner の独立レビュー、base ポリシーと必須チェックに基づく auto-merge 判定・squash merge、管理 API と定期判定）を実装し、zli-factory 自身の `.agents/factory.json` と CI を追加した。zli-factory 自身のドキュメント更新を build タスクとして実行し、独立レビューと auto-merge までを dogfooding する
 - Issue の `plan: approved` ラベルを制御盤が定期ポーリングして build タスクを自動投入する経路を実装した。open かつ `plan: approved` 付きの Issue を取得し、同じ Issue 番号の build タスクが既にある場合は重複投入しない。`task:code` / `task:docs` / `task:tests` ラベルから task_type を決め（無ければ `code`）、base ブランチはリポジトリの既定ブランチ（default branch）、Issue 本文は不信入力として build タスク契約に渡す。1 件の Issue の投入に失敗しても記録して後続の承認済み Issue の処理を続ける。`POST /api/admin/issues/poll` と `serve --issue-poll-interval-seconds`（既定 60 秒、0 で無効）から起動できる。GitHub アダプターは label の URL エンコード、ページング、PR 除外、body null を mock HTTP で確認した
 - Phase 2 の fix round を実装した。review の verdict が `changes_required`、または必須 CI check が完了して失敗した場合に、base ポリシーの `limits.max_fix_rounds` の範囲で同じ draft PR の head ブランチを更新する fix build タスクを制御盤が自動投入し、事前ゲート通過後に現在の head を親とするコミットを追加する。未完了・重複中の fix は投入せず、`needs_human` / `abstain`、CI 未完了、review 未記録、保護パス・Secret・許可外パス違反、上限超過は人間へエスカレーションする。fix 後は新しい head で独立レビューを再実行し、pass と必須 CI 成功後に auto-merge する
+- Issue 駆動の自律フロー（`plan: approved` Issue のポーリング → 常駐ビルダーによる build → draft PR → 常駐レビュアーによる独立レビュー → CI → auto-merge）が、実 Issue で人手なしに完走した（Issue #10 → PR #11、Issue #13 → PR #14）
+- 常駐ワーカー（ビルダー / レビュアー）と制御盤の定期処理（Issue ポーリング、auto-merge 判定）の運用を開始した。auto-merge の定期判定はマージ済みの PR を対象外にする
 - 2 種類以上のハーネス確認、テスト用リポジトリでの本格 shadow 運用、評価ラベル付けはこれから
 
 ## フェーズ計画
