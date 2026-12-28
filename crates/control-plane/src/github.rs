@@ -4166,8 +4166,9 @@ mod tests {
                 ("GET".to_string(), "/repos/octo/demo/pulls/42".to_string()),
             ]
         );
-        assert!(!requests.iter().any(|request| request.path == "/graphql"
-            || request.path.ends_with("/merge")));
+        assert!(!requests
+            .iter()
+            .any(|request| request.path == "/graphql" || request.path.ends_with("/merge")));
     }
 
     #[test]
