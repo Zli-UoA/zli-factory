@@ -618,6 +618,7 @@ mod tests {
                 body: "Details".to_string(),
                 issue_number: 12,
                 task_type: "code".to_string(),
+                request_kind: "implement".to_string(),
             },
             policy_files: vec![TaskFile {
                 path: ".agents/factory.json".to_string(),
@@ -651,7 +652,7 @@ mod tests {
         assert_eq!(request.fencing_token, 4);
         assert_eq!(
             request.result_json,
-            "{\"summary\":\"plan\",\"paths\":[\"src/app.js\"]}"
+            "{\"summary\":\"plan\",\"paths\":[\"src/app.js\"],\"acceptance_criteria\":[],\"test_plan\":[],\"risks\":[],\"task_breakdown\":[],\"open_questions\":[]}"
         );
 
         fs::write(

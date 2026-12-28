@@ -14,6 +14,9 @@ pub struct TaskMetadata {
     pub schema_version: String,
     #[serde(default = "default_task_kind")]
     pub task_kind: String,
+    /// plan タスクの要求種別（`consult` / `design` / `implement`）。plan 以外では None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_kind: Option<String>,
     pub repo: String,
     pub base_sha: String,
     pub head_sha: String,

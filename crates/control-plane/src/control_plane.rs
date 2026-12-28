@@ -23,9 +23,9 @@ use zli_factory_worker::fs_safe::sha256_hex;
 use zli_factory_worker::{
     build_plan_task_package, build_task_package, validate_build_result_with_secrets,
     validate_plan_result_with_secrets, BuildSubmitRequest, BuildSubmitResponse, BuildTaskInput,
-    BuildTaskSpec, CiState, PlanResult, PlanSubmitResponse, PlanTaskInput, PlanTaskSpec,
-    PostedSummary, SubmitRequest, SubmitResponse, TaskActionResponse, TaskEnvelope, TaskFile,
-    TaskPackageFile, TaskPackageInput, WorkerStatus,
+    BuildTaskSpec, CiState, PlanResult, PlanSubmitResponse, PlanTaskBreakdown, PlanTaskInput,
+    PlanTaskSpec, PostedSummary, SubmitRequest, SubmitResponse, TaskActionResponse, TaskEnvelope,
+    TaskFile, TaskPackageFile, TaskPackageInput, WorkerStatus,
 };
 pub use zli_factory_worker::{
     AutoMergeMetrics, BuildMetrics, MetricsReport, PlanMetrics, QueueMetrics, ReviewMetrics,
@@ -39,10 +39,22 @@ const REVIEW_HEAD_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Issue の plan 承認ラベル。人間が計画を明示的に承認するときに付ける。
 pub const PLAN_APPROVED_LABEL: &str = "plan: approved";
+/// 却下ラベル。付いている Issue は plan / build の自動処理と再計画を行わない。
+pub const PLAN_REJECTED_LABEL: &str = "plan: rejected";
+/// 再計画を要求するラベル。未実行タスクがなければ 1 回だけ再計画する。
+pub const PLAN_REPLAN_LABEL: &str = "plan: replan";
+/// Issue の要求種別ラベル。相談・設計・実装依頼を区別する。
+pub const REQUEST_CONSULT_LABEL: &str = "request:consult";
+pub const REQUEST_DESIGN_LABEL: &str = "request:design";
+pub const REQUEST_IMPLEMENT_LABEL: &str = "request:implement";
 /// build タスクの既定 base ブランチ。
 pub const DEFAULT_BUILD_BASE_BRANCH: &str = "main";
 /// 計画コメントに付けるマーカー。
 const PLAN_COMMENT_MARKER: &str = "<!-- zli-factory-plan -->";
+
+fn default_request_kind() -> String {
+    "implement".to_string()
+}
 
 /// `enqueue_build_inner` へ渡す build タスク投入の入力。
 struct BuildEnqueueRequest<'a> {
@@ -52,7 +64,7 @@ struct BuildEnqueueRequest<'a> {
     body: &'a str,
     issue_number: Option<u64>,
     task_type: Option<&'a str>,
-    plan_context: Option<(&'a str, &'a [String])>,
+    plan_context: Option<&'a PlanResult>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -266,6 +278,9 @@ pub struct PlanRecord {
     pub issue_number: Option<u64>,
     pub title: String,
     pub task_type: String,
+    /// "consult" / "design" / "implement"
+    #[serde(default = "default_request_kind")]
+    pub request_kind: String,
     /// "queued" / "running" / "awaiting_human" / "auto_approved"
     pub status: String,
     pub comment_id: Option<String>,
@@ -276,6 +291,16 @@ pub struct PlanRecord {
     pub harness: Option<String>,
     pub harness_version: Option<String>,
     pub model: Option<String>,
+    #[serde(default)]
+    pub acceptance_criteria: Vec<String>,
+    #[serde(default)]
+    pub test_plan: Vec<String>,
+    #[serde(default)]
+    pub risks: Vec<String>,
+    #[serde(default)]
+    pub task_breakdown: Vec<PlanTaskBreakdown>,
+    #[serde(default)]
+    pub open_questions: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -441,6 +466,8 @@ struct PlanInfo {
     issue_number: Option<u64>,
     base_branch: String,
     task_type: String,
+    #[serde(default = "default_request_kind")]
+    request_kind: String,
     outcome: Option<PlanOutcome>,
 }
 
@@ -455,6 +482,18 @@ struct PlanOutcome {
     result_json: String,
     summary: String,
     paths: Vec<String>,
+    #[serde(default = "default_request_kind")]
+    request_kind: String,
+    #[serde(default)]
+    acceptance_criteria: Vec<String>,
+    #[serde(default)]
+    test_plan: Vec<String>,
+    #[serde(default)]
+    risks: Vec<String>,
+    #[serde(default)]
+    task_breakdown: Vec<PlanTaskBreakdown>,
+    #[serde(default)]
+    open_questions: Vec<String>,
     #[serde(default)]
     harness: Option<String>,
     #[serde(default)]
@@ -1405,8 +1444,13 @@ impl ControlPlane {
 
     /// open な Issue をポーリングし、必要な plan / build タスクを投入する。
     ///
+    /// ラベルの優先順位は `plan: approved` > `plan: rejected` > `plan: replan` > 通常の plan。
     /// - `plan: approved` ラベルが付いた Issue は人間承認済みとして build タスク化する
-    /// - ラベルのない Issue は、base ポリシーで plan が有効な場合だけ plan タスク化する
+    /// - `plan: rejected` が付いた Issue（approved なし）は却下済みとして何も投入せず、
+    ///   未実行の plan / build タスクをキャンセルする
+    /// - `plan: replan` ラベルが付いた Issue は未実行の plan / build タスクがなければ
+    ///   ラベルを外して新しい plan タスクを 1 回だけ投入する
+    /// - それ以外の Issue は、base ポリシーで plan が有効な場合だけ plan タスク化する
     /// - 同じ Issue に plan / build タスクが既にある場合は重複投入しない
     pub fn poll_issues(&self, repo: &str) -> Result<Vec<String>, ControlPlaneError> {
         let repo = repo.trim();
@@ -1440,9 +1484,29 @@ impl ControlPlane {
             })
             .map(|issue| issue.number)
             .collect();
+        // 人間の plan: approved は plan: rejected より優先する（既存挙動維持）。
+        // それ以外の rejected Issue は却下済みとして自動処理しない。
+        let rejected_issues: BTreeSet<u64> = issues
+            .iter()
+            .filter(|issue| {
+                issue.state == "open"
+                    && !approved_issues.contains(&issue.number)
+                    && issue
+                        .labels
+                        .iter()
+                        .any(|label| label == PLAN_REJECTED_LABEL)
+            })
+            .map(|issue| issue.number)
+            .collect();
         // close や plan: approved ラベル削除で承認が外れた Issue の未実行 build タスクを止める。
-        // plan タスクの自動承認で作られた build タスクはラベルなしでも有効なので残す。
-        let cancelled = self.cancel_unapproved_issue_tasks(repo, &open_issues, &approved_issues)?;
+        // plan タスクの自動承認で作られた build タスクはラベルなしでも有効なので残すが、
+        // plan: rejected の Issue は自動承認済みも含めて未実行タスクをキャンセルする。
+        let cancelled = self.cancel_unapproved_issue_tasks(
+            repo,
+            &open_issues,
+            &approved_issues,
+            &rejected_issues,
+        )?;
         if !cancelled.is_empty() {
             eprintln!(
                 "issue-poll {repo}: cancelled={} task_ids={}",
@@ -1463,18 +1527,23 @@ impl ControlPlane {
             if !processed.insert(issue.number) {
                 continue;
             }
+            if rejected_issues.contains(&issue.number) {
+                continue;
+            }
             let approved = issue
                 .labels
                 .iter()
                 .any(|label| label == PLAN_APPROVED_LABEL);
-            if !approved {
-                if self.has_any_task_for_issue(repo, issue.number) {
+            let wants_replan = issue.labels.iter().any(|label| label == PLAN_REPLAN_LABEL);
+            if approved {
+                if self.has_build_for_issue(repo, issue.number) {
                     continue;
                 }
-                if issue.labels.iter().any(|label| label == "plan: rejected") {
+            } else if wants_replan {
+                if self.has_active_task_for_issue(repo, issue.number) {
                     continue;
                 }
-            } else if self.has_build_for_issue(repo, issue.number) {
+            } else if self.has_any_task_for_issue(repo, issue.number) {
                 continue;
             }
             if base_branch.is_none() {
@@ -1560,13 +1629,28 @@ impl ControlPlane {
                 base_cache = Some(base);
             }
             let base = base_cache.clone().expect("plan base loaded");
+            let request_kind = issue_request_kind(&issue.labels);
+            if wants_replan {
+                if let Err(err) =
+                    self.forge
+                        .remove_issue_label(repo, issue.number, PLAN_REPLAN_LABEL)
+                {
+                    eprintln!(
+                        "issue-poll {repo}#{} の {PLAN_REPLAN_LABEL} ラベルを外せませんでした: {err}",
+                        issue.number
+                    );
+                    continue;
+                }
+            }
             match self.enqueue_plan_with_base(
                 repo,
                 &issue.title,
                 &issue.body,
                 issue.number,
                 task_type,
+                request_kind,
                 base,
+                wants_replan,
             ) {
                 Ok((task_id, was_created)) => {
                     if was_created {
@@ -1623,6 +1707,7 @@ impl ControlPlane {
         repo: &str,
         open_issues: &BTreeSet<u64>,
         approved_issues: &BTreeSet<u64>,
+        rejected_issues: &BTreeSet<u64>,
     ) -> Result<Vec<String>, ControlPlaneError> {
         let mut state = self.state.lock().unwrap();
         let now = self.now();
@@ -1640,7 +1725,7 @@ impl ControlPlane {
                 else {
                     return false;
                 };
-                if !open_issues.contains(&issue_number) {
+                if !open_issues.contains(&issue_number) || rejected_issues.contains(&issue_number) {
                     return true;
                 }
                 !approved_issues.contains(&issue_number)
@@ -1648,7 +1733,7 @@ impl ControlPlane {
             })
             .filter_map(|task| task.build.as_ref().and_then(|build| build.issue_number))
             .collect();
-        let closed_plan_issues: BTreeSet<u64> = state
+        let plan_cancel_issues: BTreeSet<u64> = state
             .tasks
             .values()
             .filter(|task| {
@@ -1657,20 +1742,23 @@ impl ControlPlane {
                     && matches!(task.state, TaskState::Queued | TaskState::Running)
             })
             .filter_map(|task| task.plan.as_ref().and_then(|plan| plan.issue_number))
-            .filter(|issue_number| !open_issues.contains(issue_number))
+            .filter(|issue_number| {
+                !open_issues.contains(issue_number) || rejected_issues.contains(issue_number)
+            })
             .collect();
         let mut cancelled = Vec::new();
         for issue_number in issue_numbers {
+            let include_plan = rejected_issues.contains(&issue_number);
             cancelled.extend(cancel_issue_tasks_locked(
                 &mut state,
                 repo,
                 issue_number,
                 now,
                 "task_cancelled_issue_unapproved",
-                false,
+                include_plan,
             ));
         }
-        for issue_number in closed_plan_issues {
+        for issue_number in plan_cancel_issues {
             cancelled.extend(cancel_issue_tasks_locked(
                 &mut state,
                 repo,
@@ -1747,6 +1835,14 @@ impl ControlPlane {
         })
     }
 
+    fn has_active_task_for_issue(&self, repo: &str, issue_number: u64) -> bool {
+        let state = self.state.lock().unwrap();
+        state
+            .tasks
+            .values()
+            .any(|task| task_active_for_issue(task, repo, issue_number))
+    }
+
     /// 未承認の Issue から plan タスクを投入する。
     pub fn enqueue_plan(
         &self,
@@ -1786,10 +1882,20 @@ impl ControlPlane {
             .forge
             .fetch_build_base(repo, base_branch)
             .map_err(|err| ControlPlaneError::Forge(err.to_string()))?;
-        self.enqueue_plan_with_base(repo, title, body, issue_number, task_type, base)
-            .map(|(task_id, _)| task_id)
+        self.enqueue_plan_with_base(
+            repo,
+            title,
+            body,
+            issue_number,
+            task_type,
+            "implement",
+            base,
+            false,
+        )
+        .map(|(task_id, _)| task_id)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn enqueue_plan_with_base(
         &self,
         repo: &str,
@@ -1797,7 +1903,9 @@ impl ControlPlane {
         body: &str,
         issue_number: u64,
         task_type: &str,
+        request_kind: &str,
         base: BuildBase,
+        allow_existing_finished: bool,
     ) -> Result<(String, bool), ControlPlaneError> {
         let repo = repo.trim();
         validate_repo_arg(repo)?;
@@ -1809,12 +1917,17 @@ impl ControlPlane {
                 "invalid issue number".to_string(),
             ));
         }
-        {
-            let state = self.state.lock().unwrap();
-            if let Some(existing) = state.tasks.values().find(|task| {
+        let conflicts = |task: &TaskRecord| {
+            if allow_existing_finished {
+                task_active_for_issue(task, repo, issue_number)
+            } else {
                 task_matches_issue(task, repo, issue_number)
                     || task_matches_plan_issue(task, repo, issue_number)
-            }) {
+            }
+        };
+        {
+            let state = self.state.lock().unwrap();
+            if let Some(existing) = state.tasks.values().find(|task| conflicts(task)) {
                 return Ok((existing.id.clone(), false));
             }
         }
@@ -1827,6 +1940,7 @@ impl ControlPlane {
             body: body.to_string(),
             issue_number,
             task_type: task_type.to_string(),
+            request_kind: request_kind.to_string(),
         };
         let input = PlanTaskInput {
             spec,
@@ -1835,10 +1949,7 @@ impl ControlPlane {
         };
         let (metadata, files) = build_plan_task_package(input).map_err(map_worker_error)?;
         let mut state = self.state.lock().unwrap();
-        if let Some(existing) = state.tasks.values().find(|task| {
-            task_matches_issue(task, repo, issue_number)
-                || task_matches_plan_issue(task, repo, issue_number)
-        }) {
+        if let Some(existing) = state.tasks.values().find(|task| conflicts(task)) {
             return Ok((existing.id.clone(), false));
         }
         state.next_task += 1;
@@ -1866,6 +1977,7 @@ impl ControlPlane {
                 issue_number: Some(issue_number),
                 base_branch,
                 task_type: task_type.to_string(),
+                request_kind: request_kind.to_string(),
                 outcome: None,
             }),
             files,
@@ -1887,11 +1999,7 @@ impl ControlPlane {
         Ok((task_id, true))
     }
 
-    fn plan_context_for_issue(
-        &self,
-        repo: &str,
-        issue_number: u64,
-    ) -> Option<(String, Vec<String>)> {
+    fn plan_context_for_issue(&self, repo: &str, issue_number: u64) -> Option<PlanResult> {
         let state = self.state.lock().unwrap();
         let mut plans: Vec<(&String, &PlanOutcome)> = state
             .tasks
@@ -1907,9 +2015,15 @@ impl ControlPlane {
             })
             .collect();
         plans.sort_by(|a, b| a.0.cmp(b.0));
-        plans
-            .last()
-            .map(|(_, outcome)| (outcome.summary.clone(), outcome.paths.clone()))
+        plans.last().map(|(_, outcome)| PlanResult {
+            summary: outcome.summary.clone(),
+            paths: outcome.paths.clone(),
+            acceptance_criteria: outcome.acceptance_criteria.clone(),
+            test_plan: outcome.test_plan.clone(),
+            risks: outcome.risks.clone(),
+            task_breakdown: outcome.task_breakdown.clone(),
+            open_questions: outcome.open_questions.clone(),
+        })
     }
 
     /// 承認済みの build タスクを投入する（運用者 API または `plan: approved` issue）。
@@ -1976,10 +2090,10 @@ impl ControlPlane {
             base_branch
         };
         let plan_body = match plan_context {
-            Some((summary, paths)) => Some(body_with_plan(body, summary, paths)),
+            Some(plan) => Some(body_with_plan(body, plan)),
             None => issue_number
                 .and_then(|issue_number| self.plan_context_for_issue(repo, issue_number))
-                .map(|(summary, paths)| body_with_plan(body, &summary, &paths)),
+                .map(|plan| body_with_plan(body, &plan)),
         };
         let body = plan_body.as_deref().unwrap_or(body);
         let title = title.trim();
@@ -2775,8 +2889,6 @@ impl ControlPlane {
         let result =
             validate_plan_result_with_secrets(request.result_json.as_bytes(), &[token.to_string()])
                 .map_err(|err| ControlPlaneError::Validation(err.to_string()))?;
-        let mut reasons = plan_auto_approval_reasons(&config, &plan.task_type, &result.paths);
-        let auto_eligible = reasons.is_empty();
         let open_issues = self
             .forge
             .fetch_open_issues(&repo)
@@ -2786,6 +2898,20 @@ impl ControlPlane {
                 "issue is not open".to_string(),
             ));
         }
+        // ラベルの取得に失敗した場合や Issue が未登録の場合はラベルなしとして扱う。
+        let issue_rejected = self
+            .forge
+            .fetch_open_issues_with_label(&repo, PLAN_REJECTED_LABEL)
+            .map(|issues| issues.iter().any(|issue| issue.number == issue_number))
+            .unwrap_or(false);
+        let mut reasons =
+            plan_auto_approval_reasons(&config, &plan.request_kind, &plan.task_type, &result);
+        if issue_rejected {
+            reasons.push(format!("issue has `{PLAN_REJECTED_LABEL}` label"));
+            reasons.sort();
+            reasons.dedup();
+        }
+        let auto_eligible = reasons.is_empty();
 
         // build 投入やコメント投稿の前に、認証・状態・lease を再確認する。
         {
@@ -2848,7 +2974,7 @@ impl ControlPlane {
                 body: &plan.body,
                 issue_number: Some(issue_number),
                 task_type: Some(&plan.task_type),
-                plan_context: Some((&result.summary, &result.paths)),
+                plan_context: Some(&result),
             }) {
                 Ok((task_id, was_created)) => {
                     let reusable = was_created || {
@@ -2874,7 +3000,12 @@ impl ControlPlane {
         } else {
             "awaiting_human"
         };
-        let comment_body = plan_comment_body(&result, build_task_id.is_some());
+        let comment_body = plan_comment_body(
+            &result,
+            &plan.request_kind,
+            build_task_id.is_some(),
+            &reasons,
+        );
 
         let now = self.now();
         let outcome_result: Result<PlanSubmitResponse, ControlPlaneError> = (|| {
@@ -2938,6 +3069,12 @@ impl ControlPlane {
                 result_json: request.result_json.clone(),
                 summary: result.summary.clone(),
                 paths: result.paths.clone(),
+                request_kind: plan.request_kind.clone(),
+                acceptance_criteria: result.acceptance_criteria.clone(),
+                test_plan: result.test_plan.clone(),
+                risks: result.risks.clone(),
+                task_breakdown: result.task_breakdown.clone(),
+                open_questions: result.open_questions.clone(),
                 harness: request.harness.clone(),
                 harness_version: request.harness_version.clone(),
                 model: request.model.clone(),
@@ -3999,6 +4136,7 @@ impl ControlPlane {
                     issue_number: plan.issue_number,
                     title: plan.title.clone(),
                     task_type: plan.task_type.clone(),
+                    request_kind: plan.request_kind.clone(),
                     status,
                     comment_id: outcome.and_then(|outcome| outcome.comment_id.clone()),
                     build_task_id: outcome.and_then(|outcome| outcome.build_task_id.clone()),
@@ -4012,6 +4150,21 @@ impl ControlPlane {
                     harness: outcome.and_then(|outcome| outcome.harness.clone()),
                     harness_version: outcome.and_then(|outcome| outcome.harness_version.clone()),
                     model: outcome.and_then(|outcome| outcome.model.clone()),
+                    acceptance_criteria: outcome
+                        .map(|outcome| outcome.acceptance_criteria.clone())
+                        .unwrap_or_default(),
+                    test_plan: outcome
+                        .map(|outcome| outcome.test_plan.clone())
+                        .unwrap_or_default(),
+                    risks: outcome
+                        .map(|outcome| outcome.risks.clone())
+                        .unwrap_or_default(),
+                    task_breakdown: outcome
+                        .map(|outcome| outcome.task_breakdown.clone())
+                        .unwrap_or_default(),
+                    open_questions: outcome
+                        .map(|outcome| outcome.open_questions.clone())
+                        .unwrap_or_default(),
                 })
             })
             .collect();
@@ -4279,10 +4432,57 @@ fn cancel_issue_tasks_locked(
     targets.into_iter().map(|(task_id, _)| task_id).collect()
 }
 
-fn plan_comment_body(result: &PlanResult, auto_eligible: bool) -> String {
+fn request_kind_label(request_kind: &str) -> &'static str {
+    match request_kind {
+        "consult" => "consult（相談）",
+        "design" => "design（設計）",
+        "implement" => "implement（実装依頼）",
+        _ => "unknown",
+    }
+}
+
+fn push_plan_item_section(lines: &mut Vec<String>, title: &str, items: &[String]) {
+    if items.is_empty() {
+        return;
+    }
+    lines.push(format!("### {title}"));
+    for item in items {
+        let mut item_lines = item.trim().lines();
+        if let Some(first) = item_lines.next() {
+            lines.push(format!("- {first}"));
+            for continuation in item_lines {
+                lines.push(format!("  {continuation}"));
+            }
+        }
+    }
+    lines.push(String::new());
+}
+
+fn push_plan_breakdown_section(lines: &mut Vec<String>, task_breakdown: &[PlanTaskBreakdown]) {
+    if task_breakdown.is_empty() {
+        return;
+    }
+    lines.push("### タスク分割案".to_string());
+    for item in task_breakdown {
+        lines.push(format!("- {}", item.title.trim()));
+        for path in &item.paths {
+            lines.push(format!("  - `{path}`"));
+        }
+    }
+    lines.push(String::new());
+}
+
+fn plan_comment_body(
+    result: &PlanResult,
+    request_kind: &str,
+    auto_eligible: bool,
+    reasons: &[String],
+) -> String {
     let mut lines = vec![
         PLAN_COMMENT_MARKER.to_string(),
         "## zli-factory の計画".to_string(),
+        String::new(),
+        format!("要求種別: {}", request_kind_label(request_kind)),
         String::new(),
         result.summary.trim().to_string(),
         String::new(),
@@ -4296,6 +4496,11 @@ fn plan_comment_body(result: &PlanResult, auto_eligible: bool) -> String {
         }
     }
     lines.push(String::new());
+    push_plan_item_section(&mut lines, "受け入れ条件", &result.acceptance_criteria);
+    push_plan_item_section(&mut lines, "テスト方針", &result.test_plan);
+    push_plan_item_section(&mut lines, "リスク", &result.risks);
+    push_plan_breakdown_section(&mut lines, &result.task_breakdown);
+    push_plan_item_section(&mut lines, "確認が必要な点", &result.open_questions);
     if auto_eligible {
         lines.push(
             "base ポリシーで事前承認された範囲内のため、この計画は自動承認されます。".to_string(),
@@ -4305,16 +4510,44 @@ fn plan_comment_body(result: &PlanResult, auto_eligible: bool) -> String {
             "人間の承認が必要です。承認する場合は Issue に `plan: approved` ラベルを付けてください。"
                 .to_string(),
         );
+        if !reasons.is_empty() {
+            lines.push(String::new());
+            lines.push("### 自動承認しなかった理由".to_string());
+            for reason in reasons {
+                lines.push(format!("- {reason}"));
+            }
+        }
     }
     lines.join("\n")
 }
 
 fn plan_auto_approval_reasons(
     config: &FactoryConfig,
+    request_kind: &str,
     task_type: &str,
-    paths: &[String],
+    result: &PlanResult,
 ) -> Vec<String> {
     let mut reasons = Vec::new();
+    match request_kind {
+        "implement" => {}
+        "consult" => {
+            reasons.push("request kind consult requires human decision".to_string());
+        }
+        "design" => {
+            reasons.push("request kind design requires human approval".to_string());
+        }
+        other => {
+            reasons.push(format!("request kind {other:?} requires human approval"));
+        }
+    }
+    if !result.open_questions.is_empty() {
+        reasons
+            .push("plan has open questions (open_questions) requiring human decision".to_string());
+    }
+    if result.acceptance_criteria.is_empty() {
+        reasons.push("plan has no acceptance criteria (acceptance_criteria)".to_string());
+    }
+    let paths = &result.paths;
     if !config.auto_merge.enabled {
         reasons.push("auto_merge is disabled by base policy".to_string());
     }
@@ -4389,13 +4622,40 @@ fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> &str {
 ///
 /// `build_prompt` は本文を先頭 16,000 文字で切り詰めるため、計画を末尾に追記すると
 /// 長い Issue 本文で計画が失われる。また、追記後の本文が 64 KiB を超えないようにする。
-fn body_with_plan(issue_body: &str, summary: &str, paths: &[String]) -> String {
+fn body_with_plan(issue_body: &str, plan_result: &PlanResult) -> String {
     let mut plan = String::from("## zli-factory の計画（承認済み）\n\n");
-    plan.push_str(summary.trim());
-    if !paths.is_empty() {
+    plan.push_str(plan_result.summary.trim());
+    if !plan_result.paths.is_empty() {
         plan.push_str("\n\n### 変更予定パス\n");
-        for path in paths {
+        for path in &plan_result.paths {
             plan.push_str(&format!("- `{path}`\n"));
+        }
+    }
+    if !plan_result.acceptance_criteria.is_empty() {
+        plan.push_str("\n### 受け入れ条件\n");
+        for item in &plan_result.acceptance_criteria {
+            plan.push_str(&format!("- {}\n", item.trim()));
+        }
+    }
+    if !plan_result.test_plan.is_empty() {
+        plan.push_str("\n### テスト方針\n");
+        for item in &plan_result.test_plan {
+            plan.push_str(&format!("- {}\n", item.trim()));
+        }
+    }
+    if !plan_result.risks.is_empty() {
+        plan.push_str("\n### リスク\n");
+        for item in &plan_result.risks {
+            plan.push_str(&format!("- {}\n", item.trim()));
+        }
+    }
+    if !plan_result.task_breakdown.is_empty() {
+        plan.push_str("\n### タスク分割案\n");
+        for item in &plan_result.task_breakdown {
+            plan.push_str(&format!("- {}\n", item.title.trim()));
+            for path in &item.paths {
+                plan.push_str(&format!("  - `{path}`\n"));
+            }
         }
     }
 
@@ -4444,6 +4704,12 @@ fn task_matches_plan_issue(task: &TaskRecord, repo: &str, issue_number: u64) -> 
     task.task_kind == TaskKind::Plan
         && task.repo == repo
         && task.plan.as_ref().and_then(|plan| plan.issue_number) == Some(issue_number)
+}
+
+fn task_active_for_issue(task: &TaskRecord, repo: &str, issue_number: u64) -> bool {
+    matches!(task.state, TaskState::Queued | TaskState::Running)
+        && (task_matches_issue(task, repo, issue_number)
+            || task_matches_plan_issue(task, repo, issue_number))
 }
 
 fn validate_repo_arg(repo: &str) -> Result<(), ControlPlaneError> {
@@ -4509,6 +4775,20 @@ fn issue_task_type(labels: &[String]) -> &'static str {
         }
     }
     "code"
+}
+
+/// Issue の要求種別をラベルから決める。複数ある場合は consult > design > implement の優先。
+fn issue_request_kind(labels: &[String]) -> &'static str {
+    if labels.iter().any(|label| label == REQUEST_CONSULT_LABEL) {
+        return "consult";
+    }
+    if labels.iter().any(|label| label == REQUEST_DESIGN_LABEL) {
+        return "design";
+    }
+    if labels.iter().any(|label| label == REQUEST_IMPLEMENT_LABEL) {
+        return "implement";
+    }
+    "implement"
 }
 
 fn build_outcome_response(task_id: &str, outcome: &BuildOutcome) -> BuildSubmitResponse {
@@ -8057,8 +8337,15 @@ mod tests {
             .iter()
             .any(|file| file.path == "repo/crates/app/src/lib.rs"));
 
-        let result =
-            r#"{"summary":"value を 2 に変更する計画です","paths":["crates/app/src/lib.rs"]}"#;
+        let result = r#"{
+            "summary":"value を 2 に変更する計画です",
+            "paths":["crates/app/src/lib.rs"],
+            "acceptance_criteria":["value が 2 になる"],
+            "test_plan":["既存テストと新しいテストを実行する"],
+            "risks":["呼び出し元の期待値が変わる"],
+            "task_breakdown":[{"title":"実装とテスト","paths":["crates/app/src/lib.rs"]}],
+            "open_questions":[]
+        }"#;
         let response = plane
             .submit_plan_result(
                 "builder-token-123",
@@ -8077,6 +8364,18 @@ mod tests {
         assert!(comments[0].body.contains("value を 2 に変更する計画です"));
         assert!(comments[0].body.contains("crates/app/src/lib.rs"));
         assert!(comments[0].body.contains("自動承認"));
+        assert!(comments[0].body.contains("要求種別: implement（実装依頼）"));
+        assert!(comments[0].body.contains("### 受け入れ条件"));
+        assert!(comments[0].body.contains("value が 2 になる"));
+        assert!(comments[0].body.contains("### テスト方針"));
+        assert!(comments[0]
+            .body
+            .contains("既存テストと新しいテストを実行する"));
+        assert!(comments[0].body.contains("### リスク"));
+        assert!(comments[0].body.contains("呼び出し元の期待値が変わる"));
+        assert!(comments[0].body.contains("### タスク分割案"));
+        assert!(comments[0].body.contains("実装とテスト"));
+        assert!(!comments[0].body.contains("### 確認が必要な点"));
 
         let records = plane.plan_records(Some("Zli-UoA/zoo2"));
         assert_eq!(records[0].status, "auto_approved");
@@ -8084,6 +8383,21 @@ mod tests {
             records[0].build_task_id.as_deref(),
             Some(build_task_id.as_str())
         );
+        assert_eq!(records[0].request_kind, "implement");
+        assert_eq!(records[0].acceptance_criteria, vec!["value が 2 になる"]);
+        assert_eq!(
+            records[0].test_plan,
+            vec!["既存テストと新しいテストを実行する"]
+        );
+        assert_eq!(records[0].risks, vec!["呼び出し元の期待値が変わる"]);
+        assert_eq!(
+            records[0].task_breakdown,
+            vec![PlanTaskBreakdown {
+                title: "実装とテスト".to_string(),
+                paths: vec!["crates/app/src/lib.rs".to_string()],
+            }]
+        );
+        assert!(records[0].open_questions.is_empty());
         assert!(records[0].result_json.is_some());
 
         // 再ポーリングしても plan も build も重複投入しない
@@ -8100,6 +8414,14 @@ mod tests {
         let build_md = task_file_text(&build_task, "task.md");
         assert!(build_md.contains("value を 2 に変更する計画です"));
         assert!(build_md.contains("## zli-factory の計画（承認済み）"));
+        assert!(build_md.contains("### 受け入れ条件"));
+        assert!(build_md.contains("value が 2 になる"));
+        assert!(build_md.contains("### テスト方針"));
+        assert!(build_md.contains("既存テストと新しいテストを実行する"));
+        assert!(build_md.contains("### リスク"));
+        assert!(build_md.contains("呼び出し元の期待値が変わる"));
+        assert!(build_md.contains("### タスク分割案"));
+        assert!(build_md.contains("実装とテスト"));
 
         // 同じ提出の再送は冪等で、コメントを重複投稿しない
         let repeated = plane
@@ -8124,8 +8446,7 @@ mod tests {
         );
         assert_eq!(plane.poll_issues("Zli-UoA/zoo2").unwrap().len(), 1);
         let plan_task = plane.next_task("builder-token-123").unwrap().unwrap();
-        let result =
-            r#"{"summary":"value を 2 に変更する計画です","paths":["crates/app/src/lib.rs"]}"#;
+        let result = r#"{"summary":"value を 2 に変更する計画です","paths":["crates/app/src/lib.rs"],"acceptance_criteria":["value が 2 になる"]}"#;
         let request = plan_result_request(&plan_task.task_id, plan_task.fencing_token, result);
 
         forge.set_fail_build_base(true);
@@ -8167,8 +8488,7 @@ mod tests {
         );
         assert_eq!(plane.poll_issues("Zli-UoA/zoo2").unwrap().len(), 1);
         let plan_task = plane.next_task("builder-token-123").unwrap().unwrap();
-        let result =
-            r#"{"summary":"value を 2 に変更する計画です","paths":["crates/app/src/lib.rs"]}"#;
+        let result = r#"{"summary":"value を 2 に変更する計画です","paths":["crates/app/src/lib.rs"],"acceptance_criteria":["value が 2 になる"]}"#;
         let request = plan_result_request(&plan_task.task_id, plan_task.fencing_token, result);
 
         forge.set_fail_issue_comments(true);
@@ -8207,10 +8527,16 @@ mod tests {
         );
         assert_eq!(plane.poll_issues("Zli-UoA/zoo2").unwrap().len(), 1);
         let plan_task = plane.next_task("builder-token-123").unwrap().unwrap();
-        let result = format!(
-            "{{\"summary\":\"out of scope plan\",\"paths\":[\"{}\"]}}",
-            "elsewhere/file.txt"
-        );
+        let result = serde_json::json!({
+            "summary": "out of scope plan",
+            "paths": ["elsewhere/file.txt"],
+            "acceptance_criteria": ["範囲外の変更が完了する"],
+            "test_plan": ["範囲外のテストを実行する"],
+            "risks": ["範囲外のリスク"],
+            "task_breakdown": [{"title": "範囲外の作業", "paths": ["elsewhere/file.txt"]}],
+            "open_questions": []
+        })
+        .to_string();
         let response = plane
             .submit_plan_result(
                 "builder-token-123",
@@ -8244,6 +8570,10 @@ mod tests {
         let build_md = task_file_text(&build_task, "task.md");
         assert!(build_md.contains("out of scope plan"));
         assert!(build_md.contains("elsewhere/file.txt"));
+        assert!(build_md.contains("範囲外の変更が完了する"));
+        assert!(build_md.contains("範囲外のテストを実行する"));
+        assert!(build_md.contains("範囲外のリスク"));
+        assert!(build_md.contains("範囲外の作業"));
         assert_eq!(forge.issue_comments().len(), 1);
     }
 
@@ -8258,8 +8588,7 @@ mod tests {
         );
         assert_eq!(plane.poll_issues("Zli-UoA/zoo2").unwrap().len(), 1);
         let plan_task = plane.next_task("builder-token-123").unwrap().unwrap();
-        let result =
-            r#"{"summary":"value を 2 に変更する計画です","paths":["crates/app/src/lib.rs"]}"#;
+        let result = r#"{"summary":"value を 2 に変更する計画です","paths":["crates/app/src/lib.rs"],"acceptance_criteria":["value が 2 になる"]}"#;
         let response = plane
             .submit_plan_result(
                 "builder-token-123",
@@ -8306,6 +8635,540 @@ mod tests {
         assert!(build_md.contains("out of scope plan"));
         assert!(build_md.contains("elsewhere/file.txt"));
         assert!(build_md.contains("xxxx"));
+    }
+
+    #[test]
+    fn request_labels_control_plan_auto_approval_and_priority() {
+        let cases: [(&[&str], &str, &str, Option<&str>); 6] = [
+            (&["task:code"], "implement", "auto_approved", None),
+            (
+                &["task:code", "request:implement"],
+                "implement",
+                "auto_approved",
+                None,
+            ),
+            (
+                &["task:code", "request:consult"],
+                "consult",
+                "awaiting_human",
+                Some("consult"),
+            ),
+            (
+                &["task:code", "request:design"],
+                "design",
+                "awaiting_human",
+                Some("design"),
+            ),
+            (
+                &[
+                    "task:code",
+                    "request:implement",
+                    "request:design",
+                    "request:consult",
+                ],
+                "consult",
+                "awaiting_human",
+                Some("consult"),
+            ),
+            (
+                &["task:code", "request:implement", "request:design"],
+                "design",
+                "awaiting_human",
+                Some("design"),
+            ),
+        ];
+        for (labels, expected_kind, expected_status, reason_fragment) in cases {
+            let (forge, _clock, plane) = setup_build_with_policy(plan_policy());
+            forge.put_issue(
+                "Zli-UoA/zoo2",
+                approved_issue(101, "Request issue", "body", labels),
+            );
+            assert_eq!(plane.poll_issues("Zli-UoA/zoo2").unwrap().len(), 1);
+            let plan_task = plane.next_task("builder-token-123").unwrap().unwrap();
+            let task_md = task_file_text(&plan_task, "task.md");
+            assert!(task_md.contains(&format!("request_kind: {expected_kind}")));
+            let records = plane.plan_records(Some("Zli-UoA/zoo2"));
+            assert_eq!(records[0].request_kind, expected_kind);
+
+            let result = serde_json::json!({
+                "summary": "実装計画",
+                "paths": ["crates/app/src/lib.rs"],
+                "acceptance_criteria": ["value が 2 になる"],
+                "task_breakdown": [{"title": "実装", "paths": ["crates/app/src/lib.rs"]}]
+            })
+            .to_string();
+            let response = plane
+                .submit_plan_result(
+                    "builder-token-123",
+                    plan_result_request(&plan_task.task_id, plan_task.fencing_token, &result),
+                )
+                .unwrap();
+            assert_eq!(response.status, expected_status, "{labels:?}");
+            match reason_fragment {
+                Some(fragment) => {
+                    assert!(
+                        response
+                            .reasons
+                            .iter()
+                            .any(|reason| reason.contains(fragment)),
+                        "{labels:?}: {:?}",
+                        response.reasons
+                    );
+                    assert!(response.build_task_id.is_none());
+                    assert!(plane.build_records(Some("Zli-UoA/zoo2")).is_empty());
+                    let comment = &forge.issue_comments()[0].body;
+                    assert!(comment.contains(&format!("要求種別: {expected_kind}")));
+                    assert!(!comment.contains("自動承認されます"));
+                }
+                None => {
+                    assert!(response.reasons.is_empty(), "{labels:?}");
+                    assert!(response.build_task_id.is_some());
+                    assert_eq!(plane.build_records(Some("Zli-UoA/zoo2")).len(), 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn plan_without_acceptance_or_with_open_questions_requires_human() {
+        let cases = [
+            (
+                serde_json::json!({
+                    "summary": "受け入れ条件なし",
+                    "paths": ["crates/app/src/lib.rs"],
+                    "acceptance_criteria": [],
+                    "open_questions": []
+                }),
+                "no acceptance criteria",
+                None,
+            ),
+            (
+                serde_json::json!({
+                    "summary": "確認が必要な計画",
+                    "paths": ["crates/app/src/lib.rs"],
+                    "acceptance_criteria": ["完了する"],
+                    "open_questions": ["この挙動でよいですか"]
+                }),
+                "open questions",
+                Some("この挙動でよいですか"),
+            ),
+            (
+                serde_json::json!({
+                    "summary": "パスなし計画",
+                    "paths": [],
+                    "acceptance_criteria": ["完了する"],
+                    "open_questions": []
+                }),
+                "no planned paths",
+                None,
+            ),
+        ];
+        for (result, reason_fragment, expected_comment_text) in cases {
+            let (forge, _clock, plane) = setup_build_with_policy(plan_policy());
+            forge.put_issue(
+                "Zli-UoA/zoo2",
+                approved_issue(102, "Non auto plan", "body", &["task:code"]),
+            );
+            assert_eq!(plane.poll_issues("Zli-UoA/zoo2").unwrap().len(), 1);
+            let plan_task = plane.next_task("builder-token-123").unwrap().unwrap();
+            let response = plane
+                .submit_plan_result(
+                    "builder-token-123",
+                    plan_result_request(
+                        &plan_task.task_id,
+                        plan_task.fencing_token,
+                        &result.to_string(),
+                    ),
+                )
+                .unwrap();
+            assert_eq!(response.status, "awaiting_human");
+            assert!(response.build_task_id.is_none());
+            assert!(
+                response
+                    .reasons
+                    .iter()
+                    .any(|reason| reason.contains(reason_fragment)),
+                "{:?}",
+                response.reasons
+            );
+            assert!(plane.build_records(Some("Zli-UoA/zoo2")).is_empty());
+            let comment = &forge.issue_comments()[0].body;
+            assert!(!comment.contains("自動承認されます"));
+            assert!(comment.contains("自動承認しなかった理由"));
+            if let Some(text) = expected_comment_text {
+                assert!(comment.contains("### 確認が必要な点"));
+                assert!(comment.contains(text));
+            }
+        }
+    }
+
+    #[test]
+    fn plan_rejected_label_cancels_active_tasks_and_skips_auto_work() {
+        // queued の plan タスクをキャンセルし、再投入しない
+        {
+            let (forge, _clock, plane) = setup_build_with_policy(plan_policy());
+            forge.put_issue(
+                "Zli-UoA/zoo2",
+                approved_issue(150, "Reject plan", "body", &["task:code"]),
+            );
+            assert_eq!(plane.poll_issues("Zli-UoA/zoo2").unwrap().len(), 1);
+            forge.set_issue_labels(
+                "Zli-UoA/zoo2",
+                150,
+                vec!["task:code".to_string(), PLAN_REJECTED_LABEL.to_string()],
+            );
+            assert!(plane.poll_issues("Zli-UoA/zoo2").unwrap().is_empty());
+            let records = plane.plan_records(Some("Zli-UoA/zoo2"));
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].status, "cancelled");
+            assert!(plane.next_task("builder-token-123").unwrap().is_none());
+        }
+        // 自動承認で作られた queued build もキャンセルする
+        {
+            let (forge, _clock, plane) = setup_build_with_policy(plan_policy());
+            forge.put_issue(
+                "Zli-UoA/zoo2",
+                approved_issue(151, "Reject build", "body", &["task:code"]),
+            );
+            assert_eq!(plane.poll_issues("Zli-UoA/zoo2").unwrap().len(), 1);
+            let plan_task = plane.next_task("builder-token-123").unwrap().unwrap();
+            let result = r#"{"summary":"plan","paths":["crates/app/src/lib.rs"],"acceptance_criteria":["done"]}"#;
+            let response = plane
+                .submit_plan_result(
+                    "builder-token-123",
+                    plan_result_request(&plan_task.task_id, plan_task.fencing_token, result),
+                )
+                .unwrap();
+            assert_eq!(response.status, "auto_approved");
+            forge.set_issue_labels(
+                "Zli-UoA/zoo2",
+                151,
+                vec!["task:code".to_string(), PLAN_REJECTED_LABEL.to_string()],
+            );
+            assert!(plane.poll_issues("Zli-UoA/zoo2").unwrap().is_empty());
+            let builds = plane.build_records(Some("Zli-UoA/zoo2"));
+            assert_eq!(builds.len(), 1);
+            assert_eq!(builds[0].status, "cancelled");
+            assert!(plane.next_task("builder-token-123").unwrap().is_none());
+        }
+        // 人間の plan: approved は plan: rejected より優先し、既存挙動どおり build する
+        {
+            let (forge, _clock, plane) = setup_build_with_policy(plan_policy());
+            forge.put_issue(
+                "Zli-UoA/zoo2",
+                approved_issue(
+                    152,
+                    "Approved and rejected",
+                    "body",
+                    &["plan: approved", PLAN_REJECTED_LABEL],
+                ),
+            );
+            let created = plane.poll_issues("Zli-UoA/zoo2").unwrap();
+            assert_eq!(created.len(), 1);
+            let builds = plane.build_records(Some("Zli-UoA/zoo2"));
+            assert_eq!(builds.len(), 1);
+            assert_eq!(builds[0].status, "queued");
+            assert!(plane.plan_records(Some("Zli-UoA/zoo2")).is_empty());
+            assert_eq!(
+                plane
+                    .next_task("builder-token-123")
+                    .unwrap()
+                    .unwrap()
+                    .task_id,
+                created[0]
+            );
+        }
+    }
+
+    #[test]
+    fn plan_submit_with_rejected_label_waits_for_human_without_build() {
+        let (forge, _clock, plane) = setup_build_with_policy(plan_policy());
+        forge.put_issue(
+            "Zli-UoA/zoo2",
+            approved_issue(153, "Rejected while planning", "body", &["task:code"]),
+        );
+        assert_eq!(plane.poll_issues("Zli-UoA/zoo2").unwrap().len(), 1);
+        let plan_task = plane.next_task("builder-token-123").unwrap().unwrap();
+        forge.set_issue_labels(
+            "Zli-UoA/zoo2",
+            153,
+            vec!["task:code".to_string(), PLAN_REJECTED_LABEL.to_string()],
+        );
+        let result = r#"{"summary":"plan","paths":["crates/app/src/lib.rs"],"acceptance_criteria":["done"]}"#;
+        let response = plane
+            .submit_plan_result(
+                "builder-token-123",
+                plan_result_request(&plan_task.task_id, plan_task.fencing_token, result),
+            )
+            .unwrap();
+        assert_eq!(response.status, "awaiting_human");
+        assert!(response.build_task_id.is_none());
+        assert!(response
+            .reasons
+            .iter()
+            .any(|reason| reason.contains(PLAN_REJECTED_LABEL)));
+        assert!(plane.build_records(Some("Zli-UoA/zoo2")).is_empty());
+        let comments = forge.issue_comments();
+        assert_eq!(comments.len(), 1);
+        assert!(comments[0].body.contains(PLAN_REJECTED_LABEL));
+        assert!(comments[0].body.contains("plan: approved"));
+    }
+
+    #[test]
+    fn plan_replan_removes_label_and_enqueues_new_plan_if_no_active_tasks() {
+        let (forge, _clock, plane) = setup_build_with_policy(plan_policy());
+        forge.put_issue(
+            "Zli-UoA/zoo2",
+            approved_issue(160, "Replan issue", "body", &["task:code"]),
+        );
+        assert_eq!(plane.poll_issues("Zli-UoA/zoo2").unwrap().len(), 1);
+        let old_task = plane.next_task("builder-token-123").unwrap().unwrap();
+        let old_result = r#"{"summary":"old plan","paths":["elsewhere/file.txt"],"acceptance_criteria":["done"]}"#;
+        let old_response = plane
+            .submit_plan_result(
+                "builder-token-123",
+                plan_result_request(&old_task.task_id, old_task.fencing_token, old_result),
+            )
+            .unwrap();
+        assert_eq!(old_response.status, "awaiting_human");
+
+        forge.set_issue_labels(
+            "Zli-UoA/zoo2",
+            160,
+            vec!["task:code".to_string(), PLAN_REPLAN_LABEL.to_string()],
+        );
+        let created = plane.poll_issues("Zli-UoA/zoo2").unwrap();
+        assert_eq!(created.len(), 1);
+        assert_ne!(created[0], old_task.task_id);
+        let removed = forge.removed_issue_labels();
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].repo, "Zli-UoA/zoo2");
+        assert_eq!(removed[0].issue_number, 160);
+        assert_eq!(removed[0].label, PLAN_REPLAN_LABEL);
+        let records = plane.plan_records(Some("Zli-UoA/zoo2"));
+        assert_eq!(records.len(), 2);
+        assert_eq!(
+            records
+                .iter()
+                .find(|record| record.task_id == old_task.task_id)
+                .unwrap()
+                .status,
+            "awaiting_human"
+        );
+        assert_eq!(
+            records
+                .iter()
+                .find(|record| record.task_id == created[0])
+                .unwrap()
+                .status,
+            "queued"
+        );
+
+        // ラベルが外れた後は再投入されない
+        assert!(plane.poll_issues("Zli-UoA/zoo2").unwrap().is_empty());
+        assert_eq!(forge.removed_issue_labels().len(), 1);
+        assert_eq!(plane.plan_records(Some("Zli-UoA/zoo2")).len(), 2);
+
+        // 新しい計画は前回の計画を置き換えて提示し、人間承認の build に渡る
+        let new_task = plane.next_task("builder-token-123").unwrap().unwrap();
+        assert_eq!(new_task.task_id, created[0]);
+        let new_result = serde_json::json!({
+            "summary": "new plan",
+            "paths": ["elsewhere/file.txt"],
+            "acceptance_criteria": ["新しい完了条件"],
+            "test_plan": ["新しいテスト方針"],
+            "risks": ["新しいリスク"],
+            "task_breakdown": [{"title": "新しいタスク", "paths": ["elsewhere/file.txt"]}]
+        })
+        .to_string();
+        let new_response = plane
+            .submit_plan_result(
+                "builder-token-123",
+                plan_result_request(&new_task.task_id, new_task.fencing_token, &new_result),
+            )
+            .unwrap();
+        assert_eq!(new_response.status, "awaiting_human");
+        forge.set_issue_labels(
+            "Zli-UoA/zoo2",
+            160,
+            vec!["task:code".to_string(), PLAN_APPROVED_LABEL.to_string()],
+        );
+        assert_eq!(plane.poll_issues("Zli-UoA/zoo2").unwrap().len(), 1);
+        let build_task = plane.next_task("builder-token-123").unwrap().unwrap();
+        assert_eq!(build_task.task_kind, "build");
+        let build_md = task_file_text(&build_task, "task.md");
+        assert!(build_md.contains("new plan"));
+        assert!(!build_md.contains("old plan"));
+        assert!(build_md.contains("新しい完了条件"));
+        assert!(build_md.contains("新しいテスト方針"));
+        assert!(build_md.contains("新しいリスク"));
+        assert!(build_md.contains("新しいタスク"));
+    }
+
+    #[test]
+    fn plan_replan_waits_for_active_tasks_and_respects_label_priority() {
+        // 未実行タスクがある間はラベルを外さず投入しない
+        {
+            let (forge, _clock, plane) = setup_build_with_policy(plan_policy());
+            forge.put_issue(
+                "Zli-UoA/zoo2",
+                approved_issue(161, "Active replan", "body", &["task:code"]),
+            );
+            assert_eq!(plane.poll_issues("Zli-UoA/zoo2").unwrap().len(), 1);
+            let plan = plane.next_task("builder-token-123").unwrap().unwrap();
+            forge.set_issue_labels(
+                "Zli-UoA/zoo2",
+                161,
+                vec!["task:code".to_string(), PLAN_REPLAN_LABEL.to_string()],
+            );
+            assert!(plane.poll_issues("Zli-UoA/zoo2").unwrap().is_empty());
+            assert!(forge.removed_issue_labels().is_empty());
+            assert_eq!(plane.plan_records(Some("Zli-UoA/zoo2")).len(), 1);
+
+            // 実行中タスクが終わったら再計画できる（終了済みの旧 plan は新規作成を妨げない）
+            plane.cancel_task(&plan.task_id).unwrap();
+            let created = plane.poll_issues("Zli-UoA/zoo2").unwrap();
+            assert_eq!(created.len(), 1);
+            assert_ne!(created[0], plan.task_id);
+            assert_eq!(forge.removed_issue_labels().len(), 1);
+            assert_eq!(plane.plan_records(Some("Zli-UoA/zoo2")).len(), 2);
+            assert!(plane.poll_issues("Zli-UoA/zoo2").unwrap().is_empty());
+        }
+        // rejected は replan より優先し、ラベルを外さず既存タスクをキャンセルする
+        {
+            let (forge, _clock, plane) = setup_build_with_policy(plan_policy());
+            forge.put_issue(
+                "Zli-UoA/zoo2",
+                approved_issue(162, "Rejected replan", "body", &["task:code"]),
+            );
+            assert_eq!(plane.poll_issues("Zli-UoA/zoo2").unwrap().len(), 1);
+            forge.set_issue_labels(
+                "Zli-UoA/zoo2",
+                162,
+                vec![
+                    "task:code".to_string(),
+                    PLAN_REPLAN_LABEL.to_string(),
+                    PLAN_REJECTED_LABEL.to_string(),
+                ],
+            );
+            assert!(plane.poll_issues("Zli-UoA/zoo2").unwrap().is_empty());
+            assert!(forge.removed_issue_labels().is_empty());
+            let records = plane.plan_records(Some("Zli-UoA/zoo2"));
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].status, "cancelled");
+        }
+        // approved は replan より優先し、build を作る
+        {
+            let (forge, _clock, plane) = setup_build_with_policy(plan_policy());
+            forge.put_issue(
+                "Zli-UoA/zoo2",
+                approved_issue(
+                    163,
+                    "Approved replan",
+                    "body",
+                    &["task:code", PLAN_APPROVED_LABEL, PLAN_REPLAN_LABEL],
+                ),
+            );
+            let created = plane.poll_issues("Zli-UoA/zoo2").unwrap();
+            assert_eq!(created.len(), 1);
+            assert!(forge.removed_issue_labels().is_empty());
+            assert_eq!(plane.build_records(Some("Zli-UoA/zoo2")).len(), 1);
+            assert!(plane.plan_records(Some("Zli-UoA/zoo2")).is_empty());
+            assert!(plane.poll_issues("Zli-UoA/zoo2").unwrap().is_empty());
+            assert!(forge.removed_issue_labels().is_empty());
+        }
+    }
+
+    #[test]
+    fn plan_replan_label_removal_failure_does_not_enqueue() {
+        let (forge, _clock, plane) = setup_build_with_policy(plan_policy());
+        forge.put_issue(
+            "Zli-UoA/zoo2",
+            approved_issue(164, "Replan failure", "body", &["task:code"]),
+        );
+        assert_eq!(plane.poll_issues("Zli-UoA/zoo2").unwrap().len(), 1);
+        let plan_task = plane.next_task("builder-token-123").unwrap().unwrap();
+        let result =
+            r#"{"summary":"old","paths":["elsewhere/file.txt"],"acceptance_criteria":["done"]}"#;
+        plane
+            .submit_plan_result(
+                "builder-token-123",
+                plan_result_request(&plan_task.task_id, plan_task.fencing_token, result),
+            )
+            .unwrap();
+        forge.set_issue_labels(
+            "Zli-UoA/zoo2",
+            164,
+            vec!["task:code".to_string(), PLAN_REPLAN_LABEL.to_string()],
+        );
+        forge.set_fail_issue_label_removal(true);
+        assert!(plane.poll_issues("Zli-UoA/zoo2").unwrap().is_empty());
+        assert!(forge.removed_issue_labels().is_empty());
+        assert_eq!(plane.plan_records(Some("Zli-UoA/zoo2")).len(), 1);
+
+        forge.set_fail_issue_label_removal(false);
+        assert_eq!(plane.poll_issues("Zli-UoA/zoo2").unwrap().len(), 1);
+        assert_eq!(forge.removed_issue_labels().len(), 1);
+        assert_eq!(plane.plan_records(Some("Zli-UoA/zoo2")).len(), 2);
+    }
+
+    #[test]
+    fn legacy_plan_state_deserializes_with_defaults() {
+        let info: PlanInfo = serde_json::from_value(serde_json::json!({
+            "title": "t",
+            "body": "b",
+            "issue_number": 1,
+            "base_branch": "main",
+            "task_type": "code",
+            "outcome": null
+        }))
+        .unwrap();
+        assert_eq!(info.request_kind, "implement");
+
+        let outcome: PlanOutcome = serde_json::from_value(serde_json::json!({
+            "status": "awaiting_human",
+            "comment_id": "1",
+            "build_task_id": null,
+            "reasons": [],
+            "worker_id": "w",
+            "fencing_token": 1,
+            "result_json": "{}",
+            "summary": "s",
+            "paths": ["crates/app/src/lib.rs"]
+        }))
+        .unwrap();
+        assert_eq!(outcome.request_kind, "implement");
+        assert!(outcome.acceptance_criteria.is_empty());
+        assert!(outcome.test_plan.is_empty());
+        assert!(outcome.risks.is_empty());
+        assert!(outcome.task_breakdown.is_empty());
+        assert!(outcome.open_questions.is_empty());
+
+        let record: PlanRecord = serde_json::from_value(serde_json::json!({
+            "task_id": "task-000001",
+            "repo": "Zli-UoA/zoo2",
+            "base_branch": "main",
+            "base_sha": "a",
+            "issue_number": 1,
+            "title": "t",
+            "task_type": "code",
+            "status": "queued",
+            "comment_id": null,
+            "build_task_id": null,
+            "reasons": [],
+            "result_json": null,
+            "plan_worker_id": null,
+            "harness": null,
+            "harness_version": null,
+            "model": null
+        }))
+        .unwrap();
+        assert_eq!(record.request_kind, "implement");
+        assert!(record.acceptance_criteria.is_empty());
+        assert!(record.test_plan.is_empty());
+        assert!(record.risks.is_empty());
+        assert!(record.task_breakdown.is_empty());
+        assert!(record.open_questions.is_empty());
     }
 
     #[test]
@@ -9012,7 +9875,7 @@ mod tests {
                 plan_result_request(
                     &p1.task_id,
                     p1.fencing_token,
-                    r#"{"summary":"plan","paths":["crates/app/src/lib.rs"]}"#,
+                    r#"{"summary":"plan","paths":["crates/app/src/lib.rs"],"acceptance_criteria":["done"]}"#,
                 ),
             )
             .unwrap();

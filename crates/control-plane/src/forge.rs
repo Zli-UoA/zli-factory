@@ -254,6 +254,19 @@ pub trait Forge: Send + Sync {
         ))
     }
 
+    /// Issue から指定ラベルを外す。ラベルが付いていない場合の挙動は実装依存とする。
+    fn remove_issue_label(
+        &self,
+        repo: &str,
+        issue_number: u64,
+        label: &str,
+    ) -> Result<(), ForgeError> {
+        let _ = (repo, issue_number, label);
+        Err(ForgeError(
+            "remove_issue_label はこの Forge では利用できません".to_string(),
+        ))
+    }
+
     /// リポジトリの既定ブランチ名を取得する。
     fn fetch_default_branch(&self, repo: &str) -> Result<String, ForgeError> {
         let _ = repo;

@@ -20,9 +20,13 @@ pub use control_plane::{
     ControlPlaneConfig, MetricsReport, PlanMetrics, PlanRecord, QueueMetrics, QueueStatus,
     QueuedTaskInfo, ReviewMetrics, ReviewRecord, SweepConfig, SweepReport, WorkerLimits,
     WorkerMetrics, WorkerUpdate, DEFAULT_BUILD_BASE_BRANCH, PLAN_APPROVED_LABEL,
+    PLAN_REJECTED_LABEL, PLAN_REPLAN_LABEL, REQUEST_CONSULT_LABEL, REQUEST_DESIGN_LABEL,
+    REQUEST_IMPLEMENT_LABEL,
 };
 pub use error::ControlPlaneError;
-pub use fake::{FakeCreatedIssue, FakeForge, FakeIssueComment, FakeUpdatedPullRequest};
+pub use fake::{
+    FakeCreatedIssue, FakeForge, FakeIssueComment, FakeRemovedIssueLabel, FakeUpdatedPullRequest,
+};
 pub use forge::{
     BuildBase, CreatedPullRequest, CreatedSweepComment, CreatedSweepIssue, Forge, ForgeError,
     ForgeFileChange, ForgeIssue, ForgeReview, MergeOutcome, NewPullRequest, NewSweepIssue,

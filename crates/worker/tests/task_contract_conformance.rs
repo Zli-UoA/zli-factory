@@ -282,6 +282,7 @@ fn plan_input() -> PlanTaskInput {
             body: "Describe the change plan.".to_string(),
             issue_number: 7,
             task_type: "docs".to_string(),
+            request_kind: "implement".to_string(),
         },
         policy_files: vec![
             TaskFile {
@@ -428,6 +429,11 @@ fn mock_harness_completes_plan_contract_and_validator_accepts() {
     let result = validate_plan_result(&result_bytes).unwrap();
     assert_eq!(result.summary, report.result["summary"].as_str().unwrap());
     assert_eq!(result.paths, vec!["src/app.js", "docs/plan.md"]);
+    assert!(result.acceptance_criteria.is_empty());
+    assert!(result.test_plan.is_empty());
+    assert!(result.risks.is_empty());
+    assert!(result.task_breakdown.is_empty());
+    assert!(result.open_questions.is_empty());
     assert!(!result.paths.iter().any(|path| is_protected_path(path, &[])));
 }
 
