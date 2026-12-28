@@ -978,6 +978,10 @@ impl Forge for GitHubForge {
             ));
         }
         let parent_sha = validate_sha(&request.parent_sha, "parent_sha")?.to_string();
+        let tree_base_sha = match request.tree_base_sha.as_deref() {
+            Some(sha) => Some(validate_sha(sha, "tree_base_sha")?.to_string()),
+            None => None,
+        };
         validate_pull_request_branch(&request.branch)?;
         if request.commit_message.trim().is_empty() {
             return Err(ForgeError("commit_message は空にできません".to_string()));
@@ -1031,7 +1035,8 @@ impl Forge for GitHubForge {
             }
         }
 
-        let base_commit_url = format!("{api_base}/repos/{repo}/git/commits/{parent_sha}");
+        let tree_base_commit_sha = tree_base_sha.as_deref().unwrap_or(parent_sha.as_str());
+        let base_commit_url = format!("{api_base}/repos/{repo}/git/commits/{tree_base_commit_sha}");
         let base_commit: GitCommitTreeResponse =
             self.get_json(&base_commit_url, GITHUB_JSON_ACCEPT, &token)?;
         let base_tree_sha =
@@ -1064,10 +1069,14 @@ impl Forge for GitHubForge {
         let new_tree_sha = validate_sha(&tree_response.sha, "tree sha")?.to_string();
 
         let create_commit_url = format!("{api_base}/repos/{repo}/git/commits");
+        let parents: Vec<&str> = match tree_base_sha.as_deref() {
+            Some(base_sha) if base_sha != parent_sha => vec![parent_sha.as_str(), base_sha],
+            _ => vec![parent_sha.as_str()],
+        };
         let commit_body = serde_json::json!({
             "message": request.commit_message,
             "tree": new_tree_sha,
-            "parents": [parent_sha.as_str()],
+            "parents": parents,
         });
         let commit_response: GitObjectShaResponse =
             self.post_json(&create_commit_url, &token, &commit_body, "commit 作成")?;
@@ -1129,6 +1138,11 @@ impl Forge for GitHubForge {
 
         if pull.draft {
             return Err(ForgeError("draft PR はマージできません".to_string()));
+        }
+        if pull.mergeable == Some(false) {
+            return Err(ForgeError(
+                "PR が base ブランチとコンフリクトしているためマージできません".to_string(),
+            ));
         }
 
         let merge_url = format!("{api_base}/repos/{repo}/pulls/{pull_request}/merge");
@@ -1216,6 +1230,8 @@ struct CreatedPullResponse {
 struct MergePullResponse {
     #[serde(default)]
     draft: bool,
+    #[serde(default)]
+    mergeable: Option<bool>,
     head: GitRef,
 }
 
@@ -4281,6 +4297,117 @@ mod tests {
     }
 
     #[test]
+    fn update_pull_request_with_tree_base_uses_base_tree_and_merge_commit_parent() {
+        let (pkcs8_pem, _) = test_key_pems();
+        let base_sha = "c".repeat(40);
+        let base_sha_for_server = base_sha.clone();
+        let server = MockServer::start(move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/app/installations/777/access_tokens") => MockResponse::json(
+                    200,
+                    json!({"token": TOKEN, "expires_at": "2099-01-01T00:00:00Z"}),
+                ),
+                ("GET", "/repos/octo/demo/pulls/42") => MockResponse::json(
+                    200,
+                    json!({
+                        "node_id": "PR_node_42",
+                        "html_url": "https://github.com/octo/demo/pull/42",
+                        "head": {"sha": HEAD_SHA, "ref": "feature/build"},
+                    }),
+                ),
+                ("POST", "/repos/octo/demo/git/blobs") => {
+                    MockResponse::json(201, json!({"sha": BLOB_MOD_SHA}))
+                }
+                ("GET", p)
+                    if p == format!("/repos/octo/demo/git/commits/{base_sha_for_server}") =>
+                {
+                    MockResponse::json(200, json!({"tree": {"sha": BASE_TREE_SHA}}))
+                }
+                ("POST", "/repos/octo/demo/git/trees") => {
+                    MockResponse::json(201, json!({"sha": NEW_TREE_SHA}))
+                }
+                ("POST", "/repos/octo/demo/git/commits") => {
+                    MockResponse::json(201, json!({"sha": NEW_COMMIT_SHA}))
+                }
+                ("PATCH", "/repos/octo/demo/git/refs/heads/feature/build") => MockResponse::json(
+                    200,
+                    json!({"ref": "refs/heads/feature/build", "object": {"sha": NEW_COMMIT_SHA}}),
+                ),
+                _ => MockResponse::text(404, "unexpected request"),
+            }
+        });
+        let forge = GitHubForge::new(test_config(&server, pkcs8_pem)).expect("construct forge");
+        let request = UpdatePullRequest {
+            repo: "octo/demo".to_string(),
+            pull_request: 42,
+            parent_sha: HEAD_SHA.to_string(),
+            tree_base_sha: Some(base_sha.clone()),
+            branch: "feature/build".to_string(),
+            changes: vec![ForgeFileChange {
+                path: "src/lib.rs".to_string(),
+                status: "M".to_string(),
+                content: Some(b"fn main() {}\n".to_vec()),
+            }],
+            commit_message: "Resolve conflict".to_string(),
+        };
+        let updated = forge
+            .update_pull_request(&request)
+            .expect("update pull request");
+        assert_eq!(updated.head_sha, NEW_COMMIT_SHA);
+        let requests = server.requests();
+        let tree_request = requests
+            .iter()
+            .find(|request| request.path == "/repos/octo/demo/git/trees")
+            .expect("tree request");
+        assert_eq!(tree_request.json_body()["base_tree"], BASE_TREE_SHA);
+        let commit_request = requests
+            .iter()
+            .find(|request| {
+                request.method == "POST" && request.path == "/repos/octo/demo/git/commits"
+            })
+            .expect("commit request");
+        assert_eq!(
+            commit_request.json_body()["parents"],
+            json!([HEAD_SHA, base_sha])
+        );
+        assert!(!requests
+            .iter()
+            .any(|request| request.method == "POST" && request.path == "/repos/octo/demo/pulls"));
+    }
+
+    #[test]
+    fn merge_pull_request_rejects_conflicting_pr_without_merge_request() {
+        let (pkcs8_pem, _) = test_key_pems();
+        let server = MockServer::start(move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/app/installations/777/access_tokens") => MockResponse::json(
+                    200,
+                    json!({"token": TOKEN, "expires_at": "2099-01-01T00:00:00Z"}),
+                ),
+                ("GET", "/repos/octo/demo/pulls/42") => MockResponse::json(
+                    200,
+                    json!({
+                        "draft": false,
+                        "mergeable": false,
+                        "node_id": "PR_node_42",
+                        "head": {"sha": HEAD_SHA},
+                    }),
+                ),
+                _ => MockResponse::text(404, "unexpected request"),
+            }
+        });
+        let forge = GitHubForge::new(test_config(&server, pkcs8_pem)).expect("construct forge");
+        let error = forge
+            .merge_pull_request("octo/demo", 42, HEAD_SHA)
+            .expect_err("conflicting PR must fail");
+        assert!(error.to_string().contains("コンフリクト"));
+        assert!(!server
+            .requests()
+            .iter()
+            .any(|request| request.path.ends_with("/merge")));
+    }
+
+    #[test]
     fn merge_pull_request_rejects_draft_without_graphql_or_merge() {
         let (pkcs8_pem, _) = test_key_pems();
         let server = MockServer::start(move |request| {
@@ -4522,6 +4649,7 @@ mod tests {
             repo: "octo/demo".to_string(),
             pull_request: 42,
             parent_sha: HEAD_SHA.to_string(),
+            tree_base_sha: None,
             branch: "feature/build".to_string(),
             changes: vec![ForgeFileChange {
                 path: "src/lib.rs".to_string(),

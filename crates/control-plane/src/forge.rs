@@ -178,6 +178,10 @@ pub struct UpdatePullRequest {
     pub pull_request: u64,
     /// 更新前の PR head SHA。この SHA と現在の PR head が一致するときだけ更新する。
     pub parent_sha: String,
+    /// tree の基準にするコミット SHA。None の場合は `parent_sha` の tree に変更を適用する。
+    /// コンフリクト解消では最新の base ブランチの SHA を指定し、現在の PR head を親とする
+    /// fast-forward 可能なコミットを作る。
+    pub tree_base_sha: Option<String>,
     pub branch: String,
     /// 今回追加する変更ファイル（A/M/D）
     pub changes: Vec<ForgeFileChange>,
