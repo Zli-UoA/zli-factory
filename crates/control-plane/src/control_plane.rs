@@ -1627,40 +1627,7 @@ impl ControlPlane {
         }
         let (task_id, build, outcome) = {
             let state = self.state.lock().unwrap();
-            let mut candidates: Vec<&TaskRecord> = state
-                .tasks
-                .values()
-                .filter(|task| {
-                    if task.task_kind != TaskKind::Build || task.repo != repo {
-                        return false;
-                    }
-                    let Some(build) = task.build.as_ref() else {
-                        return false;
-                    };
-                    let target_pr = build
-                        .outcome
-                        .as_ref()
-                        .and_then(|outcome| outcome.pull_request)
-                        .or(build.pull_request);
-                    target_pr == Some(pull_request)
-                })
-                .collect();
-            candidates.sort_by(|left, right| {
-                let left_round = left
-                    .build
-                    .as_ref()
-                    .map(|build| build.fix_round)
-                    .unwrap_or(0);
-                let right_round = right
-                    .build
-                    .as_ref()
-                    .map(|build| build.fix_round)
-                    .unwrap_or(0);
-                (left_round, left.id.as_str()).cmp(&(right_round, right.id.as_str()))
-            });
-            let task = candidates
-                .last()
-                .copied()
+            let task = latest_build_task_for_pull_request(&state, repo, pull_request)
                 .ok_or(ControlPlaneError::NotFound)?;
             let build = task
                 .build
@@ -1989,12 +1956,23 @@ impl ControlPlane {
                 .tasks
                 .values()
                 .filter(|task| task.task_kind == TaskKind::Build && task.repo == repo)
-                .filter_map(|task| task.build.as_ref()?.outcome.as_ref())
-                .filter(|outcome| outcome.status != "merged")
-                .filter_map(|outcome| outcome.pull_request)
+                .filter_map(|task| {
+                    let build = task.build.as_ref()?;
+                    build
+                        .outcome
+                        .as_ref()
+                        .and_then(|outcome| outcome.pull_request)
+                        .or(build.pull_request)
+                })
                 .collect();
             numbers.sort_unstable();
             numbers.dedup();
+            numbers.retain(|pull_request| {
+                latest_build_task_for_pull_request(&state, repo, *pull_request)
+                    .and_then(|task| task.build.as_ref())
+                    .and_then(|build| build.outcome.as_ref())
+                    .is_none_or(|outcome| outcome.status != "merged")
+            });
             numbers
         };
         let mut reports = Vec::new();
@@ -2411,6 +2389,45 @@ fn required_failed_checks(
         }
     }
     failed
+}
+
+fn latest_build_task_for_pull_request<'a>(
+    state: &'a State,
+    repo: &str,
+    pull_request: u64,
+) -> Option<&'a TaskRecord> {
+    let mut candidates: Vec<&TaskRecord> = state
+        .tasks
+        .values()
+        .filter(|task| {
+            if task.task_kind != TaskKind::Build || task.repo != repo {
+                return false;
+            }
+            let Some(build) = task.build.as_ref() else {
+                return false;
+            };
+            let target_pr = build
+                .outcome
+                .as_ref()
+                .and_then(|outcome| outcome.pull_request)
+                .or(build.pull_request);
+            target_pr == Some(pull_request)
+        })
+        .collect();
+    candidates.sort_by(|left, right| {
+        let left_round = left
+            .build
+            .as_ref()
+            .map(|build| build.fix_round)
+            .unwrap_or(0);
+        let right_round = right
+            .build
+            .as_ref()
+            .map(|build| build.fix_round)
+            .unwrap_or(0);
+        (left_round, left.id.as_str()).cmp(&(right_round, right.id.as_str()))
+    });
+    candidates.last().copied()
 }
 
 fn is_fix_blocking_reason(reason: &str) -> bool {
@@ -4195,6 +4212,103 @@ mod tests {
             .find(|record| record.fix_round == 1)
             .unwrap();
         assert_eq!(fix_final.status, "merged");
+    }
+
+    #[test]
+    fn run_auto_merge_skips_pr_whose_latest_build_task_is_merged() {
+        let (forge, _clock, plane) = setup_build_with_policy(build_policy_with_fix(2));
+        let (_build_task_id, initial_head, _review_task_id) = create_initial_build_pr(&plane);
+        let review = plane
+            .next_task("reviewer-token-123")
+            .unwrap()
+            .expect("review task");
+        plane
+            .submit_result(
+                "reviewer-token-123",
+                submit_request(
+                    &review.task_id,
+                    review.fencing_token,
+                    build_changes_result(),
+                ),
+            )
+            .unwrap();
+        let initial_report = plane.auto_merge_pull_request("Zli-UoA/zoo2", 100).unwrap();
+        assert!(!initial_report.merged);
+        assert!(initial_report
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("fix task queued")));
+
+        // 初回 build は escalated のまま、最新の fix タスクが pending の間は定期判定の対象に残る。
+        let pending_reports = plane.run_auto_merge("Zli-UoA/zoo2").unwrap();
+        assert_eq!(pending_reports.len(), 1);
+        assert_eq!(pending_reports[0].pull_request, 100);
+        assert!(!pending_reports[0].merged);
+        assert!(pending_reports[0]
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("fix task is pending")));
+
+        let fix_task = plane
+            .next_task("builder-token-123")
+            .unwrap()
+            .expect("fix build task");
+        let fix_response = plane
+            .submit_build_result(
+                "builder-token-123",
+                build_submit_request(
+                    &fix_task.task_id,
+                    fix_task.fencing_token,
+                    vec![change(
+                        "crates/app/src/lib.rs",
+                        "M",
+                        Some("pub fn value() -> i32 { 3 }\n"),
+                    )],
+                ),
+            )
+            .unwrap();
+        let new_head = fix_response.head_sha.clone().expect("new head");
+        assert_ne!(new_head, initial_head);
+        let review2 = plane
+            .next_task("reviewer-token-123")
+            .unwrap()
+            .expect("re-review task");
+        plane
+            .submit_result(
+                "reviewer-token-123",
+                submit_request(&review2.task_id, review2.fencing_token, pass_result()),
+            )
+            .unwrap();
+        let mut merged_snapshot = build_pr_snapshot(&new_head, true);
+        merged_snapshot.repo_files[0].content = b"pub fn value() -> i32 { 3 }\n".to_vec();
+        forge.replace_review(merged_snapshot);
+
+        let merged = plane.auto_merge_pull_request("Zli-UoA/zoo2", 100).unwrap();
+        assert!(merged.eligible, "{:?}", merged.reasons);
+        assert!(merged.merged);
+
+        let records = plane.build_records(Some("Zli-UoA/zoo2"));
+        assert_eq!(
+            records
+                .iter()
+                .find(|record| record.fix_round == 0)
+                .unwrap()
+                .status,
+            "escalated"
+        );
+        assert_eq!(
+            records
+                .iter()
+                .find(|record| record.fix_round == 1)
+                .unwrap()
+                .status,
+            "merged"
+        );
+
+        // 最新の build タスクが merged なので、定期判定はこの PR を対象にしない。
+        let reports = plane.run_auto_merge("Zli-UoA/zoo2").unwrap();
+        assert!(reports.is_empty(), "{reports:?}");
+        assert_eq!(forge.merged_pull_requests().len(), 1);
     }
 
     #[test]
