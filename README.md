@@ -33,6 +33,7 @@ Zli-UoA の複数リポジトリ（zoo2、zeee、AuthZ、emoji、oki、zoo2-infr
 - Issue に `plan: approved` ラベルを付けると、制御盤が定期ポーリングして build タスクを作成する
 - タスク種別は `task:code` / `task:docs` / `task:tests` で指定でき、無指定時は `code` になる
 - build タスクは常駐ワーカーが CLI で取得し、`repo/` を実装して結果を提出する。制御盤の検証を通った候補は draft PR になる
+- 常駐ワーカーは `task next` / `task wait` に `--kind build` / `--kind review` を指定して取得するタスク種別を絞り込める。無指定時は build / review の両方を処理する
 - draft PR は別 worker による独立レビューと CI が成功すると auto-merge される
 - 失敗や人間の判断が必要な場合は自動マージせず、人間へエスカレーションされる
 

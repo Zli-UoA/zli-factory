@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 use zli_factory_control_plane::forge::BuildBase;
-use zli_factory_control_plane::{ControlPlane, ControlPlaneConfig, FakeForge, ForgeReview};
+use zli_factory_control_plane::{
+    ControlPlane, ControlPlaneConfig, FakeForge, ForgeReview, WorkerLimits,
+};
 use zli_factory_core::ChangedFile;
 use zli_factory_worker::{BuildSubmitResponse, CiStatus, SubmitResponse, TaskFile, WorkerStatus};
 
@@ -281,6 +283,107 @@ fn cli_task_flow_through_control_plane_http_api() {
     let resumed = run_cli(&config_dir, &["resume", "--json"]);
     let resumed: WorkerStatus = serde_json::from_value(assert_success(&resumed)).unwrap();
     assert!(!resumed.paused);
+
+    server.runtime.shutdown_background();
+}
+
+#[test]
+fn cli_task_next_filters_by_kind() {
+    let forge = Arc::new(FakeForge::new());
+    forge.put_review(review(42));
+    forge.put_build_base(BuildBase {
+        repo: REPO.to_string(),
+        base_branch: "main".to_string(),
+        base_sha: "a".repeat(40),
+        policy_files: vec![TaskFile {
+            path: ".agents/factory.json".to_string(),
+            content: br#"{
+                "version": 1,
+                "agents": {"review": true, "build": true},
+                "auto_merge": {
+                    "enabled": true,
+                    "allow_paths": ["crates/**"],
+                    "allowed_task_types": ["code"],
+                    "required_checks": ["ci"]
+                },
+                "limits": {"max_changed_files": 2}
+            }"#
+            .to_vec(),
+        }],
+        repo_files: vec![TaskFile {
+            path: "crates/app/src/lib.rs".to_string(),
+            content: b"pub fn value() -> i32 { 1 }\n".to_vec(),
+        }],
+    });
+    let plane = Arc::new(ControlPlane::new(
+        forge.clone(),
+        ControlPlaneConfig::default(),
+    ));
+    plane
+        .register_worker(
+            "alice",
+            TOKEN,
+            WorkerLimits {
+                max_concurrent: 2,
+                max_tasks_per_day: 5,
+            },
+        )
+        .unwrap();
+    let build_task_id = plane
+        .enqueue_build(
+            REPO,
+            "main",
+            "Implement value 2",
+            "Change value to 2",
+            Some(9),
+            Some("code"),
+        )
+        .unwrap();
+    let review_task_id = plane.enqueue_review(REPO, 42).unwrap();
+    let server = start_plane_server(plane, forge);
+    let temp = tempfile::tempdir().unwrap();
+    let config_dir = temp.path().join("config");
+    let review_dir = temp.path().join("review-task");
+    let build_dir = temp.path().join("build-task");
+    let server_url = format!("http://{}", server.addr);
+
+    assert_success(&run_cli(
+        &config_dir,
+        &["login", "--server", &server_url, "--token", TOKEN, "--json"],
+    ));
+
+    let invalid = run_cli(&config_dir, &["task", "next", "--kind", "fix", "--json"]);
+    assert!(!invalid.status.success());
+
+    let review_next = assert_success(&run_cli(
+        &config_dir,
+        &[
+            "task",
+            "next",
+            "--kind",
+            "review",
+            "--task-dir",
+            review_dir.to_str().unwrap(),
+            "--json",
+        ],
+    ));
+    assert_eq!(review_next["task"]["task_id"], review_task_id);
+    assert_eq!(review_next["task"]["task_kind"], "review");
+
+    let build_next = assert_success(&run_cli(
+        &config_dir,
+        &[
+            "task",
+            "next",
+            "--kind",
+            "build",
+            "--task-dir",
+            build_dir.to_str().unwrap(),
+            "--json",
+        ],
+    ));
+    assert_eq!(build_next["task"]["task_id"], build_task_id);
+    assert_eq!(build_next["task"]["task_kind"], "build");
 
     server.runtime.shutdown_background();
 }

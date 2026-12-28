@@ -138,6 +138,14 @@ impl TaskKind {
             TaskKind::Build => "build",
         }
     }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "review" => Some(TaskKind::Review),
+            "build" => Some(TaskKind::Build),
+            _ => None,
+        }
+    }
 }
 
 /// build PR の自動マージ判定結果。
@@ -1065,8 +1073,24 @@ impl ControlPlane {
     }
 
     pub fn next_task(&self, token: &str) -> Result<Option<TaskEnvelope>, ControlPlaneError> {
+        self.next_task_with_kind(token, None)
+    }
+
+    /// 次のタスクを取得する。`kind` が指定された場合はそのタスク種別だけを対象にし、
+    /// 一致しないタスクはキューに残す。制限・lease・独立レビュー除外は従来どおり適用する。
+    pub fn next_task_with_kind(
+        &self,
+        token: &str,
+        kind: Option<&str>,
+    ) -> Result<Option<TaskEnvelope>, ControlPlaneError> {
         let mut state = self.state.lock().unwrap();
         let worker_id = Self::auth_locked(&state, token)?;
+        let requested_kind = match kind {
+            Some(value) => Some(TaskKind::parse(value).ok_or_else(|| {
+                ControlPlaneError::InvalidRequest("task kind must be build or review".to_string())
+            })?),
+            None => None,
+        };
         let now = self.now();
         Self::expire_leases_locked(&mut state, now);
         self.persist_state(&state)?;
@@ -1104,7 +1128,9 @@ impl ControlPlane {
             if task.state != TaskState::Queued {
                 continue;
             }
-            if task.excluded_worker_id.as_deref() == Some(worker_id.as_str()) {
+            let kind_mismatch = requested_kind.is_some_and(|requested| task.task_kind != requested);
+            let excluded = task.excluded_worker_id.as_deref() == Some(worker_id.as_str());
+            if kind_mismatch || excluded {
                 state.queue.push_back(id);
                 continue;
             }
@@ -3906,6 +3932,126 @@ mod tests {
         assert_eq!(records[0].status, "pr_created");
         assert_eq!(records[0].pull_request, Some(100));
         assert_eq!(records[0].issue_number, Some(7));
+    }
+
+    #[test]
+    fn next_task_with_kind_filters_queue_and_preserves_limits_and_lease() {
+        let (forge, clock, plane) = setup_build();
+        forge.put_review(review(42));
+        let build_task_id = plane
+            .enqueue_build(
+                "Zli-UoA/zoo2",
+                "main",
+                "Implement value 2",
+                "Change the value to 2",
+                Some(7),
+                Some("code"),
+            )
+            .unwrap();
+
+        // 一致する種別が無い場合はキューを変えず、実行・日次件数・lease も消費しない
+        assert!(plane
+            .next_task_with_kind("reviewer-token-123", Some("review"))
+            .unwrap()
+            .is_none());
+        let status = plane.worker_status("reviewer-token-123").unwrap();
+        assert_eq!(status.active_tasks, 0);
+        assert_eq!(status.daily_tasks, 0);
+        assert_eq!(status.queued_tasks, 1);
+        assert!(matches!(
+            plane.next_task_with_kind("builder-token-123", Some("code")),
+            Err(ControlPlaneError::InvalidRequest(_))
+        ));
+        assert_eq!(
+            plane
+                .worker_status("builder-token-123")
+                .unwrap()
+                .queued_tasks,
+            1
+        );
+
+        let review_task_id = plane.enqueue_review("Zli-UoA/zoo2", 42).unwrap();
+        let review = plane
+            .next_task_with_kind("reviewer-token-123", Some("review"))
+            .unwrap()
+            .expect("review task");
+        assert_eq!(review.task_id, review_task_id);
+        assert_eq!(review.task_kind, "review");
+        assert_eq!(review.fencing_token, 1);
+
+        // 種別不一致だった build タスクはキューに残っている
+        let build = plane
+            .next_task_with_kind("builder-token-123", Some("build"))
+            .unwrap()
+            .expect("build task");
+        assert_eq!(build.task_id, build_task_id);
+        assert_eq!(build.task_kind, "build");
+        assert_eq!(build.fencing_token, 1);
+
+        // lease 失効後の再キューと fencing token 更新も種別指定で従来どおり動く
+        clock.advance(101);
+        let review_again = plane
+            .next_task_with_kind("reviewer-token-123", Some("review"))
+            .unwrap()
+            .expect("requeued review task");
+        assert_eq!(review_again.task_id, review_task_id);
+        assert_eq!(review_again.fencing_token, 2);
+        let build_again = plane
+            .next_task_with_kind("builder-token-123", Some("build"))
+            .unwrap()
+            .expect("requeued build task");
+        assert_eq!(build_again.task_id, build_task_id);
+        assert_eq!(build_again.fencing_token, 2);
+    }
+
+    #[test]
+    fn kind_filter_preserves_independent_review_exclusion() {
+        let (_forge, _clock, plane) = setup_build();
+        let task_id = plane
+            .enqueue_build(
+                "Zli-UoA/zoo2",
+                "main",
+                "Implement value 2",
+                "Change the value to 2",
+                Some(7),
+                Some("code"),
+            )
+            .unwrap();
+        let build = plane
+            .next_task_with_kind("builder-token-123", Some("build"))
+            .unwrap()
+            .expect("build task");
+        let response = plane
+            .submit_build_result(
+                "builder-token-123",
+                build_submit_request(
+                    &task_id,
+                    build.fencing_token,
+                    vec![change(
+                        "crates/app/src/lib.rs",
+                        "M",
+                        Some("pub fn value() -> i32 { 2 }\n"),
+                    )],
+                ),
+            )
+            .unwrap();
+        let review_task_id = response.review_task_id.unwrap();
+
+        // build 担当 worker は review 種別を指定しても独立レビュー除外される
+        assert!(plane
+            .next_task_with_kind("builder-token-123", Some("review"))
+            .unwrap()
+            .is_none());
+        let status = plane.worker_status("builder-token-123").unwrap();
+        assert_eq!(status.active_tasks, 0);
+        assert_eq!(status.daily_tasks, 1);
+
+        let review = plane
+            .next_task_with_kind("reviewer-token-123", Some("review"))
+            .unwrap()
+            .expect("review task");
+        assert_eq!(review.task_id, review_task_id);
+        assert_eq!(review.task_kind, "review");
     }
 
     #[test]
