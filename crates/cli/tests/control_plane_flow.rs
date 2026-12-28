@@ -633,3 +633,182 @@ fn cli_build_task_flow_creates_draft_pr() {
 
     server.runtime.shutdown_background();
 }
+
+fn build_base() -> BuildBase {
+    BuildBase {
+        repo: REPO.to_string(),
+        base_branch: "main".to_string(),
+        base_sha: "a".repeat(40),
+        policy_files: vec![TaskFile {
+            path: ".agents/factory.json".to_string(),
+            content: br#"{
+                "version": 1,
+                "agents": {"review": true, "build": true},
+                "auto_merge": {
+                    "enabled": true,
+                    "allow_paths": ["crates/**"],
+                    "allowed_task_types": ["code"],
+                    "required_checks": ["ci"]
+                },
+                "limits": {"max_changed_files": 2}
+            }"#
+            .to_vec(),
+        }],
+        repo_files: vec![TaskFile {
+            path: "crates/app/src/lib.rs".to_string(),
+            content: b"pub fn value() -> i32 { 1 }\n".to_vec(),
+        }],
+    }
+}
+
+#[test]
+fn cli_release_and_fail_unblock_worker_after_validation_error() {
+    let forge = Arc::new(FakeForge::new());
+    forge.put_build_base(build_base());
+    let plane = Arc::new(ControlPlane::new(
+        forge.clone(),
+        ControlPlaneConfig::default(),
+    ));
+    plane
+        .register_worker("alice", TOKEN, Default::default())
+        .unwrap();
+    let task_a = plane
+        .enqueue_build(REPO, "main", "Task A", "Body A", Some(1), Some("code"))
+        .unwrap();
+    let task_b = plane
+        .enqueue_build(REPO, "main", "Task B", "Body B", Some(2), Some("code"))
+        .unwrap();
+    let server = start_plane_server(plane, forge);
+    let temp = tempfile::tempdir().unwrap();
+    let config_dir = temp.path().join("config");
+    let server_url = format!("http://{}", server.addr);
+    assert_success(&run_cli(
+        &config_dir,
+        &["login", "--server", &server_url, "--token", TOKEN, "--json"],
+    ));
+
+    let task_dir_a = temp.path().join("task-a");
+    let next = assert_success(&run_cli(
+        &config_dir,
+        &[
+            "task",
+            "next",
+            "--task-dir",
+            task_dir_a.to_str().unwrap(),
+            "--json",
+        ],
+    ));
+    assert_eq!(next["task"]["task_id"], task_a);
+
+    // 変更なしの結果は検証エラーになり、lease は再提出用に保持される。
+    std::fs::write(
+        task_dir_a.join("result.json"),
+        r#"{"summary":"no changes"}"#,
+    )
+    .unwrap();
+    let rejected = run_cli(
+        &config_dir,
+        &[
+            "task",
+            "submit",
+            "--task-dir",
+            task_dir_a.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(rejected.status.code(), Some(6));
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("no file changes"));
+    let status: WorkerStatus =
+        serde_json::from_value(assert_success(&run_cli(&config_dir, &["status", "--json"])))
+            .unwrap();
+    assert_eq!(status.active_tasks, 1);
+    let blocked = assert_success(&run_cli(&config_dir, &["task", "next", "--json"]));
+    assert!(blocked["task"].is_null());
+
+    let released = assert_success(&run_cli(
+        &config_dir,
+        &[
+            "task",
+            "release",
+            "--task-dir",
+            task_dir_a.to_str().unwrap(),
+            "--json",
+        ],
+    ));
+    assert_eq!(released["task_id"], task_a);
+    assert_eq!(released["status"], "queued");
+    let status: WorkerStatus =
+        serde_json::from_value(assert_success(&run_cli(&config_dir, &["status", "--json"])))
+            .unwrap();
+    assert_eq!(status.active_tasks, 0);
+
+    // release で空いた枠で次のタスクを取得して提出できる。
+    let task_dir_b = temp.path().join("task-b");
+    let next = assert_success(&run_cli(
+        &config_dir,
+        &[
+            "task",
+            "next",
+            "--task-dir",
+            task_dir_b.to_str().unwrap(),
+            "--json",
+        ],
+    ));
+    assert_eq!(next["task"]["task_id"], task_b);
+    std::fs::write(
+        task_dir_b.join("repo/crates/app/src/lib.rs"),
+        "pub fn value() -> i32 { 2 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        task_dir_b.join("result.json"),
+        r#"{"summary":"value を 2 に変更しました"}"#,
+    )
+    .unwrap();
+    let response: BuildSubmitResponse = serde_json::from_value(assert_success(&run_cli(
+        &config_dir,
+        &[
+            "task",
+            "submit",
+            "--task-dir",
+            task_dir_b.to_str().unwrap(),
+            "--json",
+        ],
+    )))
+    .unwrap();
+    assert_eq!(response.status, "pr_created");
+
+    // キューへ戻したタスクは再取得でき、fail で終了状態にできる。
+    let task_dir_a2 = temp.path().join("task-a2");
+    let reclaimed = assert_success(&run_cli(
+        &config_dir,
+        &[
+            "task",
+            "next",
+            "--task-dir",
+            task_dir_a2.to_str().unwrap(),
+            "--json",
+        ],
+    ));
+    assert_eq!(reclaimed["task"]["task_id"], task_a);
+    let failed = assert_success(&run_cli(
+        &config_dir,
+        &[
+            "task",
+            "fail",
+            "--task-dir",
+            task_dir_a2.to_str().unwrap(),
+            "--json",
+        ],
+    ));
+    assert_eq!(failed["task_id"], task_a);
+    assert_eq!(failed["status"], "failed");
+    let status: WorkerStatus =
+        serde_json::from_value(assert_success(&run_cli(&config_dir, &["status", "--json"])))
+            .unwrap();
+    assert_eq!(status.active_tasks, 0);
+    let none = assert_success(&run_cli(&config_dir, &["task", "next", "--json"]));
+    assert!(none["task"].is_null());
+
+    server.runtime.shutdown_background();
+}

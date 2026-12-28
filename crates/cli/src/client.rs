@@ -5,7 +5,8 @@ use serde::de::DeserializeOwned;
 use std::time::Duration;
 use zli_factory_worker::{
     ApiError, BuildSubmitResponse, ErrorKind, NextTaskResponse, Result, SubmitBuildRequest,
-    SubmitRequest, SubmitResponse, WorkerError, WorkerStatus,
+    SubmitRequest, SubmitResponse, TaskActionRequest, TaskActionResponse, WorkerError,
+    WorkerStatus,
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -88,6 +89,29 @@ impl ApiClient {
         let body = serde_json::to_value(request)
             .map_err(|_| WorkerError::internal("cannot encode build submit request"))?;
         self.request(Method::POST, "/api/tasks/submit-build", Some(body))
+    }
+
+    fn task_action(
+        &self,
+        path: &str,
+        task_id: &str,
+        fencing_token: u64,
+    ) -> Result<TaskActionResponse> {
+        let request = TaskActionRequest {
+            task_id: task_id.to_string(),
+            fencing_token,
+        };
+        let body = serde_json::to_value(request)
+            .map_err(|_| WorkerError::internal("cannot encode task action request"))?;
+        self.request(Method::POST, path, Some(body))
+    }
+
+    pub fn release_task(&self, task_id: &str, fencing_token: u64) -> Result<TaskActionResponse> {
+        self.task_action("/api/tasks/release", task_id, fencing_token)
+    }
+
+    pub fn fail_task(&self, task_id: &str, fencing_token: u64) -> Result<TaskActionResponse> {
+        self.task_action("/api/tasks/fail", task_id, fencing_token)
     }
 }
 

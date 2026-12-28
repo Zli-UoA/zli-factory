@@ -20,7 +20,8 @@ pub use ci::{CiCheck, CiState, CiStatus};
 pub use error::{ErrorKind, Result, WorkerError};
 pub use protocol::{
     ApiError, BuildSubmitRequest, BuildSubmitResponse, FileChange, NextTaskResponse, PostedSummary,
-    SubmitBuildRequest, SubmitRequest, SubmitResponse, TaskEnvelope, TaskPackageFile, WorkerStatus,
+    SubmitBuildRequest, SubmitRequest, SubmitResponse, TaskActionRequest, TaskActionResponse,
+    TaskEnvelope, TaskPackageFile, WorkerStatus,
 };
 pub use record::{
     AgentInfo, AgentRecord, ReviewOutcome, RunRecord, SavedPaths, TaskMetadata, ValidationRecord,

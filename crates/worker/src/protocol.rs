@@ -96,6 +96,21 @@ pub struct SubmitResponse {
     pub posted: PostedSummary,
 }
 
+/// ワーカーが実行中タスクの lease を明示的に解放・失敗させるリクエスト。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskActionRequest {
+    pub task_id: String,
+    pub fencing_token: u64,
+}
+
+/// lease の解放・失敗・キャンセル結果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskActionResponse {
+    pub task_id: String,
+    /// "queued" | "failed" | "cancelled"
+    pub status: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerStatus {
     pub worker_id: String,

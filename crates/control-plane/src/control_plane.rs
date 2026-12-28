@@ -20,7 +20,7 @@ use zli_factory_worker::fs_safe::sha256_hex;
 use zli_factory_worker::{
     build_task_package, validate_build_result, BuildSubmitRequest, BuildSubmitResponse,
     BuildTaskInput, BuildTaskSpec, CiState, PostedSummary, SubmitRequest, SubmitResponse,
-    TaskEnvelope, TaskFile, TaskPackageFile, TaskPackageInput, WorkerStatus,
+    TaskActionResponse, TaskEnvelope, TaskFile, TaskPackageFile, TaskPackageInput, WorkerStatus,
 };
 
 /// PR 作成・更新直後は GitHub API が古い head を返すことがあるため、
@@ -121,6 +121,8 @@ enum TaskState {
     Queued,
     Running,
     Posted,
+    Failed,
+    Cancelled,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -630,6 +632,139 @@ impl ControlPlane {
         self.set_paused(token, false)
     }
 
+    fn release_or_fail_task(
+        &self,
+        token: &str,
+        task_id: &str,
+        fencing_token: u64,
+        fail: bool,
+    ) -> Result<TaskActionResponse, ControlPlaneError> {
+        let mut state = self.state.lock().unwrap();
+        let worker_id = Self::auth_locked(&state, token)?;
+        let now = self.now();
+        Self::expire_leases_locked(&mut state, now);
+        self.persist_state(&state)?;
+        let task = state
+            .tasks
+            .get(task_id)
+            .ok_or(ControlPlaneError::NotFound)?;
+        match task.state {
+            TaskState::Running => {}
+            TaskState::Queued => return Err(ControlPlaneError::LeaseExpired),
+            TaskState::Posted | TaskState::Failed | TaskState::Cancelled => {
+                return Err(ControlPlaneError::LeaseConflict)
+            }
+        }
+        let lease = task
+            .lease
+            .as_ref()
+            .ok_or(ControlPlaneError::LeaseConflict)?;
+        if lease.worker_id != worker_id || lease.fencing_token != fencing_token {
+            return Err(ControlPlaneError::LeaseConflict);
+        }
+        if lease.expires_at <= now {
+            return Err(ControlPlaneError::LeaseExpired);
+        }
+        {
+            let task = state.tasks.get_mut(task_id).expect("task checked above");
+            task.lease = None;
+            if fail {
+                task.state = TaskState::Failed;
+            } else {
+                task.state = TaskState::Queued;
+            }
+        }
+        if fail {
+            state.queue.retain(|id| id != task_id);
+        } else {
+            state.queue.retain(|id| id != task_id);
+            state.queue.push_back(task_id.to_string());
+        }
+        let status = if fail { "failed" } else { "queued" };
+        state.audit.push(AuditEvent {
+            at: now,
+            kind: if fail { "task_failed" } else { "task_released" }.to_string(),
+            worker_id: Some(worker_id),
+            task_id: Some(task_id.to_string()),
+        });
+        self.persist_state(&state)?;
+        Ok(TaskActionResponse {
+            task_id: task_id.to_string(),
+            status: status.to_string(),
+        })
+    }
+
+    /// 実行中タスクの lease を手放し、タスクをキューへ戻す。
+    pub fn release_task(
+        &self,
+        token: &str,
+        task_id: &str,
+        fencing_token: u64,
+    ) -> Result<TaskActionResponse, ControlPlaneError> {
+        self.release_or_fail_task(token, task_id, fencing_token, false)
+    }
+
+    /// 実行中タスクの lease を手放し、失敗として終了する。
+    pub fn fail_task(
+        &self,
+        token: &str,
+        task_id: &str,
+        fencing_token: u64,
+    ) -> Result<TaskActionResponse, ControlPlaneError> {
+        self.release_or_fail_task(token, task_id, fencing_token, true)
+    }
+
+    /// 運用者が待機中・実行中のタスクをキャンセルする。終了したタスクは再取得・再提出しない。
+    pub fn cancel_task(&self, task_id: &str) -> Result<TaskActionResponse, ControlPlaneError> {
+        let mut state = self.state.lock().unwrap();
+        let now = self.now();
+        Self::expire_leases_locked(&mut state, now);
+        let worker_id = {
+            let task = state
+                .tasks
+                .get(task_id)
+                .ok_or(ControlPlaneError::NotFound)?;
+            match task.state {
+                TaskState::Posted => {
+                    return Err(ControlPlaneError::InvalidRequest(
+                        "task is already posted".to_string(),
+                    ))
+                }
+                TaskState::Failed => {
+                    return Err(ControlPlaneError::InvalidRequest(
+                        "task is already failed".to_string(),
+                    ))
+                }
+                TaskState::Cancelled => {
+                    self.persist_state(&state)?;
+                    return Ok(TaskActionResponse {
+                        task_id: task_id.to_string(),
+                        status: "cancelled".to_string(),
+                    });
+                }
+                TaskState::Queued | TaskState::Running => {}
+            }
+            task.lease.as_ref().map(|lease| lease.worker_id.clone())
+        };
+        {
+            let task = state.tasks.get_mut(task_id).expect("task checked above");
+            task.state = TaskState::Cancelled;
+            task.lease = None;
+        }
+        state.queue.retain(|id| id != task_id);
+        state.audit.push(AuditEvent {
+            at: now,
+            kind: "task_cancelled".to_string(),
+            worker_id,
+            task_id: Some(task_id.to_string()),
+        });
+        self.persist_state(&state)?;
+        Ok(TaskActionResponse {
+            task_id: task_id.to_string(),
+            status: "cancelled".to_string(),
+        })
+    }
+
     pub fn enqueue_review(
         &self,
         repo: &str,
@@ -692,6 +827,7 @@ impl ControlPlane {
                     && task.repo == snapshot.repo
                     && task.pull_request == snapshot.pull_request
                     && task.head_sha == snapshot.head_sha
+                    && !matches!(task.state, TaskState::Cancelled | TaskState::Failed)
             }) {
                 return Ok(task.id.clone());
             }
@@ -715,10 +851,11 @@ impl ControlPlane {
                 && task.repo == snapshot.repo
                 && task.pull_request == snapshot.pull_request
                 && task.head_sha == snapshot.head_sha
+                && !matches!(task.state, TaskState::Cancelled | TaskState::Failed)
         }) {
             return Ok(task.id.clone());
         }
-        // 新しい head SHA のタスクを作るとき、古い head のタスクは queued / running を問わず破棄する。
+        // 新しい head SHA のタスクを作るとき、古い head の未完了タスクは破棄する。
         // 実行中のワーカーが旧タスクを submit した場合は task が見つからず終了する。
         let stale: Vec<(String, Option<String>)> = state
             .tasks
@@ -727,7 +864,7 @@ impl ControlPlane {
                 task.task_kind == TaskKind::Review
                     && task.repo == snapshot.repo
                     && task.pull_request == snapshot.pull_request
-                    && task.state != TaskState::Posted
+                    && matches!(task.state, TaskState::Queued | TaskState::Running)
                     && task.head_sha != snapshot.head_sha
             })
             .map(|task| {
@@ -1651,7 +1788,7 @@ impl ControlPlane {
                 "invalid pull request".to_string(),
             ));
         }
-        let (task_id, build, outcome) = {
+        let (task_id, build, outcome, task_state) = {
             let state = self.state.lock().unwrap();
             let task = latest_build_task_for_pull_request(&state, repo, pull_request)
                 .ok_or(ControlPlaneError::NotFound)?;
@@ -1660,13 +1797,29 @@ impl ControlPlane {
                 .clone()
                 .ok_or_else(|| ControlPlaneError::Internal("build info missing".to_string()))?;
             let outcome = build.outcome.clone();
-            (task.id.clone(), build, outcome)
+            (task.id.clone(), build, outcome, task.state)
         };
         let Some(outcome) = outcome else {
-            let reason = if build.fix_round > 0 {
-                format!("fix task is pending: {task_id}")
-            } else {
-                format!("build task is pending: {task_id}")
+            let reason = match task_state {
+                TaskState::Failed | TaskState::Cancelled => {
+                    let label = if task_state == TaskState::Failed {
+                        "failed"
+                    } else {
+                        "cancelled"
+                    };
+                    if build.fix_round > 0 {
+                        format!("fix task is {label}: {task_id}")
+                    } else {
+                        format!("build task is {label}: {task_id}")
+                    }
+                }
+                _ => {
+                    if build.fix_round > 0 {
+                        format!("fix task is pending: {task_id}")
+                    } else {
+                        format!("build task is pending: {task_id}")
+                    }
+                }
             };
             return Ok(AutoMergeReport {
                 repo: repo.to_string(),
@@ -2277,12 +2430,11 @@ impl ControlPlane {
                 let outcome = build.outcome.as_ref();
                 let status = outcome
                     .map(|outcome| outcome.status.clone())
-                    .unwrap_or_else(|| {
-                        if task.state == TaskState::Running {
-                            "running".to_string()
-                        } else {
-                            "queued".to_string()
-                        }
+                    .unwrap_or_else(|| match task.state {
+                        TaskState::Running => "running".to_string(),
+                        TaskState::Failed => "failed".to_string(),
+                        TaskState::Cancelled => "cancelled".to_string(),
+                        TaskState::Queued | TaskState::Posted => "queued".to_string(),
                     });
                 let reasons = match outcome {
                     Some(outcome) if !outcome.reasons.is_empty() => outcome.reasons.clone(),
@@ -2523,7 +2675,9 @@ fn is_fix_blocking_reason(reason: &str) -> bool {
 
 fn has_active_fix_task(state: &State, repo: &str, pull_request: u64) -> bool {
     state.tasks.values().any(|task| {
-        if task.task_kind != TaskKind::Build || task.repo != repo || task.state == TaskState::Posted
+        if task.task_kind != TaskKind::Build
+            || task.repo != repo
+            || !matches!(task.state, TaskState::Queued | TaskState::Running)
         {
             return false;
         }
@@ -5119,6 +5273,258 @@ mod tests {
                 .all(|reason| !reason.contains("fix task queued")));
             assert_eq!(plane.build_records(Some("Zli-UoA/zoo2")).len(), 1);
         }
+    }
+
+    #[test]
+    fn validation_error_keeps_retry_lease_and_release_requeues() {
+        let (forge, _clock, plane) = setup_build();
+        let task_id = plane
+            .enqueue_build(
+                "Zli-UoA/zoo2",
+                "main",
+                "Change",
+                "Body",
+                Some(7),
+                Some("code"),
+            )
+            .unwrap();
+        let envelope = plane.next_task("builder-token-123").unwrap().unwrap();
+        assert_eq!(envelope.task_id, task_id);
+        assert_eq!(envelope.fencing_token, 1);
+
+        // 検証エラーでは lease を保持し、同じ fencing token で再提出できる。
+        let invalid = plane
+            .submit_build_result(
+                "builder-token-123",
+                build_submit_request(&task_id, 1, Vec::new()),
+            )
+            .unwrap_err();
+        assert!(matches!(invalid, ControlPlaneError::Validation(_)));
+        assert_eq!(
+            plane
+                .worker_status("builder-token-123")
+                .unwrap()
+                .active_tasks,
+            1
+        );
+        assert!(plane.next_task("builder-token-123").unwrap().is_none());
+        assert!(forge.created_pull_requests().is_empty());
+
+        let retry = plane
+            .submit_build_result(
+                "builder-token-123",
+                build_submit_request(
+                    &task_id,
+                    1,
+                    vec![change(
+                        "crates/app/src/lib.rs",
+                        "M",
+                        Some("pub fn value() -> i32 { 2 }\n"),
+                    )],
+                ),
+            )
+            .unwrap();
+        assert_eq!(retry.status, "pr_created");
+        assert_eq!(forge.created_pull_requests().len(), 1);
+
+        // 別タスクで明示的に release するとキューへ戻り、並列枠が空く。
+        let (forge, _clock, plane) = setup_build();
+        let task_id = plane
+            .enqueue_build(
+                "Zli-UoA/zoo2",
+                "main",
+                "Change",
+                "Body",
+                Some(7),
+                Some("code"),
+            )
+            .unwrap();
+        let envelope = plane.next_task("builder-token-123").unwrap().unwrap();
+        assert!(matches!(
+            plane.release_task("builder-token-123", &task_id, envelope.fencing_token + 1),
+            Err(ControlPlaneError::LeaseConflict)
+        ));
+        let released = plane
+            .release_task("builder-token-123", &task_id, envelope.fencing_token)
+            .unwrap();
+        assert_eq!(released.status, "queued");
+        assert_eq!(
+            plane
+                .worker_status("builder-token-123")
+                .unwrap()
+                .active_tasks,
+            0
+        );
+        assert_eq!(
+            plane
+                .worker_status("builder-token-123")
+                .unwrap()
+                .queued_tasks,
+            1
+        );
+
+        // 解放したタスクは再度取得でき、fencing token は進む。
+        let reclaimed = plane.next_task("builder-token-123").unwrap().unwrap();
+        assert_eq!(reclaimed.task_id, task_id);
+        assert_eq!(reclaimed.fencing_token, 2);
+        assert!(matches!(
+            plane.submit_build_result(
+                "builder-token-123",
+                build_submit_request(
+                    &task_id,
+                    envelope.fencing_token,
+                    vec![change(
+                        "crates/app/src/lib.rs",
+                        "M",
+                        Some("pub fn value() -> i32 { 2 }\n"),
+                    )],
+                ),
+            ),
+            Err(ControlPlaneError::LeaseConflict)
+        ));
+        assert!(forge.created_pull_requests().is_empty());
+        assert!(plane
+            .audit_events()
+            .iter()
+            .any(|event| event.kind == "task_released"));
+    }
+
+    #[test]
+    fn released_task_does_not_block_next_task_for_single_slot_worker() {
+        let (_forge, _clock, plane) = setup_build();
+        let task_a = plane
+            .enqueue_build("Zli-UoA/zoo2", "main", "A", "Body A", Some(7), Some("code"))
+            .unwrap();
+        let task_b = plane
+            .enqueue_build("Zli-UoA/zoo2", "main", "B", "Body B", Some(8), Some("code"))
+            .unwrap();
+        let first = plane.next_task("builder-token-123").unwrap().unwrap();
+        assert_eq!(first.task_id, task_a);
+        assert!(matches!(
+            plane.submit_build_result(
+                "builder-token-123",
+                build_submit_request(&task_a, first.fencing_token, Vec::new()),
+            ),
+            Err(ControlPlaneError::Validation(_))
+        ));
+        assert!(plane.next_task("builder-token-123").unwrap().is_none());
+
+        plane
+            .release_task("builder-token-123", &task_a, first.fencing_token)
+            .unwrap();
+        let second = plane.next_task("builder-token-123").unwrap().unwrap();
+        assert_eq!(second.task_id, task_b);
+        assert_eq!(second.fencing_token, 1);
+    }
+
+    #[test]
+    fn fail_and_admin_cancel_make_tasks_terminal_and_free_worker() {
+        let (forge, _clock, plane) = setup_build();
+        let task_a = plane
+            .enqueue_build("Zli-UoA/zoo2", "main", "A", "Body A", Some(7), Some("code"))
+            .unwrap();
+        let task_b = plane
+            .enqueue_build("Zli-UoA/zoo2", "main", "B", "Body B", Some(8), Some("code"))
+            .unwrap();
+        let task_c = plane
+            .enqueue_build("Zli-UoA/zoo2", "main", "C", "Body C", Some(9), Some("code"))
+            .unwrap();
+        let first = plane.next_task("builder-token-123").unwrap().unwrap();
+        assert_eq!(first.task_id, task_a);
+
+        let failed = plane
+            .fail_task("builder-token-123", &task_a, first.fencing_token)
+            .unwrap();
+        assert_eq!(failed.status, "failed");
+        assert_eq!(
+            plane
+                .worker_status("builder-token-123")
+                .unwrap()
+                .active_tasks,
+            0
+        );
+        assert!(matches!(
+            plane.submit_build_result(
+                "builder-token-123",
+                build_submit_request(
+                    &task_a,
+                    first.fencing_token,
+                    vec![change(
+                        "crates/app/src/lib.rs",
+                        "M",
+                        Some("pub fn value() -> i32 { 2 }\n"),
+                    )],
+                ),
+            ),
+            Err(ControlPlaneError::LeaseExpired)
+        ));
+
+        let second = plane.next_task("builder-token-123").unwrap().unwrap();
+        assert_eq!(second.task_id, task_b);
+        let cancelled = plane.cancel_task(&task_b).unwrap();
+        assert_eq!(cancelled.status, "cancelled");
+        assert_eq!(
+            plane
+                .worker_status("builder-token-123")
+                .unwrap()
+                .active_tasks,
+            0
+        );
+        // 冪等に再キャンセルできる。
+        assert_eq!(plane.cancel_task(&task_b).unwrap().status, "cancelled");
+        assert!(matches!(
+            plane.submit_build_result(
+                "builder-token-123",
+                build_submit_request(
+                    &task_b,
+                    second.fencing_token,
+                    vec![change(
+                        "crates/app/src/lib.rs",
+                        "M",
+                        Some("pub fn value() -> i32 { 2 }\n"),
+                    )],
+                ),
+            ),
+            Err(ControlPlaneError::LeaseExpired)
+        ));
+
+        // 待機中のタスクもキャンセルでき、取得対象から外れる。
+        assert_eq!(plane.cancel_task(&task_c).unwrap().status, "cancelled");
+        assert!(plane.next_task("builder-token-123").unwrap().is_none());
+        assert!(forge.created_pull_requests().is_empty());
+
+        let records = plane.build_records(Some("Zli-UoA/zoo2"));
+        let status: Vec<(&str, &str)> = records
+            .iter()
+            .map(|record| (record.task_id.as_str(), record.status.as_str()))
+            .collect();
+        assert_eq!(
+            status,
+            vec![
+                (task_a.as_str(), "failed"),
+                (task_b.as_str(), "cancelled"),
+                (task_c.as_str(), "cancelled"),
+            ]
+        );
+        // 終了状態の build タスクは同じ Issue の自動重複投入を抑止する。
+        let duplicate = plane
+            .enqueue_build(
+                "Zli-UoA/zoo2",
+                "main",
+                "A again",
+                "Body A",
+                Some(7),
+                Some("code"),
+            )
+            .unwrap();
+        assert_eq!(duplicate, task_a);
+
+        let audit = plane.audit_events();
+        assert!(audit.iter().any(|event| event.kind == "task_failed"
+            && event.task_id.as_deref() == Some(task_a.as_str())));
+        assert!(audit.iter().any(|event| event.kind == "task_cancelled"
+            && event.task_id.as_deref() == Some(task_b.as_str())
+            && event.worker_id.as_deref() == Some("worker-1")));
     }
 
     #[test]
