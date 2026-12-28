@@ -1,7 +1,8 @@
 use crate::clock::{Clock, SystemClock};
 use crate::error::ControlPlaneError;
 use crate::forge::{
-    Forge, ForgeFileChange, NewPullRequest, NewSweepIssue, SweepIssue, UpdatePullRequest,
+    Forge, ForgeFileChange, ForgeReview, NewPullRequest, NewSweepIssue, SweepIssue,
+    UpdatePullRequest,
 };
 use crate::gate::{
     evaluate_auto_merge, validate_candidate, CandidateFile, ReviewEvidence, REVIEW_CHECK_NAME,
@@ -13,6 +14,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use zli_factory_core::{validate_build_config, validate_review_result, FactoryConfig};
 use zli_factory_worker::fs_safe::sha256_hex;
 use zli_factory_worker::{
@@ -20,6 +22,11 @@ use zli_factory_worker::{
     BuildTaskInput, BuildTaskSpec, CiState, PostedSummary, SubmitRequest, SubmitResponse,
     TaskEnvelope, TaskFile, TaskPackageFile, TaskPackageInput, WorkerStatus,
 };
+
+/// PR 作成・更新直後は GitHub API が古い head を返すことがあるため、
+/// review タスク投入前に新しい head が見えるまで短い間隔で再試行する。
+const REVIEW_HEAD_RETRY_ATTEMPTS: usize = 5;
+const REVIEW_HEAD_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerLimits {
@@ -624,15 +631,47 @@ impl ControlPlane {
         pull_request: u64,
         excluded_worker_id: Option<String>,
     ) -> Result<String, ControlPlaneError> {
+        self.enqueue_review_for_head(repo, pull_request, None, excluded_worker_id)
+    }
+
+    /// PR の作成・更新直後に review タスクを投入する。GitHub API が一時的に古い head を
+    /// 返す場合があるため、expected_head_sha と一致するスナップショットが取れるまで再試行する。
+    fn enqueue_review_with_expected_head(
+        &self,
+        repo: &str,
+        pull_request: u64,
+        expected_head_sha: &str,
+        excluded_worker_id: Option<String>,
+    ) -> Result<String, ControlPlaneError> {
+        self.enqueue_review_for_head(
+            repo,
+            pull_request,
+            Some(expected_head_sha),
+            excluded_worker_id,
+        )
+    }
+
+    fn enqueue_review_for_head(
+        &self,
+        repo: &str,
+        pull_request: u64,
+        expected_head_sha: Option<&str>,
+        excluded_worker_id: Option<String>,
+    ) -> Result<String, ControlPlaneError> {
         if repo.trim().is_empty() || pull_request == 0 {
             return Err(ControlPlaneError::InvalidRequest(
                 "invalid pull request".to_string(),
             ));
         }
-        let snapshot = self
-            .forge
-            .fetch_review(repo, pull_request)
-            .map_err(|err| ControlPlaneError::Forge(err.to_string()))?;
+        let snapshot = match expected_head_sha {
+            Some(expected_head_sha) => {
+                self.fetch_review_for_head(repo, pull_request, expected_head_sha)?
+            }
+            None => self
+                .forge
+                .fetch_review(repo, pull_request)
+                .map_err(|err| ControlPlaneError::Forge(err.to_string()))?,
+        };
         {
             let state = self.state.lock().unwrap();
             if let Some(task) = state.tasks.values().find(|task| {
@@ -731,6 +770,32 @@ impl ControlPlane {
         });
         self.persist_state(&state)?;
         Ok(task_id)
+    }
+
+    fn fetch_review_for_head(
+        &self,
+        repo: &str,
+        pull_request: u64,
+        expected_head_sha: &str,
+    ) -> Result<ForgeReview, ControlPlaneError> {
+        let mut last_head_sha = String::new();
+        for attempt in 0..REVIEW_HEAD_RETRY_ATTEMPTS {
+            let snapshot = self
+                .forge
+                .fetch_review(repo, pull_request)
+                .map_err(|err| ControlPlaneError::Forge(err.to_string()))?;
+            if snapshot.head_sha == expected_head_sha {
+                return Ok(snapshot);
+            }
+            last_head_sha = snapshot.head_sha;
+            if attempt + 1 < REVIEW_HEAD_RETRY_ATTEMPTS {
+                std::thread::sleep(REVIEW_HEAD_RETRY_INTERVAL);
+            }
+        }
+        Err(ControlPlaneError::Forge(format!(
+            "PR の head SHA が期待値と一致しません: expected {}, got {}",
+            expected_head_sha, last_head_sha
+        )))
     }
 
     /// 承認済みの build タスクを投入する（運用者 API または `plan: approved` issue）。
@@ -1396,9 +1461,10 @@ impl ControlPlane {
             created
         };
 
-        let (review_task_id, review_reasons) = match self.enqueue_review_with_exclusion(
+        let (review_task_id, review_reasons) = match self.enqueue_review_with_expected_head(
             &repo,
             created.number,
+            &created.head_sha,
             Some(worker_id.clone()),
         ) {
             Ok(review_task_id) => (Some(review_task_id), Vec::new()),
@@ -3828,6 +3894,159 @@ mod tests {
             .find(|record| record.fix_round == 1)
             .unwrap();
         assert_eq!(fix_final.status, "merged");
+    }
+
+    #[test]
+    fn fix_submit_retries_stale_review_head_and_enqueues_new_head_review() {
+        let (forge, _clock, plane) = setup_build_with_policy(build_policy_with_fix(2));
+        let (_build_task_id, initial_head, initial_review_task_id) =
+            create_initial_build_pr(&plane);
+        let review = plane
+            .next_task("reviewer-token-123")
+            .unwrap()
+            .expect("review task");
+        assert_eq!(review.task_id, initial_review_task_id);
+        plane
+            .submit_result(
+                "reviewer-token-123",
+                submit_request(
+                    &review.task_id,
+                    review.fencing_token,
+                    build_changes_result(),
+                ),
+            )
+            .unwrap();
+        let report = plane.auto_merge_pull_request("Zli-UoA/zoo2", 100).unwrap();
+        assert!(!report.eligible);
+        assert!(report
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("fix task queued")));
+
+        let fix_task = plane
+            .next_task("builder-token-123")
+            .unwrap()
+            .expect("fix build task");
+        let stale_snapshot = forge.fetch_review("Zli-UoA/zoo2", 100).unwrap();
+        assert_eq!(stale_snapshot.head_sha, initial_head);
+        // PR 更新直後に古い head のスナップショットが 2 回返る状況を再現する。
+        forge.queue_stale_review(stale_snapshot.clone());
+        forge.queue_stale_review(stale_snapshot);
+
+        let fix_response = plane
+            .submit_build_result(
+                "builder-token-123",
+                build_submit_request(
+                    &fix_task.task_id,
+                    fix_task.fencing_token,
+                    vec![change(
+                        "crates/app/src/lib.rs",
+                        "M",
+                        Some("pub fn value() -> i32 { 3 }\n"),
+                    )],
+                ),
+            )
+            .unwrap();
+        assert_eq!(fix_response.status, "pr_updated");
+        let new_head = fix_response.head_sha.clone().expect("new head");
+        assert_ne!(new_head, initial_head);
+        let new_review_task_id = fix_response
+            .review_task_id
+            .clone()
+            .expect("new review task");
+        assert_ne!(new_review_task_id, initial_review_task_id);
+        assert!(
+            fix_response.reasons.is_empty(),
+            "{:?}",
+            fix_response.reasons
+        );
+
+        let review2 = plane
+            .next_task("reviewer-token-123")
+            .unwrap()
+            .expect("re-review task");
+        assert_eq!(review2.task_id, new_review_task_id);
+        assert_eq!(review2.head_sha, new_head);
+    }
+
+    #[test]
+    fn fix_submit_records_reason_when_review_head_never_matches() {
+        let (forge, _clock, plane) = setup_build_with_policy(build_policy_with_fix(2));
+        let (_build_task_id, initial_head, initial_review_task_id) =
+            create_initial_build_pr(&plane);
+        let review = plane
+            .next_task("reviewer-token-123")
+            .unwrap()
+            .expect("review task");
+        plane
+            .submit_result(
+                "reviewer-token-123",
+                submit_request(
+                    &review.task_id,
+                    review.fencing_token,
+                    build_changes_result(),
+                ),
+            )
+            .unwrap();
+        let report = plane.auto_merge_pull_request("Zli-UoA/zoo2", 100).unwrap();
+        assert!(!report.eligible);
+        assert!(report
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("fix task queued")));
+
+        let fix_task = plane
+            .next_task("builder-token-123")
+            .unwrap()
+            .expect("fix build task");
+        let stale_snapshot = forge.fetch_review("Zli-UoA/zoo2", 100).unwrap();
+        assert_eq!(stale_snapshot.head_sha, initial_head);
+        for _ in 0..REVIEW_HEAD_RETRY_ATTEMPTS {
+            forge.queue_stale_review(stale_snapshot.clone());
+        }
+
+        let fix_response = plane
+            .submit_build_result(
+                "builder-token-123",
+                build_submit_request(
+                    &fix_task.task_id,
+                    fix_task.fencing_token,
+                    vec![change(
+                        "crates/app/src/lib.rs",
+                        "M",
+                        Some("pub fn value() -> i32 { 3 }\n"),
+                    )],
+                ),
+            )
+            .unwrap();
+        assert_eq!(fix_response.status, "pr_updated");
+        let new_head = fix_response.head_sha.clone().expect("new head");
+        assert_ne!(new_head, initial_head);
+        assert!(fix_response.review_task_id.is_none());
+        assert!(fix_response
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("review task enqueue failed")));
+        assert!(!fix_response
+            .reasons
+            .iter()
+            .any(|reason| reason.contains(&initial_review_task_id)));
+
+        // PR の更新は残り、新しい head の review タスクは作られない。
+        assert_eq!(forge.updated_pull_requests().len(), 1);
+        assert_eq!(forge.updated_pull_requests()[0].updated.head_sha, new_head);
+        assert!(plane.next_task("reviewer-token-123").unwrap().is_none());
+        let records = plane.build_records(Some("Zli-UoA/zoo2"));
+        let fix_record = records
+            .iter()
+            .find(|record| record.fix_round == 1)
+            .expect("fix record");
+        assert_eq!(fix_record.status, "pr_updated");
+        assert!(fix_record.review_task_id.is_none());
+        assert!(fix_record
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("review task enqueue failed")));
     }
 
     #[test]
