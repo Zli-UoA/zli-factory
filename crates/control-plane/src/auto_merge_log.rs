@@ -89,12 +89,7 @@ mod tests {
         let initial = report(21, false, false, &["independent review is not recorded"]);
         assert!(tracker.observe(&initial).is_some());
 
-        let changed_reasons = report(
-            21,
-            false,
-            false,
-            &["required check is not successful: ci"],
-        );
+        let changed_reasons = report(21, false, false, &["required check is not successful: ci"]);
         assert!(tracker.observe(&changed_reasons).is_some());
         assert_eq!(tracker.observe(&changed_reasons), None);
 
