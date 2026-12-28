@@ -2,8 +2,9 @@
 
 use crate::forge::{
     BuildBase, CreatedPullRequest, CreatedSweepComment, CreatedSweepIssue, Forge, ForgeError,
-    ForgeFileChange, ForgeReview, MergeOutcome, NewPullRequest, NewSweepIssue, PostedReview,
-    SweepCheck, SweepIssue, SweepIssueComment, SweepPullRequest, SweepSnapshot, UpdatePullRequest,
+    ForgeFileChange, ForgeIssue, ForgeReview, MergeOutcome, NewPullRequest, NewSweepIssue,
+    PostedReview, SweepCheck, SweepIssue, SweepIssueComment, SweepPullRequest, SweepSnapshot,
+    UpdatePullRequest,
 };
 use crate::publication::ReviewPublication;
 use base64::Engine;
@@ -721,6 +722,61 @@ impl Forge for GitHubForge {
         })
     }
 
+    fn fetch_open_issues_with_label(
+        &self,
+        repo: &str,
+        label: &str,
+    ) -> Result<Vec<ForgeIssue>, ForgeError> {
+        validate_repo(repo)?;
+        validate_issue_label(label)?;
+        let token = self.installation_token()?;
+        let api_base = &self.config.api_base_url;
+        let encoded_label = encode_path_segment(label);
+        let mut issues = Vec::new();
+        for page in 1..=MAX_PAGE_COUNT {
+            let url = format!(
+                "{api_base}/repos/{repo}/issues?state=open&labels={encoded_label}&per_page=100&page={page}"
+            );
+            let items: Vec<OpenIssueResponse> = self.get_json(&url, GITHUB_JSON_ACCEPT, &token)?;
+            let count = items.len();
+            for item in items {
+                if item.pull_request.is_some() {
+                    continue;
+                }
+                let labels = item
+                    .labels
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|label| label.name)
+                    .filter(|name| !name.is_empty())
+                    .collect();
+                issues.push(ForgeIssue {
+                    number: item.number,
+                    title: item.title,
+                    body: item.body.unwrap_or_default(),
+                    state: item.state,
+                    labels,
+                });
+            }
+            if count < 100 {
+                return Ok(issues);
+            }
+        }
+        Err(ForgeError(
+            "GitHub open issues のページ数が上限を超えました".to_string(),
+        ))
+    }
+
+    fn fetch_default_branch(&self, repo: &str) -> Result<String, ForgeError> {
+        validate_repo(repo)?;
+        let token = self.installation_token()?;
+        let repo_url = format!("{}/repos/{repo}", self.config.api_base_url);
+        let repo_info: RepoResponse = self.get_json(&repo_url, GITHUB_JSON_ACCEPT, &token)?;
+        let default_branch = repo_info.default_branch;
+        validate_base_branch(&default_branch)?;
+        Ok(default_branch)
+    }
+
     fn fetch_build_base(&self, repo: &str, base_branch: &str) -> Result<BuildBase, ForgeError> {
         validate_repo(repo)?;
         validate_base_branch(base_branch)?;
@@ -1220,6 +1276,25 @@ struct SweepPullResponse {
 }
 
 #[derive(Deserialize)]
+struct OpenIssueResponse {
+    number: u64,
+    title: String,
+    #[serde(default)]
+    body: Option<String>,
+    state: String,
+    #[serde(default)]
+    labels: Option<Vec<IssueLabelResponse>>,
+    #[serde(default)]
+    pull_request: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct IssueLabelResponse {
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct SweepIssueResponse {
     number: u64,
     title: String,
@@ -1399,6 +1474,15 @@ fn validate_repo(repo: &str) -> Result<(), ForgeError> {
     if parts.next().is_some() || !is_safe_repo_segment(owner) || !is_safe_repo_segment(name) {
         return Err(ForgeError(
             "repo は owner/name 形式で指定してください".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_issue_label(label: &str) -> Result<(), ForgeError> {
+    if label.trim().is_empty() || label.len() > 256 || label.chars().any(char::is_control) {
+        return Err(ForgeError(
+            "label は空でなく制御文字を含まない必要があります".to_string(),
         ));
     }
     Ok(())
@@ -3391,6 +3475,237 @@ mod tests {
     const BLOB_ADD_SHA: &str = "abababababababababababababababababababab";
     const BLOB_MOD_SHA: &str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
     const MERGE_SHA: &str = "dededededededededededededededededededede";
+
+    #[test]
+    fn fetch_open_issues_with_label_encodes_label_pages_and_excludes_pull_requests() {
+        let (pkcs8_pem, _) = test_key_pems();
+        let mut page1_items = vec![
+            json!({
+                "number": 10,
+                "title": "Approved without body",
+                "body": null,
+                "state": "open",
+                "labels": [{"name": "plan: approved"}, {"name": "task:code"}],
+            }),
+            json!({
+                "number": 11,
+                "title": "Pull request in issues list",
+                "body": "pr body",
+                "state": "open",
+                "labels": [{"name": "plan: approved"}],
+                "pull_request": {"url": "https://api.github.com/repos/octo/demo/pulls/11"},
+            }),
+        ];
+        for index in 0..98 {
+            let number = 100 + index;
+            page1_items.push(json!({
+                "number": number,
+                "title": format!("Issue {number}"),
+                "body": "filler",
+                "state": "open",
+                "labels": [{"name": "plan: approved"}],
+            }));
+        }
+        assert_eq!(page1_items.len(), 100);
+        let page1 = Value::Array(page1_items);
+        let page2 = Value::Array(vec![
+            json!({
+                "number": 20,
+                "title": "Approved with body",
+                "body": "details",
+                "state": "open",
+                "labels": [{"name": "plan: approved"}, {"name": "task:docs"}],
+            }),
+            json!({
+                "number": 21,
+                "title": "Another pull request",
+                "body": null,
+                "state": "open",
+                "labels": [],
+                "pull_request": {"url": "https://api.github.com/repos/octo/demo/pulls/21"},
+            }),
+        ]);
+
+        let server = MockServer::start(move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                    ("POST", "/app/installations/777/access_tokens") => MockResponse::json(
+                        200,
+                        json!({"token": TOKEN, "expires_at": "2099-01-01T00:00:00Z"}),
+                    ),
+                    (
+                        "GET",
+                        "/repos/octo/demo/issues?state=open&labels=plan%3A%20approved&per_page=100&page=1",
+                    ) => MockResponse::json(200, page1.clone()),
+                    (
+                        "GET",
+                        "/repos/octo/demo/issues?state=open&labels=plan%3A%20approved&per_page=100&page=2",
+                    ) => MockResponse::json(200, page2.clone()),
+                    _ => MockResponse::text(404, "unexpected request"),
+                }
+        });
+        let forge =
+            GitHubForge::new(test_config(&server, pkcs8_pem.clone())).expect("construct forge");
+        let issues = forge
+            .fetch_open_issues_with_label("octo/demo", "plan: approved")
+            .expect("fetch open issues");
+        assert_eq!(issues.len(), 100);
+        assert_eq!(
+            issues[0],
+            ForgeIssue {
+                number: 10,
+                title: "Approved without body".to_string(),
+                body: String::new(),
+                state: "open".to_string(),
+                labels: vec!["plan: approved".to_string(), "task:code".to_string()],
+            }
+        );
+        assert!(issues.iter().all(|issue| issue.number != 11));
+        let last = issues.last().expect("last issue");
+        assert_eq!(last.number, 20);
+        assert_eq!(last.title, "Approved with body");
+        assert_eq!(last.body, "details");
+        assert_eq!(
+            last.labels,
+            vec!["plan: approved".to_string(), "task:docs".to_string()]
+        );
+        assert!(issues.iter().all(|issue| issue.number != 21));
+
+        let requests = server.requests();
+        let paths: Vec<&str> = requests
+            .iter()
+            .map(|request| request.path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                "/app/installations/777/access_tokens",
+                "/repos/octo/demo/issues?state=open&labels=plan%3A%20approved&per_page=100&page=1",
+                "/repos/octo/demo/issues?state=open&labels=plan%3A%20approved&per_page=100&page=2",
+            ]
+        );
+
+        let requests_before_validation = server.requests().len();
+        let long_label = "a".repeat(257);
+        let invalid_cases = [
+            ("invalid", "plan: approved"),
+            ("octo/demo/extra", "plan: approved"),
+            ("octo/..", "plan: approved"),
+            ("octo/demo", ""),
+            ("octo/demo", "   "),
+            ("octo/demo", "plan\napproved"),
+            ("octo/demo", long_label.as_str()),
+        ];
+        for (repo, label) in invalid_cases {
+            let error = forge
+                .fetch_open_issues_with_label(repo, label)
+                .expect_err("invalid input must fail");
+            let message = error.to_string();
+            assert!(!message.contains(TOKEN));
+            assert!(!message.contains("PRIVATE KEY"));
+            assert!(!message.contains(&pkcs8_pem));
+        }
+        assert_eq!(server.requests().len(), requests_before_validation);
+    }
+
+    #[test]
+    fn fetch_open_issues_with_label_errors_do_not_leak_credentials() {
+        let (pkcs8_pem, _) = test_key_pems();
+        let server = MockServer::start(move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/app/installations/777/access_tokens") => MockResponse::json(
+                    200,
+                    json!({"token": TOKEN, "expires_at": "2099-01-01T00:00:00Z"}),
+                ),
+                ("GET", _) => MockResponse::text(
+                    500,
+                    &format!("server error {TOKEN} {}", fake_private_key_marker()),
+                ),
+                _ => MockResponse::text(404, "unexpected request"),
+            }
+        });
+        let forge =
+            GitHubForge::new(test_config(&server, pkcs8_pem.clone())).expect("construct forge");
+        let error = forge
+            .fetch_open_issues_with_label("octo/demo", "plan: approved")
+            .expect_err("server error");
+        let message = error.to_string();
+        assert!(message.contains("500"));
+        assert!(!message.contains(TOKEN));
+        assert!(!message.contains("PRIVATE KEY"));
+        assert!(!message.contains(&pkcs8_pem));
+    }
+
+    #[test]
+    fn fetch_default_branch_gets_repository_default_branch() {
+        let (pkcs8_pem, _) = test_key_pems();
+        let server = MockServer::start(move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/app/installations/777/access_tokens") => MockResponse::json(
+                    200,
+                    json!({"token": TOKEN, "expires_at": "2099-01-01T00:00:00Z"}),
+                ),
+                ("GET", "/repos/octo/demo") => {
+                    MockResponse::json(200, json!({"default_branch": "trunk"}))
+                }
+                _ => MockResponse::text(404, "unexpected request"),
+            }
+        });
+        let forge =
+            GitHubForge::new(test_config(&server, pkcs8_pem.clone())).expect("construct forge");
+        assert_eq!(
+            forge
+                .fetch_default_branch("octo/demo")
+                .expect("fetch default branch"),
+            "trunk"
+        );
+        let requests_before_validation = server.requests().len();
+        for repo in ["invalid", "octo/demo/extra", "octo/..", "octo/de mo"] {
+            let error = forge
+                .fetch_default_branch(repo)
+                .expect_err("invalid repo must fail");
+            let message = error.to_string();
+            assert!(!message.contains(TOKEN));
+            assert!(!message.contains("PRIVATE KEY"));
+        }
+        assert_eq!(server.requests().len(), requests_before_validation);
+        let paths: Vec<String> = server
+            .requests()
+            .into_iter()
+            .map(|request| request.path)
+            .collect();
+        assert_eq!(
+            paths,
+            vec!["/app/installations/777/access_tokens", "/repos/octo/demo",]
+        );
+    }
+
+    #[test]
+    fn fetch_default_branch_errors_do_not_leak_credentials() {
+        let (pkcs8_pem, _) = test_key_pems();
+        let server = MockServer::start(move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/app/installations/777/access_tokens") => MockResponse::json(
+                    200,
+                    json!({"token": TOKEN, "expires_at": "2099-01-01T00:00:00Z"}),
+                ),
+                ("GET", _) => MockResponse::text(
+                    500,
+                    &format!("server error {TOKEN} {}", fake_private_key_marker()),
+                ),
+                _ => MockResponse::text(404, "unexpected request"),
+            }
+        });
+        let forge =
+            GitHubForge::new(test_config(&server, pkcs8_pem.clone())).expect("construct forge");
+        let error = forge
+            .fetch_default_branch("octo/demo")
+            .expect_err("server error");
+        let message = error.to_string();
+        assert!(message.contains("500"));
+        assert!(!message.contains(TOKEN));
+        assert!(!message.contains("PRIVATE KEY"));
+        assert!(!message.contains(&pkcs8_pem));
+    }
 
     #[test]
     fn fetch_build_base_gets_commit_policy_blobs_and_tarball() {

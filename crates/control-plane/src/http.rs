@@ -63,6 +63,11 @@ struct AdminSweepRequest {
 }
 
 #[derive(Debug, Deserialize)]
+struct AdminIssuePollRequest {
+    repo: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct AdminResultsQuery {
     #[serde(default)]
     repo: Option<String>,
@@ -310,6 +315,17 @@ async fn admin_sweep_handler(
     let plane = state.plane.clone();
     let report = run_blocking(move || plane.run_sweep(&request.repo)).await?;
     Ok(Json(report))
+}
+
+async fn admin_issue_poll_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<AdminIssuePollRequest>,
+) -> Result<Json<serde_json::Value>, ApiFailure> {
+    check_admin_token(&state, &headers)?;
+    let plane = state.plane.clone();
+    let task_ids = run_blocking(move || plane.poll_approved_issues(&request.repo)).await?;
+    Ok(Json(serde_json::json!({ "task_ids": task_ids })))
 }
 
 async fn admin_results_handler(
@@ -576,6 +592,7 @@ pub fn router_with_options(plane: Arc<ControlPlane>, options: HttpOptions) -> Ro
             .route("/api/admin/workers", post(admin_worker_handler))
             .route("/api/admin/reviews", post(admin_review_handler))
             .route("/api/admin/sweep", post(admin_sweep_handler))
+            .route("/api/admin/issues/poll", post(admin_issue_poll_handler))
             .route("/api/admin/results", get(admin_results_handler))
             .route(
                 "/api/admin/builds",
@@ -613,7 +630,7 @@ mod tests {
     use super::*;
     use crate::control_plane::ControlPlaneConfig;
     use crate::fake::FakeForge;
-    use crate::forge::{BuildBase, ForgeReview, SweepCheck, SweepSnapshot};
+    use crate::forge::{BuildBase, ForgeIssue, ForgeReview, SweepCheck, SweepSnapshot};
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use base64::Engine as _;
@@ -939,6 +956,113 @@ mod tests {
         assert_eq!(report.created_issues.len(), 1);
         assert_eq!(forge.created_issues().len(), 1);
         assert!(forge.posts().is_empty());
+    }
+
+    #[tokio::test]
+    async fn admin_issue_poll_endpoint_requires_admin_and_returns_created_task_ids() {
+        let forge = Arc::new(FakeForge::new());
+        forge.put_build_base(build_base());
+        forge.put_issue(
+            "Zli-UoA/zoo2",
+            ForgeIssue {
+                number: 1,
+                title: "Update docs".to_string(),
+                body: "Issue body".to_string(),
+                state: "open".to_string(),
+                labels: vec!["plan: approved".to_string(), "task:docs".to_string()],
+            },
+        );
+        let plane = Arc::new(ControlPlane::new(forge, ControlPlaneConfig::default()));
+
+        let disabled = router(plane.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/issues/poll")
+                    .header(header::AUTHORIZATION, "Bearer admin-token-value")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"repo":"Zli-UoA/zoo2"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(disabled.status(), StatusCode::NOT_FOUND);
+
+        let app = router_with_options(
+            plane.clone(),
+            HttpOptions {
+                github_webhook_secret: None,
+                admin_token: Some("admin-token-value".to_string()),
+            },
+        );
+        let unauthorized = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/issues/poll")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"repo":"Zli-UoA/zoo2"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+        let wrong_token = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/issues/poll")
+                    .header(header::AUTHORIZATION, "Bearer wrong-admin")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"repo":"Zli-UoA/zoo2"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong_token.status(), StatusCode::UNAUTHORIZED);
+
+        let polled = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/issues/poll")
+                    .header(header::AUTHORIZATION, "Bearer admin-token-value")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"repo":"Zli-UoA/zoo2"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(polled.status(), StatusCode::OK);
+        let body: serde_json::Value = response_json(polled).await;
+        let task_ids = body["task_ids"].as_array().unwrap();
+        assert_eq!(task_ids.len(), 1);
+        assert_eq!(task_ids[0].as_str(), Some("task-000001"));
+
+        let repeated = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/issues/poll")
+                    .header(header::AUTHORIZATION, "Bearer admin-token-value")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"repo":"Zli-UoA/zoo2"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(repeated.status(), StatusCode::OK);
+        let repeated_body: serde_json::Value = response_json(repeated).await;
+        assert_eq!(repeated_body["task_ids"].as_array().unwrap().len(), 0);
+
+        let records = plane.build_records(Some("Zli-UoA/zoo2"));
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].issue_number, Some(1));
+        assert_eq!(records[0].task_type, "docs");
     }
 
     fn build_policy_bytes() -> Vec<u8> {

@@ -1,7 +1,7 @@
 use crate::forge::{
     BuildBase, CreatedPullRequest, CreatedSweepComment, CreatedSweepIssue, Forge, ForgeError,
-    ForgeFileChange, ForgeReview, MergeOutcome, NewPullRequest, NewSweepIssue, PostedReview,
-    SweepIssue, SweepIssueComment, SweepSnapshot, UpdatePullRequest,
+    ForgeFileChange, ForgeIssue, ForgeReview, MergeOutcome, NewPullRequest, NewSweepIssue,
+    PostedReview, SweepIssue, SweepIssueComment, SweepSnapshot, UpdatePullRequest,
 };
 use crate::publication::ReviewPublication;
 use std::collections::{HashMap, VecDeque};
@@ -55,6 +55,12 @@ pub struct FakeMergedPullRequest {
     pub head_sha: String,
 }
 
+#[derive(Clone)]
+struct StoredIssue {
+    issue: ForgeIssue,
+    is_pull_request: bool,
+}
+
 #[derive(Default)]
 struct FakeState {
     reviews: HashMap<(String, u64), ForgeReview>,
@@ -63,6 +69,8 @@ struct FakeState {
     next_id: u64,
     fail_posts: bool,
     fail_fetches: bool,
+    issues: HashMap<String, Vec<StoredIssue>>,
+    fail_issue_fetch: bool,
     sweeps: HashMap<String, SweepSnapshot>,
     created_issues: Vec<FakeCreatedIssue>,
     issue_comments: Vec<FakeIssueComment>,
@@ -72,6 +80,7 @@ struct FakeState {
     fail_issue_creates: bool,
     fail_issue_comments: bool,
     build_bases: HashMap<(String, String), BuildBase>,
+    default_branches: HashMap<String, String>,
     fail_build_base: bool,
     fail_create_pr: bool,
     fail_update_pr: bool,
@@ -127,6 +136,36 @@ impl FakeForge {
         self.state.lock().unwrap().fail_fetches = fail;
     }
 
+    pub fn put_issue(&self, repo: &str, issue: ForgeIssue) {
+        self.state
+            .lock()
+            .unwrap()
+            .issues
+            .entry(repo.to_string())
+            .or_default()
+            .push(StoredIssue {
+                issue,
+                is_pull_request: false,
+            });
+    }
+
+    pub fn put_pull_request_issue(&self, repo: &str, issue: ForgeIssue) {
+        self.state
+            .lock()
+            .unwrap()
+            .issues
+            .entry(repo.to_string())
+            .or_default()
+            .push(StoredIssue {
+                issue,
+                is_pull_request: true,
+            });
+    }
+
+    pub fn set_fail_issue_fetch(&self, fail: bool) {
+        self.state.lock().unwrap().fail_issue_fetch = fail;
+    }
+
     pub fn put_sweep_snapshot(&self, snapshot: SweepSnapshot) {
         self.state
             .lock()
@@ -162,6 +201,14 @@ impl FakeForge {
     pub fn put_build_base(&self, base: BuildBase) {
         let key = (base.repo.clone(), base.base_branch.clone());
         self.state.lock().unwrap().build_bases.insert(key, base);
+    }
+
+    pub fn put_default_branch(&self, repo: &str, branch: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .default_branches
+            .insert(repo.to_string(), branch.to_string());
     }
 
     pub fn set_fail_build_base(&self, fail: bool) {
@@ -392,6 +439,41 @@ impl Forge for FakeForge {
             id,
             author: "zli-factory[bot]".to_string(),
         })
+    }
+
+    fn fetch_open_issues_with_label(
+        &self,
+        repo: &str,
+        label: &str,
+    ) -> Result<Vec<ForgeIssue>, ForgeError> {
+        let state = self.state.lock().unwrap();
+        if state.fail_issue_fetch {
+            return Err(ForgeError("fake issue fetch failure".to_string()));
+        }
+        Ok(state
+            .issues
+            .get(repo)
+            .map(|issues| {
+                issues
+                    .iter()
+                    .filter(|stored| {
+                        !stored.is_pull_request
+                            && stored.issue.state == "open"
+                            && stored.issue.labels.iter().any(|name| name == label)
+                    })
+                    .map(|stored| stored.issue.clone())
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    fn fetch_default_branch(&self, repo: &str) -> Result<String, ForgeError> {
+        let state = self.state.lock().unwrap();
+        Ok(state
+            .default_branches
+            .get(repo)
+            .cloned()
+            .unwrap_or_else(|| "main".to_string()))
     }
 
     fn fetch_build_base(&self, repo: &str, base_branch: &str) -> Result<BuildBase, ForgeError> {

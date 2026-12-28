@@ -15,14 +15,15 @@ mod sweep;
 pub use clock::{Clock, SystemClock};
 pub use control_plane::{
     AuditEvent, AutoMergeReport, BuildRecord, ControlPlane, ControlPlaneConfig, ReviewRecord,
-    SweepConfig, SweepReport, WorkerLimits,
+    SweepConfig, SweepReport, WorkerLimits, DEFAULT_BUILD_BASE_BRANCH, PLAN_APPROVED_LABEL,
 };
 pub use error::ControlPlaneError;
 pub use fake::{FakeCreatedIssue, FakeForge, FakeIssueComment, FakeUpdatedPullRequest};
 pub use forge::{
     BuildBase, CreatedPullRequest, CreatedSweepComment, CreatedSweepIssue, Forge, ForgeError,
-    ForgeFileChange, ForgeReview, MergeOutcome, NewPullRequest, NewSweepIssue, PostedReview,
-    SweepCheck, SweepIssue, SweepIssueComment, SweepPullRequest, SweepSnapshot, UpdatePullRequest,
+    ForgeFileChange, ForgeIssue, ForgeReview, MergeOutcome, NewPullRequest, NewSweepIssue,
+    PostedReview, SweepCheck, SweepIssue, SweepIssueComment, SweepPullRequest, SweepSnapshot,
+    UpdatePullRequest,
 };
 pub use github::{GitHubAppConfig, GitHubForge};
 pub use http::{router, router_with_options, serve, serve_with_options, HttpOptions};

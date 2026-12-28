@@ -68,6 +68,9 @@ struct ServeArgs {
     /// 未マージ build PR の auto-merge 判定間隔秒（0 なら定期実行しない）
     #[arg(long, default_value_t = 60)]
     auto_merge_interval_seconds: u64,
+    /// Issue の plan: approved を定期ポーリングする間隔秒（0 なら定期実行しない）
+    #[arg(long, default_value_t = 60)]
+    issue_poll_interval_seconds: u64,
     /// 止まった PR / CI とみなす更新なし時間（時間）
     #[arg(long, default_value_t = 24)]
     sweep_stalled_pr_hours: u64,
@@ -212,6 +215,35 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
                         }
                         Ok(Err(err)) => eprintln!("auto-merge failed: {err}"),
                         Err(err) => eprintln!("auto-merge task failed: {err}"),
+                    }
+                }
+            }
+        });
+    }
+    if !sweep_repos.is_empty() && args.issue_poll_interval_seconds > 0 {
+        let issue_poll_plane = plane.clone();
+        let issue_poll_repos = sweep_repos.clone();
+        let interval_secs = args.issue_poll_interval_seconds;
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(interval_secs)).await;
+                for repo in &issue_poll_repos {
+                    let plane = issue_poll_plane.clone();
+                    let target_repo = repo.clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                        plane.poll_approved_issues(&target_repo)
+                    })
+                    .await;
+                    match result {
+                        Ok(Ok(task_ids)) => {
+                            eprintln!(
+                                "issue-poll {repo}: created={} task_ids={}",
+                                task_ids.len(),
+                                task_ids.join(",")
+                            );
+                        }
+                        Ok(Err(err)) => eprintln!("issue-poll {repo} failed: {err}"),
+                        Err(err) => eprintln!("issue-poll task failed: {err}"),
                     }
                 }
             }
