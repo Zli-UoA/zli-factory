@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use zli_factory_worker::{
     create_temp_task_dir, prepare_review_task, submit_local_review, AgentInfo, BuildSubmitResponse,
-    PreparedTask, ReviewOutcome, SubmitResponse, WorkerError, WorkerStatus,
+    PreparedTask, ReviewOutcome, SubmitResponse, TaskActionResponse, WorkerError, WorkerStatus,
 };
 
 #[derive(Debug, Parser)]
@@ -64,6 +64,10 @@ enum TaskCommand {
     Wait(WaitTaskArgs),
     /// タスクディレクトリの result.json を制御盤へ提出する
     Submit(SubmitTaskArgs),
+    /// 実行中タスクの lease を手放し、タスクをキューへ戻す
+    Release(ReleaseTaskArgs),
+    /// 実行中タスクの lease を手放し、失敗として終了する
+    Fail(ReleaseTaskArgs),
 }
 
 #[derive(Debug, Args)]
@@ -150,6 +154,16 @@ struct SubmitTaskArgs {
     /// モデル（自己申告の記録用）
     #[arg(long)]
     model: Option<String>,
+    /// 機械可読な JSON で出力する
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct ReleaseTaskArgs {
+    /// タスクディレクトリ
+    #[arg(long)]
+    task_dir: PathBuf,
     /// 機械可読な JSON で出力する
     #[arg(long)]
     json: bool,
@@ -339,6 +353,15 @@ fn print_submit(response: &SubmitResponse, json: bool) -> Result<(), WorkerError
     if let Some(comment_id) = &response.posted.comment_id {
         println!("comment_id: {comment_id}");
     }
+    Ok(())
+}
+
+fn print_task_action(response: &TaskActionResponse, json: bool) -> Result<(), WorkerError> {
+    if json {
+        return print_json(response);
+    }
+    println!("task_id: {}", response.task_id);
+    println!("status: {}", response.status);
     Ok(())
 }
 
@@ -543,6 +566,18 @@ fn run(args: Cli) -> Result<(), WorkerError> {
                         print_build_submit(&response, json)
                     }
                 }
+            }
+            TaskCommand::Release(args) => {
+                let lease = remote::read_lease(&args.task_dir)?;
+                let client = load_client()?;
+                let response = client.release_task(&lease.task_id, lease.fencing_token)?;
+                print_task_action(&response, args.json)
+            }
+            TaskCommand::Fail(args) => {
+                let lease = remote::read_lease(&args.task_dir)?;
+                let client = load_client()?;
+                let response = client.fail_task(&lease.task_id, lease.fencing_token)?;
+                print_task_action(&response, args.json)
             }
         },
     }
@@ -789,6 +824,37 @@ mod tests {
                 assert!(args.json);
             }
             _ => panic!("unexpected command"),
+        }
+
+        for (subcommand, expect_release, expect_fail) in
+            [("release", true, false), ("fail", false, true)]
+        {
+            let cli = Cli::try_parse_from([
+                "zli-factory",
+                "task",
+                subcommand,
+                "--task-dir",
+                "/tmp/task",
+                "--json",
+            ])
+            .unwrap();
+            match cli.command {
+                Command::Task {
+                    command: TaskCommand::Release(args),
+                } => {
+                    assert!(expect_release);
+                    assert_eq!(args.task_dir, PathBuf::from("/tmp/task"));
+                    assert!(args.json);
+                }
+                Command::Task {
+                    command: TaskCommand::Fail(args),
+                } => {
+                    assert!(expect_fail);
+                    assert_eq!(args.task_dir, PathBuf::from("/tmp/task"));
+                    assert!(args.json);
+                }
+                _ => panic!("unexpected command"),
+            }
         }
     }
 

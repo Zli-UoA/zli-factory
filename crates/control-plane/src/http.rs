@@ -11,7 +11,8 @@ use serde::Deserialize;
 use sha2::Sha256;
 use std::sync::Arc;
 use zli_factory_worker::{
-    ApiError, BuildSubmitRequest, NextTaskResponse, SubmitRequest, WorkerStatus,
+    ApiError, BuildSubmitRequest, NextTaskResponse, SubmitRequest, TaskActionRequest,
+    TaskActionResponse, WorkerStatus,
 };
 
 type HmacSha256 = Hmac<Sha256>;
@@ -99,6 +100,11 @@ struct AdminBuildRequest {
 struct AdminBuildsQuery {
     #[serde(default)]
     repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdminCancelTaskRequest {
+    task_id: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -276,6 +282,32 @@ async fn submit_build_handler(
     Ok(Json(response))
 }
 
+async fn release_task_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<TaskActionRequest>,
+) -> Result<Json<TaskActionResponse>, ApiFailure> {
+    let token = bearer_token(&headers)?;
+    let plane = state.plane.clone();
+    let response =
+        run_blocking(move || plane.release_task(&token, &request.task_id, request.fencing_token))
+            .await?;
+    Ok(Json(response))
+}
+
+async fn fail_task_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<TaskActionRequest>,
+) -> Result<Json<TaskActionResponse>, ApiFailure> {
+    let token = bearer_token(&headers)?;
+    let plane = state.plane.clone();
+    let response =
+        run_blocking(move || plane.fail_task(&token, &request.task_id, request.fencing_token))
+            .await?;
+    Ok(Json(response))
+}
+
 fn check_admin_token(state: &AppState, headers: &HeaderMap) -> Result<(), ApiFailure> {
     let expected =
         state.options.admin_token.as_deref().ok_or_else(|| {
@@ -397,6 +429,17 @@ async fn admin_builds_handler(
     })
     .await?;
     Ok(Json(records))
+}
+
+async fn admin_cancel_task_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<AdminCancelTaskRequest>,
+) -> Result<Json<TaskActionResponse>, ApiFailure> {
+    check_admin_token(&state, &headers)?;
+    let plane = state.plane.clone();
+    let response = run_blocking(move || plane.cancel_task(&request.task_id)).await?;
+    Ok(Json(response))
 }
 
 async fn admin_automerge_handler(
@@ -605,11 +648,14 @@ pub fn router_with_options(plane: Arc<ControlPlane>, options: HttpOptions) -> Ro
         .route("/api/resume", post(resume_handler))
         .route("/api/tasks/next", post(next_handler))
         .route("/api/tasks/submit", post(submit_handler))
-        .route("/api/tasks/submit-build", post(submit_build_handler));
+        .route("/api/tasks/submit-build", post(submit_build_handler))
+        .route("/api/tasks/release", post(release_task_handler))
+        .route("/api/tasks/fail", post(fail_task_handler));
     if admin_enabled {
         router = router
             .route("/api/admin/workers", post(admin_worker_handler))
             .route("/api/admin/reviews", post(admin_review_handler))
+            .route("/api/admin/tasks/cancel", post(admin_cancel_task_handler))
             .route("/api/admin/sweep", post(admin_sweep_handler))
             .route("/api/admin/issues/poll", post(admin_issue_poll_handler))
             .route("/api/admin/results", get(admin_results_handler))
@@ -1491,6 +1537,180 @@ mod tests {
         assert_eq!(records[0].harness.as_deref(), Some("opencode"));
         assert_eq!(records[0].model.as_deref(), Some("deepseek-v4.1-flash"));
         assert!(records[0].result_json.contains("\"pass\""));
+    }
+
+    #[tokio::test]
+    async fn http_release_fail_and_admin_cancel_handlers() {
+        let forge = Arc::new(FakeForge::new());
+        forge.put_build_base(build_base());
+        let plane = Arc::new(ControlPlane::new(
+            forge.clone(),
+            ControlPlaneConfig::default(),
+        ));
+        plane
+            .register_worker("builder", "builder-token-123", WorkerLimits::default())
+            .unwrap();
+        let task_a = plane
+            .enqueue_build("Zli-UoA/zoo2", "main", "A", "Body A", Some(1), Some("code"))
+            .unwrap();
+        let task_b = plane
+            .enqueue_build("Zli-UoA/zoo2", "main", "B", "Body B", Some(2), Some("code"))
+            .unwrap();
+        let task_c = plane
+            .enqueue_build("Zli-UoA/zoo2", "main", "C", "Body C", Some(3), Some("code"))
+            .unwrap();
+        let app = router_with_options(
+            plane.clone(),
+            HttpOptions {
+                github_webhook_secret: None,
+                admin_token: Some("admin-token-value".to_string()),
+            },
+        );
+
+        let envelope_a = plane.next_task("builder-token-123").unwrap().unwrap();
+        assert_eq!(envelope_a.task_id, task_a);
+        let release_body = serde_json::json!({
+            "task_id": task_a,
+            "fencing_token": envelope_a.fencing_token
+        });
+        let denied = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tasks/release")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(release_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+
+        let released = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tasks/release")
+                    .header(header::AUTHORIZATION, "Bearer builder-token-123")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(release_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(released.status(), StatusCode::OK);
+        let released: zli_factory_worker::TaskActionResponse = response_json(released).await;
+        assert_eq!(released.status, "queued");
+
+        let envelope_b = plane.next_task("builder-token-123").unwrap().unwrap();
+        assert_eq!(envelope_b.task_id, task_b);
+        let fail_body = serde_json::json!({
+            "task_id": task_b,
+            "fencing_token": envelope_b.fencing_token + 1
+        });
+        let conflict = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tasks/fail")
+                    .header(header::AUTHORIZATION, "Bearer builder-token-123")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(fail_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+
+        let fail_body = serde_json::json!({
+            "task_id": task_b,
+            "fencing_token": envelope_b.fencing_token
+        });
+        let failed = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tasks/fail")
+                    .header(header::AUTHORIZATION, "Bearer builder-token-123")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(fail_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(failed.status(), StatusCode::OK);
+        let failed: zli_factory_worker::TaskActionResponse = response_json(failed).await;
+        assert_eq!(failed.status, "failed");
+
+        let cancel_denied = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/tasks/cancel")
+                    .header(header::AUTHORIZATION, "Bearer builder-token-123")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"task_id": task_c}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cancel_denied.status(), StatusCode::UNAUTHORIZED);
+
+        let cancelled = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/tasks/cancel")
+                    .header(header::AUTHORIZATION, "Bearer admin-token-value")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"task_id": task_c}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cancelled.status(), StatusCode::OK);
+        let cancelled: zli_factory_worker::TaskActionResponse = response_json(cancelled).await;
+        assert_eq!(cancelled.status, "cancelled");
+
+        let status = plane.worker_status("builder-token-123").unwrap();
+        assert_eq!(status.active_tasks, 0);
+        assert_eq!(status.queued_tasks, 1);
+        let records = plane.build_records(Some("Zli-UoA/zoo2"));
+        assert_eq!(records.len(), 3);
+        assert_eq!(
+            records
+                .iter()
+                .find(|record| record.task_id == task_a)
+                .unwrap()
+                .status,
+            "queued"
+        );
+        assert_eq!(
+            records
+                .iter()
+                .find(|record| record.task_id == task_b)
+                .unwrap()
+                .status,
+            "failed"
+        );
+        assert_eq!(
+            records
+                .iter()
+                .find(|record| record.task_id == task_c)
+                .unwrap()
+                .status,
+            "cancelled"
+        );
     }
 
     struct BlockingForge;
