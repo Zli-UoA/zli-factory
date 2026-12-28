@@ -18,11 +18,11 @@ pub use control_plane::{
     SweepConfig, SweepReport, WorkerLimits,
 };
 pub use error::ControlPlaneError;
-pub use fake::{FakeCreatedIssue, FakeForge, FakeIssueComment};
+pub use fake::{FakeCreatedIssue, FakeForge, FakeIssueComment, FakeUpdatedPullRequest};
 pub use forge::{
     BuildBase, CreatedPullRequest, CreatedSweepComment, CreatedSweepIssue, Forge, ForgeError,
     ForgeFileChange, ForgeReview, MergeOutcome, NewPullRequest, NewSweepIssue, PostedReview,
-    SweepCheck, SweepIssue, SweepIssueComment, SweepPullRequest, SweepSnapshot,
+    SweepCheck, SweepIssue, SweepIssueComment, SweepPullRequest, SweepSnapshot, UpdatePullRequest,
 };
 pub use github::{GitHubAppConfig, GitHubForge};
 pub use http::{router, router_with_options, serve, serve_with_options, HttpOptions};

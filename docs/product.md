@@ -42,7 +42,7 @@ zoo2 は 2026 年 12 月だけで 100 件以上マージされ、個人が LLM �
   - 必須 CI が成功している
   - 独立レビュー（build と別 owner）の check が成功している
   - Secret 検査と事前ゲートが成功している
-- 次の場合は自動マージせず、人間にエスカレーションする: 条件未達、`needs_human` / `abstain` / `changes_required`、CI 失敗、許可外パス、保護パス、高リスク変更
+- 次の場合は自動マージせず、人間にエスカレーションする: 条件未達、`needs_human` / `abstain`、fix round の上限超過、CI 未完了、許可外パス、保護パス、高リスク変更。`changes_required` や必須 CI の失敗は base ポリシーの上限内で fix タスクを自動投入し、再レビューと CI 成功後に auto-merge を再判定する
 - 人間が常に扱う領域: Secret、DB マイグレーション、クラスタ、認証・暗号、ポリシー・ゲート自身、保護パス
 - AI の verdict は人間の承認ではない。自動マージは人間の事前承認ポリシーをコアが満たした場合だけ行い、既存の `automerge-gate` / merge queue が執行する
 - 人間は抜き取り監査、インシデント対応、ポリシー改定を行う
@@ -87,7 +87,10 @@ zoo2 は 2026 年 12 月だけで 100 件以上マージされ、個人が LLM �
 - 承認済みタスクだけを対象にする。タスク投入は Issue の `plan: approved` ラベルまたは運用者 API から行う
 - 制御盤はビルドタスクの作業ツリー（base スナップショット、base ポリシー、依頼内容）を配布する。ハーネスは作業ツリーで実装し、要約の `result.json` と差分を CLI で提出する
 - 制御盤が事前ゲート（結果スキーマ、変更パスが許可範囲内、保護パスなし、変更上限、Secret 検査、対象タスク種別）を通した候補だけを GitHub App で draft PR にする。失敗試行では PR を開かない
-- 1 タスク 1 PR。fix round は同じ PR の head ブランチを更新する
+- 1 タスク 1 PR。fix round は新しい PR を作らず、同じ draft PR の head ブランチに現在の head を親とするコミットを追加して更新する
+- review の verdict が `changes_required` の場合、または必須 CI check が完了して失敗した場合は、base ポリシーの `limits.max_fix_rounds` の範囲で fix build タスクを制御盤が自動投入する。fix タスクの依頼内容には元の依頼と review の findings / summary（または失敗した必須 CI check）を含め、最新の PR head の repo snapshot と base ポリシーを配布する
+- 同じ PR に対する fix タスクが待機中または実行中のとき、および上限に達したときは重複投入しない。`needs_human` / `abstain`、CI 未完了、review 未記録、保護パス・Secret・許可外パス違反は fix タスクを投入せず人間へエスカレーションする
+- fix タスクの提出も事前ゲートを通し、失敗した場合はブランチを更新しない。更新後は新しい head に対して独立レビューを自動投入し、build を担当した worker はその review タスクを取得できない。再レビューが pass で必須 check が成功すれば既存の auto-merge ゲートで draft を ready にして squash merge する
 - PR 本文にタスクと検証内容を記録する
 - draft PR の独立レビューは build と別の worker owner が行う。制御盤は build を担当した worker が同じ PR の review タスクを取得・提出できないようにする
 - 自動マージ適格性は、product.md の条件に加えて base ポリシーの許可パス・許可タスク種別・変更上限・必須チェックを満たすかで決める。適格なら draft を ready にして squash merge し、不適格なら理由を記録して PR を残し人間へエスカレーションする
