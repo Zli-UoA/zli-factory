@@ -1495,10 +1495,16 @@ impl ControlPlane {
                 continue;
             }
             if plan_enabled.is_none() {
-                let policy_files = self
-                    .forge
-                    .fetch_base_policy(repo, branch)
-                    .map_err(|err| ControlPlaneError::Forge(err.to_string()))?;
+                let policy_files = match self.forge.fetch_base_policy(repo, branch) {
+                    Ok(files) => files,
+                    Err(err) => {
+                        eprintln!(
+                            "issue-poll {repo}#{} の plan 設定取得を飛ばしました: {err}",
+                            issue.number
+                        );
+                        continue;
+                    }
+                };
                 let raw = policy_files
                     .iter()
                     .find(|file| file.path == ".agents/factory.json")
@@ -1519,10 +1525,16 @@ impl ControlPlane {
                 continue;
             }
             if base_cache.is_none() {
-                let base = self
-                    .forge
-                    .fetch_build_base(repo, branch)
-                    .map_err(|err| ControlPlaneError::Forge(err.to_string()))?;
+                let base = match self.forge.fetch_build_base(repo, branch) {
+                    Ok(base) => base,
+                    Err(err) => {
+                        eprintln!(
+                            "issue-poll {repo}#{} の plan base 取得を飛ばしました: {err}",
+                            issue.number
+                        );
+                        continue;
+                    }
+                };
                 base_cache = Some(base);
             }
             let base = base_cache.clone().expect("plan base loaded");
@@ -1550,7 +1562,7 @@ impl ControlPlane {
         Ok(created)
     }
 
-    /// 指定した Issue に紐づく未実行（queued / running）の build タスクをキャンセルする。
+    /// 指定した Issue に紐づく未実行（queued / running）の build・plan タスクをキャンセルする。
     pub fn cancel_issue_tasks(
         &self,
         repo: &str,
@@ -1576,6 +1588,7 @@ impl ControlPlane {
             issue_number,
             now,
             "task_cancelled_issue_unapproved",
+            true,
         );
         if !cancelled.is_empty() {
             self.persist_state(&state)?;
@@ -1591,7 +1604,7 @@ impl ControlPlane {
     ) -> Result<Vec<String>, ControlPlaneError> {
         let mut state = self.state.lock().unwrap();
         let now = self.now();
-        let auto_approved_issues = auto_approved_plan_issue_numbers(&state);
+        let auto_approved_issues = auto_approved_plan_issue_numbers(&state, repo);
         let in_flight_plan_issues: BTreeSet<u64> = state
             .tasks
             .values()
@@ -1624,6 +1637,17 @@ impl ControlPlane {
             })
             .filter_map(|task| task.build.as_ref().and_then(|build| build.issue_number))
             .collect();
+        let closed_plan_issues: BTreeSet<u64> = state
+            .tasks
+            .values()
+            .filter(|task| {
+                task.task_kind == TaskKind::Plan
+                    && task.repo == repo
+                    && matches!(task.state, TaskState::Queued | TaskState::Running)
+            })
+            .filter_map(|task| task.plan.as_ref().and_then(|plan| plan.issue_number))
+            .filter(|issue_number| !open_issues.contains(issue_number))
+            .collect();
         let mut cancelled = Vec::new();
         for issue_number in issue_numbers {
             cancelled.extend(cancel_issue_tasks_locked(
@@ -1632,6 +1656,17 @@ impl ControlPlane {
                 issue_number,
                 now,
                 "task_cancelled_issue_unapproved",
+                false,
+            ));
+        }
+        for issue_number in closed_plan_issues {
+            cancelled.extend(cancel_issue_tasks_locked(
+                &mut state,
+                repo,
+                issue_number,
+                now,
+                "task_cancelled_issue_unapproved",
+                true,
             ));
         }
         if !cancelled.is_empty() {
@@ -1661,7 +1696,7 @@ impl ControlPlane {
             ));
         }
         let mut state = self.state.lock().unwrap();
-        let auto_approved_issues = auto_approved_plan_issue_numbers(&state);
+        let auto_approved_issues = auto_approved_plan_issue_numbers(&state, repo);
         let plan_in_flight = state.tasks.values().any(|task| {
             task.task_kind == TaskKind::Plan
                 && task.repo == repo
@@ -1678,6 +1713,7 @@ impl ControlPlane {
             issue_number,
             now,
             "task_cancelled_issue_unapproved",
+            false,
         );
         if !cancelled.is_empty() {
             self.persist_state(&state)?;
@@ -2724,6 +2760,15 @@ impl ControlPlane {
             .map_err(|err| ControlPlaneError::Validation(err.to_string()))?;
         let mut reasons = plan_auto_approval_reasons(&config, &plan.task_type, &result.paths);
         let auto_eligible = reasons.is_empty();
+        let open_issues = self
+            .forge
+            .fetch_open_issues(&repo)
+            .map_err(|err| ControlPlaneError::Forge(err.to_string()))?;
+        if !open_issues.iter().any(|issue| issue.number == issue_number) {
+            return Err(ControlPlaneError::Validation(
+                "issue is not open".to_string(),
+            ));
+        }
 
         // build 投入やコメント投稿の前に、認証・状態・lease を再確認する。
         {
@@ -2914,13 +2959,33 @@ impl ControlPlane {
 
     fn rollback_build_task(&self, task_id: &str) -> Result<(), ControlPlaneError> {
         let mut state = self.state.lock().unwrap();
-        if state.tasks.remove(task_id).is_some() {
+        let Some(task) = state.tasks.get(task_id) else {
+            return Ok(());
+        };
+        if task.state == TaskState::Queued && task.lease.is_none() {
+            state.tasks.remove(task_id);
             state.queue.retain(|id| id != task_id);
             let now = self.now();
             state.audit.push(AuditEvent {
                 at: now,
                 kind: "build_task_rolled_back".to_string(),
                 worker_id: None,
+                task_id: Some(task_id.to_string()),
+            });
+            self.persist_state(&state)?;
+            return Ok(());
+        }
+        if matches!(task.state, TaskState::Queued | TaskState::Running) {
+            let worker_id = task.lease.as_ref().map(|lease| lease.worker_id.clone());
+            let task = state.tasks.get_mut(task_id).unwrap();
+            task.state = TaskState::Cancelled;
+            task.lease = None;
+            state.queue.retain(|id| id != task_id);
+            let now = self.now();
+            state.audit.push(AuditEvent {
+                at: now,
+                kind: "task_cancelled".to_string(),
+                worker_id,
                 task_id: Some(task_id.to_string()),
             });
             self.persist_state(&state)?;
@@ -3684,12 +3749,11 @@ impl ControlPlane {
                 let outcome = plan.outcome.as_ref();
                 let status = outcome
                     .map(|outcome| outcome.status.clone())
-                    .unwrap_or_else(|| {
-                        if task.state == TaskState::Running {
-                            "running".to_string()
-                        } else {
-                            "queued".to_string()
-                        }
+                    .unwrap_or_else(|| match task.state {
+                        TaskState::Running => "running".to_string(),
+                        TaskState::Failed => "failed".to_string(),
+                        TaskState::Cancelled => "cancelled".to_string(),
+                        TaskState::Queued | TaskState::Posted => "queued".to_string(),
                     });
                 Some(PlanRecord {
                     task_id: task.id.clone(),
@@ -3724,10 +3788,11 @@ impl ControlPlane {
     }
 }
 
-fn auto_approved_plan_issue_numbers(state: &State) -> BTreeSet<u64> {
+fn auto_approved_plan_issue_numbers(state: &State, repo: &str) -> BTreeSet<u64> {
     state
         .tasks
         .values()
+        .filter(|task| task.repo == repo)
         .filter_map(|task| {
             let plan = task.plan.as_ref()?;
             let outcome = plan.outcome.as_ref()?;
@@ -3745,15 +3810,26 @@ fn cancel_issue_tasks_locked(
     issue_number: u64,
     now: u64,
     audit_kind: &str,
+    include_plan: bool,
 ) -> Vec<String> {
     let mut targets: Vec<(String, Option<String>)> = state
         .tasks
         .values()
         .filter(|task| {
-            task.task_kind == TaskKind::Build
-                && task.repo == repo
+            task.repo == repo
                 && matches!(task.state, TaskState::Queued | TaskState::Running)
-                && task.build.as_ref().and_then(|build| build.issue_number) == Some(issue_number)
+                && match task.task_kind {
+                    TaskKind::Build => {
+                        task.build.as_ref().and_then(|build| build.issue_number)
+                            == Some(issue_number)
+                    }
+                    TaskKind::Plan => {
+                        include_plan
+                            && task.plan.as_ref().and_then(|plan| plan.issue_number)
+                                == Some(issue_number)
+                    }
+                    TaskKind::Review => false,
+                }
         })
         .map(|task| {
             (
@@ -7226,6 +7302,23 @@ mod tests {
             .unwrap()
             .expect("plan task");
         assert_eq!(plan_task.task_kind, "plan");
+    }
+
+    #[test]
+    fn cancel_issue_tasks_cancels_pending_plan_task() {
+        let (forge, _clock, plane) = setup_build_with_policy(plan_policy());
+        forge.put_issue(
+            "Zli-UoA/zoo2",
+            approved_issue(77, "Plan me", "body", &["task:code"]),
+        );
+        plane.poll_issues("Zli-UoA/zoo2").unwrap();
+        assert_eq!(plane.plan_records(Some("Zli-UoA/zoo2"))[0].status, "queued");
+
+        let cancelled = plane.cancel_issue_tasks("Zli-UoA/zoo2", 77).unwrap();
+        assert_eq!(cancelled.len(), 1);
+        let records = plane.plan_records(Some("Zli-UoA/zoo2"));
+        assert_eq!(records[0].status, "cancelled");
+        assert!(plane.next_task("builder-token-123").unwrap().is_none());
     }
 
     #[test]
