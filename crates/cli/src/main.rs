@@ -289,7 +289,21 @@ fn print_status(status: &WorkerStatus, json: bool) -> Result<(), WorkerError> {
         "daily_tasks: {} / {}",
         status.daily_tasks, status.max_tasks_per_day
     );
+    println!("daily_reset_at: {}", status.daily_reset_at);
+    println!("daily_limit_reached: {}", status.daily_limit_reached);
+    println!(
+        "concurrent_limit_reached: {}",
+        status.concurrent_limit_reached
+    );
+    if let Some(reason) = &status.wait_blocked_reason {
+        println!("wait_blocked_reason: {reason}");
+    }
+    println!("active_task_ids: {}", status.active_task_ids.join(","));
     println!("queued_tasks: {}", status.queued_tasks);
+    println!(
+        "queued_tasks_waiting_for_limit: {}",
+        status.queued_tasks_waiting_for_limit
+    );
     Ok(())
 }
 

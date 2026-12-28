@@ -33,7 +33,7 @@ pub const PLAN_APPROVED_LABEL: &str = "plan: approved";
 /// build タスクの既定 base ブランチ。
 pub const DEFAULT_BUILD_BASE_BRANCH: &str = "main";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerLimits {
     pub max_concurrent: u32,
     pub max_tasks_per_day: u32,
@@ -46,6 +46,48 @@ impl Default for WorkerLimits {
             max_tasks_per_day: 5,
         }
     }
+}
+
+/// 運用者 API からワーカーの上限・日次カウント・停止状態を更新するための入力。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerUpdate {
+    #[serde(default)]
+    pub max_concurrent: Option<u32>,
+    #[serde(default)]
+    pub max_tasks_per_day: Option<u32>,
+    /// 当日の日次カウントを指定値に置き換える。0 で実質リセット。
+    #[serde(default, alias = "daily_count")]
+    pub daily_tasks: Option<u32>,
+    #[serde(default)]
+    pub paused: Option<bool>,
+    /// true なら当日の日次カウントを 0 にリセットする。
+    #[serde(default)]
+    pub reset_daily_tasks: bool,
+}
+
+/// キュー内のタスクと、ワーカー上限などで待機している理由。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedTaskInfo {
+    pub task_id: String,
+    pub task_kind: String,
+    pub repo: String,
+    pub pull_request: u64,
+    /// 待機理由の分類。取得可能なら None。
+    /// 例: "worker_daily_limit", "worker_concurrent_limit", "worker_limits",
+    /// "all_workers_paused", "no_eligible_worker"
+    pub waiting_reason: Option<String>,
+    /// 人間向けの待機理由の詳細。
+    pub detail: Option<String>,
+}
+
+/// 制御盤のキュー状態と上限待ちの可視化。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueStatus {
+    pub queued_tasks: usize,
+    pub running_tasks: usize,
+    /// ワーカーの日次・並列上限待ちで取得されないタスク数。
+    pub waiting_for_worker_limit: usize,
+    pub tasks: Vec<QueuedTaskInfo>,
 }
 
 #[derive(Debug, Clone)]
@@ -456,8 +498,8 @@ impl ControlPlane {
         }
     }
 
-    fn active_tasks(state: &State, worker_id: &str) -> u32 {
-        state
+    fn active_task_ids(state: &State, worker_id: &str) -> Vec<String> {
+        let mut ids: Vec<String> = state
             .tasks
             .values()
             .filter(|task| {
@@ -467,7 +509,189 @@ impl ControlPlane {
                         .as_ref()
                         .is_some_and(|lease| lease.worker_id == worker_id)
             })
-            .count() as u32
+            .map(|task| task.id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    fn active_tasks(state: &State, worker_id: &str) -> u32 {
+        Self::active_task_ids(state, worker_id).len() as u32
+    }
+
+    fn daily_reset_at(now: u64) -> u64 {
+        (now / 86_400 + 1).saturating_mul(86_400)
+    }
+
+    fn queue_status_locked(state: &mut State, now: u64) -> QueueStatus {
+        for worker in state.workers.values_mut() {
+            Self::refresh_daily(worker, now);
+        }
+        let mut active_counts: HashMap<String, usize> = HashMap::new();
+        for task in state.tasks.values() {
+            if task.state == TaskState::Running {
+                if let Some(lease) = &task.lease {
+                    *active_counts.entry(lease.worker_id.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+        #[derive(Clone)]
+        struct WorkerView {
+            worker_id: String,
+            paused: bool,
+            daily_count: u32,
+            max_tasks_per_day: u32,
+            active_tasks: usize,
+            max_concurrent: u32,
+            daily_limit_reached: bool,
+            concurrent_limit_reached: bool,
+        }
+        let mut views: Vec<WorkerView> = state
+            .workers
+            .iter()
+            .map(|(worker_id, worker)| {
+                let active_tasks = active_counts.get(worker_id).copied().unwrap_or(0);
+                let daily_limit_reached = worker.limits.max_tasks_per_day == 0
+                    || worker.daily_count >= worker.limits.max_tasks_per_day;
+                let concurrent_limit_reached = worker.limits.max_concurrent == 0
+                    || active_tasks as u32 >= worker.limits.max_concurrent;
+                WorkerView {
+                    worker_id: worker_id.clone(),
+                    paused: worker.paused,
+                    daily_count: worker.daily_count,
+                    max_tasks_per_day: worker.limits.max_tasks_per_day,
+                    active_tasks,
+                    max_concurrent: worker.limits.max_concurrent,
+                    daily_limit_reached,
+                    concurrent_limit_reached,
+                }
+            })
+            .collect();
+        views.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
+
+        let mut queued: Vec<&TaskRecord> = state
+            .tasks
+            .values()
+            .filter(|task| task.state == TaskState::Queued)
+            .collect();
+        queued.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut tasks = Vec::with_capacity(queued.len());
+        let mut waiting_for_worker_limit = 0;
+        for task in queued {
+            let eligible: Vec<&WorkerView> = views
+                .iter()
+                .filter(|view| task.excluded_worker_id.as_deref() != Some(view.worker_id.as_str()))
+                .collect();
+            let active_eligible: Vec<&WorkerView> = eligible
+                .iter()
+                .copied()
+                .filter(|view| !view.paused)
+                .collect();
+            let (waiting_reason, detail) = if eligible.is_empty() {
+                (
+                    Some("no_eligible_worker".to_string()),
+                    Some("no worker is eligible for this task".to_string()),
+                )
+            } else if active_eligible.is_empty() {
+                let names = eligible
+                    .iter()
+                    .map(|view| view.worker_id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                (
+                    Some("all_workers_paused".to_string()),
+                    Some(format!("all eligible workers are paused: {names}")),
+                )
+            } else if active_eligible
+                .iter()
+                .any(|view| !view.daily_limit_reached && !view.concurrent_limit_reached)
+            {
+                (None, None)
+            } else if active_eligible.iter().all(|view| view.daily_limit_reached) {
+                let detail = active_eligible
+                    .iter()
+                    .map(|view| {
+                        format!(
+                            "{} ({}/{})",
+                            view.worker_id, view.daily_count, view.max_tasks_per_day
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                (
+                    Some("worker_daily_limit".to_string()),
+                    Some(format!(
+                        "all eligible workers reached daily limit: {detail}"
+                    )),
+                )
+            } else if active_eligible
+                .iter()
+                .all(|view| view.concurrent_limit_reached)
+            {
+                let detail = active_eligible
+                    .iter()
+                    .map(|view| {
+                        format!(
+                            "{} ({}/{} active)",
+                            view.worker_id, view.active_tasks, view.max_concurrent
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                (
+                    Some("worker_concurrent_limit".to_string()),
+                    Some(format!(
+                        "all eligible workers reached concurrent limit: {detail}"
+                    )),
+                )
+            } else {
+                let detail = active_eligible
+                    .iter()
+                    .map(|view| {
+                        format!(
+                            "{} (daily {}/{}, active {}/{})",
+                            view.worker_id,
+                            view.daily_count,
+                            view.max_tasks_per_day,
+                            view.active_tasks,
+                            view.max_concurrent
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                (
+                    Some("worker_limits".to_string()),
+                    Some(format!(
+                        "all eligible workers reached worker limits: {detail}"
+                    )),
+                )
+            };
+            if waiting_reason
+                .as_deref()
+                .is_some_and(|reason| reason.starts_with("worker_"))
+            {
+                waiting_for_worker_limit += 1;
+            }
+            tasks.push(QueuedTaskInfo {
+                task_id: task.id.clone(),
+                task_kind: task.task_kind.as_str().to_string(),
+                repo: task.repo.clone(),
+                pull_request: task.pull_request,
+                waiting_reason,
+                detail,
+            });
+        }
+        let running_tasks = state
+            .tasks
+            .values()
+            .filter(|task| task.state == TaskState::Running)
+            .count();
+        QueueStatus {
+            queued_tasks: tasks.len(),
+            running_tasks,
+            waiting_for_worker_limit,
+            tasks,
+        }
     }
 
     fn expire_leases_locked(state: &mut State, now: u64) {
@@ -562,21 +786,38 @@ impl ControlPlane {
         now: u64,
     ) -> Result<WorkerStatus, ControlPlaneError> {
         Self::expire_leases_locked(state, now);
-        let worker = state
-            .workers
-            .get_mut(worker_id)
-            .ok_or(ControlPlaneError::Unauthorized)?;
-        Self::refresh_daily(worker, now);
-        let limits = worker.limits.clone();
-        let paused = worker.paused;
-        let name = worker.name.clone();
-        let daily_count = worker.daily_count;
-        let active_tasks = Self::active_tasks(state, worker_id);
-        let queued_tasks = state
-            .tasks
-            .values()
-            .filter(|task| task.state == TaskState::Queued)
-            .count();
+        let (name, paused, limits, daily_count) = {
+            let worker = state
+                .workers
+                .get_mut(worker_id)
+                .ok_or(ControlPlaneError::Unauthorized)?;
+            Self::refresh_daily(worker, now);
+            (
+                worker.name.clone(),
+                worker.paused,
+                worker.limits.clone(),
+                worker.daily_count,
+            )
+        };
+        let active_task_ids = Self::active_task_ids(state, worker_id);
+        let active_tasks = active_task_ids.len() as u32;
+        let daily_limit_reached =
+            limits.max_tasks_per_day == 0 || daily_count >= limits.max_tasks_per_day;
+        let concurrent_limit_reached =
+            limits.max_concurrent == 0 || active_tasks >= limits.max_concurrent;
+        let limit_blocked = daily_limit_reached || concurrent_limit_reached;
+        let wait_blocked_reason = if paused {
+            Some("paused".to_string())
+        } else if daily_limit_reached && concurrent_limit_reached {
+            Some("daily_and_concurrent_limit".to_string())
+        } else if daily_limit_reached {
+            Some("daily_limit".to_string())
+        } else if concurrent_limit_reached {
+            Some("concurrent_limit".to_string())
+        } else {
+            None
+        };
+        let queue = Self::queue_status_locked(state, now);
         Ok(WorkerStatus {
             worker_id: worker_id.to_string(),
             name,
@@ -585,7 +826,14 @@ impl ControlPlane {
             daily_tasks: daily_count,
             max_concurrent: limits.max_concurrent,
             max_tasks_per_day: limits.max_tasks_per_day,
-            queued_tasks,
+            queued_tasks: queue.queued_tasks,
+            active_task_ids,
+            daily_reset_at: Self::daily_reset_at(now),
+            daily_limit_reached,
+            concurrent_limit_reached,
+            limit_blocked,
+            wait_blocked_reason,
+            queued_tasks_waiting_for_limit: queue.waiting_for_worker_limit,
         })
     }
 
@@ -594,6 +842,113 @@ impl ControlPlane {
         let worker_id = Self::auth_locked(&state, token)?;
         let now = self.now();
         let status = Self::status_locked(&mut state, &worker_id, now)?;
+        self.persist_state(&state)?;
+        Ok(status)
+    }
+
+    /// 登録済みワーカーの状態を一覧で返す（運用者 API 向け）。
+    pub fn list_workers(&self) -> Result<Vec<WorkerStatus>, ControlPlaneError> {
+        let mut state = self.state.lock().unwrap();
+        let now = self.now();
+        Self::expire_leases_locked(&mut state, now);
+        let mut ids: Vec<String> = state.workers.keys().cloned().collect();
+        ids.sort_by_key(|id| {
+            (
+                id.strip_prefix("worker-")
+                    .and_then(|suffix| suffix.parse::<u64>().ok())
+                    .unwrap_or(u64::MAX),
+                id.clone(),
+            )
+        });
+        let mut statuses = Vec::with_capacity(ids.len());
+        for worker_id in ids {
+            statuses.push(Self::status_locked(&mut state, &worker_id, now)?);
+        }
+        self.persist_state(&state)?;
+        Ok(statuses)
+    }
+
+    /// 指定ワーカーの状態を返す（運用者 API 向け）。
+    pub fn worker_status_by_id(&self, worker_id: &str) -> Result<WorkerStatus, ControlPlaneError> {
+        let mut state = self.state.lock().unwrap();
+        if !state.workers.contains_key(worker_id) {
+            return Err(ControlPlaneError::NotFound);
+        }
+        let now = self.now();
+        let status = Self::status_locked(&mut state, worker_id, now)?;
+        self.persist_state(&state)?;
+        Ok(status)
+    }
+
+    /// ワーカーの上限・日次カウント・停止状態を更新する（運用者 API 向け）。
+    pub fn update_worker(
+        &self,
+        worker_id: &str,
+        update: WorkerUpdate,
+    ) -> Result<WorkerStatus, ControlPlaneError> {
+        if update.reset_daily_tasks && update.daily_tasks.is_some() {
+            return Err(ControlPlaneError::InvalidRequest(
+                "daily_tasks and reset_daily_tasks cannot be used together".to_string(),
+            ));
+        }
+        let mut state = self.state.lock().unwrap();
+        let now = self.now();
+        Self::expire_leases_locked(&mut state, now);
+        if !state.workers.contains_key(worker_id) {
+            return Err(ControlPlaneError::NotFound);
+        }
+        let mut audit_kinds: Vec<&'static str> = Vec::new();
+        {
+            let worker = state
+                .workers
+                .get_mut(worker_id)
+                .ok_or(ControlPlaneError::NotFound)?;
+            Self::refresh_daily(worker, now);
+            let old_limits = worker.limits.clone();
+            if let Some(max_concurrent) = update.max_concurrent {
+                worker.limits.max_concurrent = max_concurrent;
+            }
+            if let Some(max_tasks_per_day) = update.max_tasks_per_day {
+                worker.limits.max_tasks_per_day = max_tasks_per_day;
+            }
+            if worker.limits != old_limits {
+                audit_kinds.push("worker_limits_updated");
+            }
+            if update.reset_daily_tasks {
+                worker.daily_count = 0;
+                audit_kinds.push("worker_daily_count_reset");
+            } else if let Some(daily_tasks) = update.daily_tasks {
+                if worker.daily_count != daily_tasks {
+                    worker.daily_count = daily_tasks;
+                    audit_kinds.push("worker_daily_count_adjusted");
+                }
+            }
+            if let Some(paused) = update.paused {
+                if worker.paused != paused {
+                    worker.paused = paused;
+                    audit_kinds.push(if paused { "paused" } else { "resumed" });
+                }
+            }
+        }
+        for kind in audit_kinds {
+            state.audit.push(AuditEvent {
+                at: now,
+                kind: kind.to_string(),
+                worker_id: Some(worker_id.to_string()),
+                task_id: None,
+            });
+        }
+        let status = Self::status_locked(&mut state, worker_id, now)?;
+        self.persist_state(&state)?;
+        Ok(status)
+    }
+
+    /// キュー内のタスクと、ワーカー上限待ちの可視化を返す。
+    pub fn queue_status(&self) -> Result<QueueStatus, ControlPlaneError> {
+        let mut state = self.state.lock().unwrap();
+        let now = self.now();
+        Self::expire_leases_locked(&mut state, now);
+        let status = Self::queue_status_locked(&mut state, now);
         self.persist_state(&state)?;
         Ok(status)
     }
@@ -1903,6 +2258,46 @@ impl ControlPlane {
                     )
                 })
         };
+        if review_evidence.is_none() {
+            let queued_review = {
+                let mut state = self.state.lock().unwrap();
+                let now = self.now();
+                Self::expire_leases_locked(&mut state, now);
+                let queue = Self::queue_status_locked(&mut state, now);
+                let task_id = state
+                    .tasks
+                    .values()
+                    .filter(|task| {
+                        task.task_kind == TaskKind::Review
+                            && task.repo == repo
+                            && task.pull_request == pull_request
+                            && task.head_sha == snapshot.head_sha
+                            && task.state == TaskState::Queued
+                    })
+                    .map(|task| task.id.clone())
+                    .max();
+                task_id.and_then(|task_id| {
+                    queue.tasks.into_iter().find(|info| info.task_id == task_id)
+                })
+            };
+            if let Some(info) = queued_review {
+                let reason = match (&info.waiting_reason, &info.detail) {
+                    (Some(kind), Some(detail)) => {
+                        format!("review task {} is queued ({kind}: {detail})", info.task_id)
+                    }
+                    (Some(kind), None) => {
+                        format!("review task {} is queued ({kind})", info.task_id)
+                    }
+                    (None, _) => {
+                        format!(
+                            "review task {} is queued waiting to be claimed",
+                            info.task_id
+                        )
+                    }
+                };
+                reasons.push(reason);
+            }
+        }
         if let Some(config) = &config {
             let evidence = review_evidence
                 .as_ref()
@@ -3147,6 +3542,163 @@ mod tests {
         assert!(plane.next_task("bob-token-123").unwrap().is_none());
         let resumed = plane.resume("bob-token-123").unwrap();
         assert!(!resumed.paused);
+    }
+
+    #[test]
+    fn worker_list_update_and_limit_queue_visibility() {
+        let (forge, clock, plane) = setup();
+        plane
+            .register_worker(
+                "bob",
+                "bob-token-123",
+                WorkerLimits {
+                    max_concurrent: 1,
+                    max_tasks_per_day: 2,
+                },
+            )
+            .unwrap();
+        plane.pause("alice-token-123").unwrap();
+        forge.put_review(review(43));
+        let task1 = plane.enqueue_review("Zli-UoA/zoo2", 42).unwrap();
+        let task2 = plane.enqueue_review("Zli-UoA/zoo2", 43).unwrap();
+
+        let workers = plane.list_workers().unwrap();
+        assert_eq!(workers.len(), 2);
+        let bob = workers.iter().find(|worker| worker.name == "bob").unwrap();
+        assert_eq!(bob.worker_id, "worker-2");
+        assert_eq!(bob.max_concurrent, 1);
+        assert_eq!(bob.max_tasks_per_day, 2);
+        assert_eq!(bob.daily_tasks, 0);
+        assert!(!bob.paused);
+        assert!(bob.active_task_ids.is_empty());
+        assert_eq!(bob.daily_reset_at, 86_400);
+        assert!(!bob.limit_blocked);
+
+        let envelope = plane.next_task("bob-token-123").unwrap().unwrap();
+        assert_eq!(envelope.task_id, task1);
+        let status = plane.worker_status("bob-token-123").unwrap();
+        assert_eq!(status.active_task_ids, vec![task1.clone()]);
+        assert_eq!(status.daily_tasks, 1);
+        assert!(status.concurrent_limit_reached);
+        assert!(!status.daily_limit_reached);
+        assert!(status.limit_blocked);
+        assert_eq!(
+            status.wait_blocked_reason.as_deref(),
+            Some("concurrent_limit")
+        );
+        assert_eq!(status.queued_tasks_waiting_for_limit, 1);
+
+        let queue = plane.queue_status().unwrap();
+        assert_eq!(queue.queued_tasks, 1);
+        assert_eq!(queue.running_tasks, 1);
+        assert_eq!(queue.waiting_for_worker_limit, 1);
+        assert_eq!(queue.tasks[0].task_id, task2);
+        assert_eq!(
+            queue.tasks[0].waiting_reason.as_deref(),
+            Some("worker_concurrent_limit")
+        );
+
+        plane
+            .submit_result(
+                "bob-token-123",
+                submit_request(&task1, envelope.fencing_token, pass_result()),
+            )
+            .unwrap();
+        let status = plane.worker_status("bob-token-123").unwrap();
+        assert_eq!(status.daily_tasks, 1);
+        assert!(!status.limit_blocked);
+        // 日次上限を 1 に下げると、リセットを待たず上限待ちになる
+        let lowered = plane
+            .update_worker(
+                "worker-2",
+                WorkerUpdate {
+                    max_tasks_per_day: Some(1),
+                    ..WorkerUpdate::default()
+                },
+            )
+            .unwrap();
+        assert!(lowered.daily_limit_reached);
+        assert_eq!(lowered.wait_blocked_reason.as_deref(), Some("daily_limit"));
+        let queue = plane.queue_status().unwrap();
+        assert_eq!(
+            queue.tasks[0].waiting_reason.as_deref(),
+            Some("worker_daily_limit")
+        );
+        assert!(queue.tasks[0]
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("daily limit"));
+
+        // 上限を上げるとリセットを待たずに次のタスクを取得できる
+        let updated = plane
+            .update_worker(
+                "worker-2",
+                WorkerUpdate {
+                    max_tasks_per_day: Some(2),
+                    ..WorkerUpdate::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.max_tasks_per_day, 2);
+        assert!(!updated.daily_limit_reached);
+        let envelope2 = plane.next_task("bob-token-123").unwrap().unwrap();
+        assert_eq!(envelope2.task_id, task2);
+        assert_eq!(plane.queue_status().unwrap().queued_tasks, 0);
+
+        // 日次カウントのリセットと調整
+        let reset = plane
+            .update_worker(
+                "worker-2",
+                WorkerUpdate {
+                    reset_daily_tasks: true,
+                    ..WorkerUpdate::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(reset.daily_tasks, 0);
+        let adjusted = plane
+            .update_worker(
+                "worker-2",
+                WorkerUpdate {
+                    daily_tasks: Some(5),
+                    max_tasks_per_day: Some(10),
+                    ..WorkerUpdate::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(adjusted.daily_tasks, 5);
+        assert_eq!(adjusted.max_tasks_per_day, 10);
+        assert_eq!(adjusted.daily_reset_at, 86_400);
+        let paused = plane
+            .update_worker(
+                "worker-2",
+                WorkerUpdate {
+                    paused: Some(true),
+                    ..WorkerUpdate::default()
+                },
+            )
+            .unwrap();
+        assert!(paused.paused);
+        assert_eq!(paused.wait_blocked_reason.as_deref(), Some("paused"));
+        assert!(matches!(
+            plane.update_worker("worker-999", WorkerUpdate::default()),
+            Err(ControlPlaneError::NotFound)
+        ));
+
+        // UTC 日付境界で日次カウントがリセットされる
+        clock.advance(86_400);
+        let after_reset = plane.worker_status_by_id("worker-2").unwrap();
+        assert_eq!(after_reset.daily_tasks, 0);
+        assert_eq!(after_reset.daily_reset_at, 172_800);
+        let events = plane.audit_events();
+        for kind in [
+            "worker_limits_updated",
+            "worker_daily_count_reset",
+            "worker_daily_count_adjusted",
+        ] {
+            assert!(events.iter().any(|event| event.kind == kind), "{kind}");
+        }
     }
 
     #[test]
@@ -5093,6 +5645,41 @@ mod tests {
             1
         );
         assert!(forge.updated_pull_requests().is_empty());
+    }
+
+    #[test]
+    fn auto_merge_reports_queued_review_waiting_for_worker_daily_limit() {
+        let (forge, _clock, plane) = setup_build_with_policy(build_policy_with_fix(2));
+        let (_build_task_id, head_sha, _review_task_id) = create_initial_build_pr(&plane);
+        plane
+            .update_worker(
+                "worker-2",
+                WorkerUpdate {
+                    daily_tasks: Some(5),
+                    ..WorkerUpdate::default()
+                },
+            )
+            .unwrap();
+        forge.replace_review(build_pr_snapshot(&head_sha, true));
+        let report = plane.auto_merge_pull_request("Zli-UoA/zoo2", 100).unwrap();
+        assert!(!report.merged);
+        assert!(report
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("independent review is not recorded")));
+        assert!(
+            report
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("worker_daily_limit")
+                    && reason.contains("daily limit")),
+            "{:?}",
+            report.reasons
+        );
+        assert!(report
+            .reasons
+            .iter()
+            .all(|reason| !reason.contains("fix task queued")));
     }
 
     #[test]
