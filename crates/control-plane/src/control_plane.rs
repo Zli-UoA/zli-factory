@@ -2003,9 +2003,56 @@ impl ControlPlane {
         };
         let mut reports = Vec::new();
         for pull_request in pull_requests {
-            reports.push(self.auto_merge_pull_request(repo, pull_request)?);
+            match self.auto_merge_pull_request(repo, pull_request) {
+                Ok(report) => reports.push(report),
+                Err(err) => {
+                    let reason = format!("auto-merge failed: {err}");
+                    self.record_auto_merge_failure(repo, pull_request, &reason)?;
+                    reports.push(AutoMergeReport {
+                        repo: repo.to_string(),
+                        pull_request,
+                        eligible: false,
+                        merged: false,
+                        reasons: vec![reason],
+                        merge_sha: None,
+                    });
+                }
+            }
         }
         Ok(reports)
+    }
+
+    fn record_auto_merge_failure(
+        &self,
+        repo: &str,
+        pull_request: u64,
+        reason: &str,
+    ) -> Result<(), ControlPlaneError> {
+        let mut state = self.state.lock().unwrap();
+        let latest_task_id = latest_build_task_for_pull_request(&state, repo, pull_request)
+            .map(|task| task.id.clone());
+        if let Some(task_id) = latest_task_id {
+            let mut worker_id = None;
+            if let Some(outcome) = state
+                .tasks
+                .get_mut(&task_id)
+                .and_then(|task| task.build.as_mut())
+                .and_then(|build| build.outcome.as_mut())
+            {
+                worker_id = Some(outcome.worker_id.clone());
+                outcome.status = "escalated".to_string();
+                outcome.reasons = vec![reason.to_string()];
+            }
+            let now = self.now();
+            state.audit.push(AuditEvent {
+                at: now,
+                kind: "auto_merge_failed".to_string(),
+                worker_id,
+                task_id: Some(task_id),
+            });
+            self.persist_state(&state)?;
+        }
+        Ok(())
     }
 
     /// LLM を使わない決定的なスイープを 1 回実行する。
@@ -2762,14 +2809,17 @@ mod tests {
         (forge, clock, plane)
     }
 
-    fn create_initial_build_pr(plane: &ControlPlane) -> (String, String, String) {
+    fn create_build_pr(
+        plane: &ControlPlane,
+        issue_number: Option<u64>,
+    ) -> (String, String, String) {
         let task_id = plane
             .enqueue_build(
                 "Zli-UoA/zoo2",
                 "main",
                 "Change value",
                 "Make it 2",
-                Some(7),
+                issue_number,
                 Some("code"),
             )
             .unwrap();
@@ -2791,6 +2841,10 @@ mod tests {
         let head_sha = response.head_sha.unwrap();
         let review_task_id = response.review_task_id.unwrap();
         (task_id, head_sha, review_task_id)
+    }
+
+    fn create_initial_build_pr(plane: &ControlPlane) -> (String, String, String) {
+        create_build_pr(plane, Some(7))
     }
 
     fn task_file_text(task: &TaskEnvelope, path: &str) -> String {
@@ -4455,6 +4509,64 @@ mod tests {
         let reports = plane.run_auto_merge("Zli-UoA/zoo2").unwrap();
         assert!(reports.is_empty(), "{reports:?}");
         assert_eq!(forge.merged_pull_requests().len(), 1);
+    }
+
+    #[test]
+    fn run_auto_merge_continues_after_one_pr_merge_failure() {
+        let (forge, _clock, plane) = setup_build();
+        let (_task1, head1, _review1) = create_build_pr(&plane, Some(7));
+        let (_task2, head2, _review2) = create_build_pr(&plane, Some(8));
+
+        for _ in 0..2 {
+            let review = plane
+                .next_task("reviewer-token-123")
+                .unwrap()
+                .expect("review task");
+            assert_eq!(review.task_kind, "review");
+            plane
+                .submit_result(
+                    "reviewer-token-123",
+                    submit_request(&review.task_id, review.fencing_token, pass_result()),
+                )
+                .unwrap();
+        }
+        let mut snapshot1 = build_pr_snapshot(&head1, true);
+        snapshot1.pull_request = 100;
+        forge.replace_review(snapshot1);
+        let mut snapshot2 = build_pr_snapshot(&head2, true);
+        snapshot2.pull_request = 101;
+        forge.replace_review(snapshot2);
+
+        forge.set_fail_merge_pull_request(Some(100));
+        let reports = plane.run_auto_merge("Zli-UoA/zoo2").unwrap();
+        assert_eq!(reports.len(), 2, "{reports:?}");
+        assert_eq!(reports[0].pull_request, 100);
+        assert!(!reports[0].eligible);
+        assert!(!reports[0].merged);
+        assert!(reports[0]
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("auto-merge failed")));
+        assert_eq!(reports[1].pull_request, 101);
+        assert!(reports[1].eligible, "{:?}", reports[1].reasons);
+        assert!(reports[1].merged);
+
+        assert_eq!(forge.merged_pull_requests().len(), 1);
+        assert_eq!(forge.merged_pull_requests()[0].pull_request, 101);
+        let records = plane.build_records(Some("Zli-UoA/zoo2"));
+        let failed = records
+            .iter()
+            .find(|record| record.pull_request == Some(100))
+            .unwrap();
+        assert_eq!(failed.status, "escalated");
+        assert!(failed
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("auto-merge failed")));
+        assert!(plane
+            .audit_events()
+            .iter()
+            .any(|event| event.kind == "auto_merge_failed"));
     }
 
     #[test]

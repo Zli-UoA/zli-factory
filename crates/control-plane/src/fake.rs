@@ -85,6 +85,7 @@ struct FakeState {
     fail_create_pr: bool,
     fail_update_pr: bool,
     fail_merge: bool,
+    fail_merge_pull_request: Option<u64>,
     created_pull_requests: Vec<FakeCreatedPullRequest>,
     updated_pull_requests: Vec<FakeUpdatedPullRequest>,
     merged_pull_requests: Vec<FakeMergedPullRequest>,
@@ -225,6 +226,10 @@ impl FakeForge {
 
     pub fn set_fail_merge(&self, fail: bool) {
         self.state.lock().unwrap().fail_merge = fail;
+    }
+
+    pub fn set_fail_merge_pull_request(&self, pull_request: Option<u64>) {
+        self.state.lock().unwrap().fail_merge_pull_request = pull_request;
     }
 
     pub fn created_pull_requests(&self) -> Vec<FakeCreatedPullRequest> {
@@ -700,7 +705,7 @@ impl Forge for FakeForge {
         head_sha: &str,
     ) -> Result<MergeOutcome, ForgeError> {
         let mut state = self.state.lock().unwrap();
-        if state.fail_merge {
+        if state.fail_merge || state.fail_merge_pull_request == Some(pull_request) {
             return Err(ForgeError("fake merge failure".to_string()));
         }
         state.merged_pull_requests.push(FakeMergedPullRequest {
