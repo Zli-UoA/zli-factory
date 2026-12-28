@@ -25,6 +25,7 @@ pub(crate) fn validate_candidate(
     task_type: &str,
     result: &BuildResult,
     files: &[CandidateFile],
+    secrets: &[String],
 ) -> Vec<String> {
     let mut reasons = Vec::new();
     if result.summary.trim().is_empty() {
@@ -114,12 +115,12 @@ pub(crate) fn validate_candidate(
                                 .filter(|line| !existing.contains(line))
                                 .collect::<Vec<_>>()
                                 .join("\n");
-                            scan_text(&added, &[])
+                            scan_text(&added, secrets)
                         }
-                        None => scan_text(text, &[]),
+                        None => scan_text(text, secrets),
                     }
                 } else {
-                    scan_text(text, &[])
+                    scan_text(text, secrets)
                 };
                 if !hits.is_empty() {
                     reasons.push(format!(
@@ -353,6 +354,7 @@ mod tests {
                 "crates/control-plane/src/lib.rs",
                 "pub fn ok() {}\n",
             )],
+            &[],
         );
         assert!(ok.is_empty(), "{ok:?}");
 
@@ -361,6 +363,7 @@ mod tests {
             "code",
             &result(),
             &[candidate("AGENTS.md", "changed\n")],
+            &[],
         );
         assert!(protected
             .iter()
@@ -378,6 +381,7 @@ mod tests {
                 candidate("crates/bar.rs", "x"),
                 candidate("crates/baz.rs", "y"),
             ],
+            &[],
         );
         assert!(outside
             .iter()
@@ -392,6 +396,7 @@ mod tests {
                 "crates/foo.rs",
                 &format!("token {secret_value}\n"),
             )],
+            &[],
         );
         assert!(secret
             .iter()
@@ -406,7 +411,7 @@ mod tests {
             &format!("{fixture_line}pub fn ok() {{}}\n"),
         );
         existing.base_content = Some(fixture_line.clone().into_bytes());
-        assert!(validate_candidate(&config(), "code", &result(), &[existing]).is_empty());
+        assert!(validate_candidate(&config(), "code", &result(), &[existing], &[]).is_empty());
 
         let mut introduced = candidate(
             "crates/foo.rs",
@@ -414,7 +419,7 @@ mod tests {
         );
         introduced.base_content = Some(b"pub fn ok() {}\n".to_vec());
         assert!(
-            validate_candidate(&config(), "code", &result(), &[introduced])
+            validate_candidate(&config(), "code", &result(), &[introduced], &[])
                 .iter()
                 .any(|reason| reason.contains("secret detected"))
         );
@@ -424,10 +429,27 @@ mod tests {
             "refactor",
             &result(),
             &[candidate("crates/foo.rs", "x\n")],
+            &[],
         );
         assert!(task_type
             .iter()
             .any(|reason| reason.contains("not allowed")));
+
+        let worker_token = "poc-worker-token-value";
+        let known = validate_candidate(
+            &config(),
+            "code",
+            &result(),
+            &[candidate(
+                "crates/foo.rs",
+                &format!("const TOKEN: &str = \"{worker_token}\";\n"),
+            )],
+            &[worker_token.to_string()],
+        );
+        assert!(known
+            .iter()
+            .any(|reason| reason.contains("secret detected")));
+        assert!(!known.join(";").contains(worker_token));
     }
 
     #[test]

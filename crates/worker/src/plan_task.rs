@@ -222,14 +222,20 @@ fn is_safe_relative_path(path: &str) -> bool {
 
 /// plan タスクの `result.json` を検証する。Secret の値はエラーに含めない。
 pub fn validate_plan_result(bytes: &[u8]) -> Result<PlanResult> {
+    validate_plan_result_with_secrets(bytes, &[])
+}
+
+/// 既知の Secret（制御盤の auth トークンなど）も含めて plan 結果を検証する。
+pub fn validate_plan_result_with_secrets(bytes: &[u8], secrets: &[String]) -> Result<PlanResult> {
     if bytes.len() > zli_factory_core::MAX_RESULT_BYTES {
         return Err(WorkerError::input("plan result is too large"));
     }
     let text = std::str::from_utf8(bytes)
         .map_err(|_| WorkerError::input("plan result is not valid UTF-8"))?;
 
-    let mut secret_hits: BTreeSet<String> =
-        zli_factory_core::scan_text(text, &[]).into_iter().collect();
+    let mut secret_hits: BTreeSet<String> = zli_factory_core::scan_text(text, secrets)
+        .into_iter()
+        .collect();
 
     let value: serde_json::Value = serde_json::from_str(text)
         .map_err(|_| WorkerError::input("plan result is not valid JSON"))?;
@@ -245,7 +251,7 @@ pub fn validate_plan_result(bytes: &[u8]) -> Result<PlanResult> {
     let Some(summary) = summary_value.as_str() else {
         return Err(WorkerError::input("summary must be a string"));
     };
-    secret_hits.extend(zli_factory_core::scan_text(summary, &[]));
+    secret_hits.extend(zli_factory_core::scan_text(summary, secrets));
     if summary.trim().is_empty() {
         return Err(WorkerError::input("summary must not be empty"));
     }
@@ -279,7 +285,7 @@ pub fn validate_plan_result(bytes: &[u8]) -> Result<PlanResult> {
         let Some(path) = value.as_str() else {
             return Err(WorkerError::input("paths must contain only strings"));
         };
-        secret_hits.extend(zli_factory_core::scan_text(path, &[]));
+        secret_hits.extend(zli_factory_core::scan_text(path, secrets));
         if !is_safe_relative_path(path) || path.chars().count() > MAX_PLAN_PATH_CHARS {
             return Err(WorkerError::input("paths contains an unsafe path"));
         }
@@ -447,5 +453,27 @@ mod tests {
                 "should reject {bad}"
             );
         }
+    }
+
+    #[test]
+    fn rejects_known_token_in_plan_result_without_echoing_value() {
+        let token = "poc-worker-token-value";
+        let raw = serde_json::json!({
+            "summary": format!("leaked {token}"),
+            "paths": ["src/app.js"]
+        })
+        .to_string();
+        let err =
+            validate_plan_result_with_secrets(raw.as_bytes(), &[token.to_string()]).unwrap_err();
+        assert_eq!(err.kind(), crate::error::ErrorKind::Input);
+        assert!(err.to_string().contains("secret detected"));
+        assert!(err.to_string().contains("known-auth-secret"));
+        assert!(!err.to_string().contains(token));
+
+        let escaped = r#"{"summary":"ok","paths":["src/\u0070oc-worker-token-value"]}"#;
+        let err = validate_plan_result_with_secrets(escaped.as_bytes(), &[token.to_string()])
+            .unwrap_err();
+        assert_eq!(err.kind(), crate::error::ErrorKind::Input);
+        assert!(!err.to_string().contains(token));
     }
 }

@@ -21,10 +21,11 @@ use zli_factory_core::{
 };
 use zli_factory_worker::fs_safe::sha256_hex;
 use zli_factory_worker::{
-    build_plan_task_package, build_task_package, validate_build_result, validate_plan_result,
-    BuildSubmitRequest, BuildSubmitResponse, BuildTaskInput, BuildTaskSpec, CiState, PlanResult,
-    PlanSubmitResponse, PlanTaskInput, PlanTaskSpec, PostedSummary, SubmitRequest, SubmitResponse,
-    TaskActionResponse, TaskEnvelope, TaskFile, TaskPackageFile, TaskPackageInput, WorkerStatus,
+    build_plan_task_package, build_task_package, validate_build_result_with_secrets,
+    validate_plan_result_with_secrets, BuildSubmitRequest, BuildSubmitResponse, BuildTaskInput,
+    BuildTaskSpec, CiState, PlanResult, PlanSubmitResponse, PlanTaskInput, PlanTaskSpec,
+    PostedSummary, SubmitRequest, SubmitResponse, TaskActionResponse, TaskEnvelope, TaskFile,
+    TaskPackageFile, TaskPackageInput, WorkerStatus,
 };
 
 /// PR 作成・更新直後は GitHub API が古い head を返すことがあるため、
@@ -2305,8 +2306,11 @@ impl ControlPlane {
             .iter()
             .flat_map(|file| std::iter::once(file.path.clone()).chain(file.old_path.clone()))
             .collect();
-        let validation =
-            validate_review_result(request.result_json.as_bytes(), &changed_paths, &[]);
+        let validation = validate_review_result(
+            request.result_json.as_bytes(),
+            &changed_paths,
+            &[token.to_string()],
+        );
         if !validation.ok {
             return Err(ControlPlaneError::Validation(validation.errors.join("; ")));
         }
@@ -2494,7 +2498,8 @@ impl ControlPlane {
             )
         };
 
-        let result = validate_build_result(request.result_json.as_bytes())
+        let secrets = [token.to_string()];
+        let result = validate_build_result_with_secrets(request.result_json.as_bytes(), &secrets)
             .map_err(|err| ControlPlaneError::Validation(err.to_string()))?;
         let mut candidates = Vec::with_capacity(request.changes.len());
         for change in &request.changes {
@@ -2519,7 +2524,7 @@ impl ControlPlane {
                 content,
             });
         }
-        let reasons = validate_candidate(&config, &build.task_type, &result, &candidates);
+        let reasons = validate_candidate(&config, &build.task_type, &result, &candidates, &secrets);
         if !reasons.is_empty() {
             return Err(ControlPlaneError::Validation(reasons.join("; ")));
         }
@@ -2747,8 +2752,9 @@ impl ControlPlane {
         let issue_number = plan.issue_number.ok_or_else(|| {
             ControlPlaneError::Internal("plan task is missing issue number".to_string())
         })?;
-        let result = validate_plan_result(request.result_json.as_bytes())
-            .map_err(|err| ControlPlaneError::Validation(err.to_string()))?;
+        let result =
+            validate_plan_result_with_secrets(request.result_json.as_bytes(), &[token.to_string()])
+                .map_err(|err| ControlPlaneError::Validation(err.to_string()))?;
         let mut reasons = plan_auto_approval_reasons(&config, &plan.task_type, &result.paths);
         let auto_eligible = reasons.is_empty();
         let open_issues = self
@@ -5002,6 +5008,90 @@ mod tests {
             Err(ControlPlaneError::Unauthorized)
         ));
         assert!(forge.posts().is_empty());
+    }
+
+    #[test]
+    fn submissions_reject_worker_token_leak_without_echoing() {
+        let (forge, _clock, plane) = setup();
+        let task_id = plane.enqueue_review("Zli-UoA/zoo2", 42).unwrap();
+        let envelope = plane.next_task("alice-token-123").unwrap().unwrap();
+        let leaked = serde_json::json!({
+            "verdict": "needs_human",
+            "summary": "leaked alice-token-123",
+            "findings": []
+        })
+        .to_string();
+        let err = plane
+            .submit_result(
+                "alice-token-123",
+                submit_request(&task_id, envelope.fencing_token, leaked),
+            )
+            .unwrap_err();
+        assert!(matches!(err, ControlPlaneError::Validation(_)));
+        assert!(err.to_string().contains("known-auth-secret"));
+        assert!(!err.to_string().contains("alice-token-123"));
+        assert!(forge.posts().is_empty());
+
+        let (forge, _clock, plane) = setup_build();
+        let task_id = plane
+            .enqueue_build("Zli-UoA/zoo2", "main", "Change", "Body", None, Some("code"))
+            .unwrap();
+        let envelope = plane.next_task("builder-token-123").unwrap().unwrap();
+        let mut request = build_submit_request(
+            &task_id,
+            envelope.fencing_token,
+            vec![change(
+                "crates/app/src/lib.rs",
+                "M",
+                Some("pub fn value() -> i32 { 2 }\n"),
+            )],
+        );
+        request.result_json =
+            serde_json::json!({"summary": "leaked builder-token-123"}).to_string();
+        let err = plane
+            .submit_build_result("builder-token-123", request)
+            .unwrap_err();
+        assert!(matches!(err, ControlPlaneError::Validation(_)));
+        assert!(err.to_string().contains("known-auth-secret"));
+        assert!(!err.to_string().contains("builder-token-123"));
+        assert!(forge.created_pull_requests().is_empty());
+
+        let mut request = build_submit_request(
+            &task_id,
+            envelope.fencing_token,
+            vec![change(
+                "crates/app/src/lib.rs",
+                "M",
+                Some("// builder-token-123\npub fn value() -> i32 { 2 }\n"),
+            )],
+        );
+        request.result_json = r#"{"summary":"implemented"}"#.to_string();
+        let err = plane
+            .submit_build_result("builder-token-123", request)
+            .unwrap_err();
+        assert!(matches!(err, ControlPlaneError::Validation(_)));
+        assert!(err.to_string().contains("known-auth-secret"));
+        assert!(!err.to_string().contains("builder-token-123"));
+        assert!(forge.created_pull_requests().is_empty());
+
+        let (forge, _clock, plane) = setup_build_with_policy(plan_policy());
+        forge.put_issue(
+            "Zli-UoA/zoo2",
+            approved_issue(9, "Plan me", "body", &["task:code"]),
+        );
+        assert_eq!(plane.poll_issues("Zli-UoA/zoo2").unwrap().len(), 1);
+        let plan_task = plane.next_task("builder-token-123").unwrap().unwrap();
+        let leaked = r#"{"summary":"leaked builder-token-123","paths":["crates/app/src/lib.rs"]}"#;
+        let err = plane
+            .submit_plan_result(
+                "builder-token-123",
+                plan_result_request(&plan_task.task_id, plan_task.fencing_token, leaked),
+            )
+            .unwrap_err();
+        assert!(matches!(err, ControlPlaneError::Validation(_)));
+        assert!(err.to_string().contains("known-auth-secret"));
+        assert!(!err.to_string().contains("builder-token-123"));
+        assert!(forge.issue_comments().is_empty());
     }
 
     #[test]
