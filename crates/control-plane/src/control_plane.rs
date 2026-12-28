@@ -29,7 +29,7 @@ use zli_factory_worker::{
 };
 pub use zli_factory_worker::{
     AutoMergeMetrics, BuildMetrics, MetricsReport, PlanMetrics, QueueMetrics, ReviewMetrics,
-    WorkerMetrics,
+    StalledTaskMetrics, WorkerMetrics,
 };
 
 /// PR 作成・更新直後は GitHub API が古い head を返すことがあるため、
@@ -51,6 +51,13 @@ pub const REQUEST_IMPLEMENT_LABEL: &str = "request:implement";
 pub const DEFAULT_BUILD_BASE_BRANCH: &str = "main";
 /// 計画コメントに付けるマーカー。
 const PLAN_COMMENT_MARKER: &str = "<!-- zli-factory-plan -->";
+/// 待機中タスクが滞留とみなされるまでの待機秒数（30 分）。
+pub const QUEUED_STALL_THRESHOLD_SECS: u64 = 30 * 60;
+
+/// 実行中タスクの滞留閾値。lease タイムアウトの半分以上経過したら滞留とみなす。
+fn running_stall_threshold_secs(task_timeout_secs: u64) -> u64 {
+    (task_timeout_secs / 2).max(1)
+}
 
 fn default_request_kind() -> String {
     "implement".to_string()
@@ -112,16 +119,60 @@ pub struct QueuedTaskInfo {
     pub waiting_reason: Option<String>,
     /// 人間向けの待機理由の詳細。
     pub detail: Option<String>,
+    /// キュー投入・再投入時刻（Unix 秒）。旧状態では None。
+    #[serde(default)]
+    pub queued_at: Option<u64>,
+    /// キュー投入・再投入からの待機秒数。
+    #[serde(default)]
+    pub elapsed_secs: u64,
+    /// 待機時間が滞留閾値以上か。
+    #[serde(default)]
+    pub stalled: bool,
+    /// lease 切れでキューへ戻された回数。
+    #[serde(default)]
+    pub lease_expired_count: u32,
 }
 
-/// 制御盤のキュー状態と上限待ちの可視化。
+/// 実行中のタスクと lease の状態。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunningTaskInfo {
+    pub task_id: String,
+    pub task_kind: String,
+    pub repo: String,
+    pub pull_request: u64,
+    pub worker_id: Option<String>,
+    #[serde(default)]
+    pub started_at: Option<u64>,
+    pub lease_expires_at: Option<u64>,
+    /// 実行開始からの経過秒数。
+    #[serde(default)]
+    pub elapsed_secs: u64,
+    /// task_timeout_secs の半分以上 running のままか。
+    #[serde(default)]
+    pub stalled: bool,
+    /// lease 切れでキューへ戻された回数。
+    #[serde(default)]
+    pub lease_expired_count: u32,
+}
+
+/// 制御盤のキュー状態と上限待ち・滞留の可視化。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueStatus {
     pub queued_tasks: usize,
     pub running_tasks: usize,
     /// ワーカーの日次・並列上限待ちで取得されないタスク数。
     pub waiting_for_worker_limit: usize,
+    /// 待機中・実行中の滞留タスク数。
+    #[serde(default)]
+    pub stalled_tasks: usize,
+    #[serde(default)]
+    pub stalled_queued_tasks: usize,
+    #[serde(default)]
+    pub stalled_running_tasks: usize,
     pub tasks: Vec<QueuedTaskInfo>,
+    /// 実行中タスクの一覧（task_id 順）。
+    #[serde(default)]
+    pub running: Vec<RunningTaskInfo>,
 }
 
 #[derive(Debug, Clone)]
@@ -388,6 +439,15 @@ struct TaskRecord {
     fence_counter: u64,
     lease: Option<Lease>,
     posted: Option<PostedRecord>,
+    /// キュー投入・再投入時刻（Unix 秒）。
+    #[serde(default)]
+    queued_at: Option<u64>,
+    /// 実行開始時刻（Unix 秒）。
+    #[serde(default)]
+    started_at: Option<u64>,
+    /// lease 切れでキューへ戻された回数。
+    #[serde(default)]
+    lease_expired_count: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -543,6 +603,15 @@ struct State {
     sweep: HashMap<String, SweepRepoState>,
 }
 
+/// 周期処理・ログの重複を抑えるための実行時状態（永続化しない）。
+#[derive(Default)]
+struct RuntimeDedupe {
+    /// repo ごとの直前に観測した plan 無効理由。Some(None) は plan 有効。
+    plan_policy: HashMap<String, Option<String>>,
+    /// task_id ごとの直前に滞留と判定した状態（"queued" / "running"）。
+    stalled_tasks: HashMap<String, String>,
+}
+
 pub struct ControlPlane {
     state: Mutex<State>,
     forge: Arc<dyn Forge>,
@@ -550,6 +619,7 @@ pub struct ControlPlane {
     config: ControlPlaneConfig,
     persistence: Option<Arc<dyn Persistence>>,
     sweep_lock: Mutex<()>,
+    dedupe: Mutex<RuntimeDedupe>,
 }
 
 impl ControlPlane {
@@ -569,6 +639,7 @@ impl ControlPlane {
             config,
             persistence: None,
             sweep_lock: Mutex::new(()),
+            dedupe: Mutex::new(RuntimeDedupe::default()),
         }
     }
 
@@ -597,6 +668,7 @@ impl ControlPlane {
             config,
             persistence: Some(persistence),
             sweep_lock: Mutex::new(()),
+            dedupe: Mutex::new(RuntimeDedupe::default()),
         })
     }
 
@@ -659,7 +731,7 @@ impl ControlPlane {
         (now / 86_400 + 1).saturating_mul(86_400)
     }
 
-    fn queue_status_locked(state: &mut State, now: u64) -> QueueStatus {
+    fn queue_status_locked(state: &mut State, now: u64, task_timeout_secs: u64) -> QueueStatus {
         for worker in state.workers.values_mut() {
             Self::refresh_daily(worker, now);
         }
@@ -808,6 +880,10 @@ impl ControlPlane {
             {
                 waiting_for_worker_limit += 1;
             }
+            let elapsed_secs = task
+                .queued_at
+                .map_or(0, |queued_at| now.saturating_sub(queued_at));
+            let stalled = task.queued_at.is_some() && elapsed_secs >= QUEUED_STALL_THRESHOLD_SECS;
             tasks.push(QueuedTaskInfo {
                 task_id: task.id.clone(),
                 task_kind: task.task_kind.as_str().to_string(),
@@ -815,18 +891,116 @@ impl ControlPlane {
                 pull_request: task.pull_request,
                 waiting_reason,
                 detail,
+                queued_at: task.queued_at,
+                elapsed_secs,
+                stalled,
+                lease_expired_count: task.lease_expired_count,
             });
         }
-        let running_tasks = state
+        let mut running: Vec<RunningTaskInfo> = state
             .tasks
             .values()
             .filter(|task| task.state == TaskState::Running)
-            .count();
+            .map(|task| {
+                let elapsed_secs = task
+                    .started_at
+                    .map_or(0, |started_at| now.saturating_sub(started_at));
+                let stalled = task.started_at.is_some()
+                    && elapsed_secs >= running_stall_threshold_secs(task_timeout_secs);
+                let lease = task.lease.as_ref();
+                RunningTaskInfo {
+                    task_id: task.id.clone(),
+                    task_kind: task.task_kind.as_str().to_string(),
+                    repo: task.repo.clone(),
+                    pull_request: task.pull_request,
+                    worker_id: lease.map(|lease| lease.worker_id.clone()),
+                    started_at: task.started_at,
+                    lease_expires_at: lease.map(|lease| lease.expires_at),
+                    elapsed_secs,
+                    stalled,
+                    lease_expired_count: task.lease_expired_count,
+                }
+            })
+            .collect();
+        running.sort_by(|a, b| a.task_id.cmp(&b.task_id));
+        let running_tasks = running.len();
+        let stalled_queued_tasks = tasks.iter().filter(|task| task.stalled).count();
+        let stalled_running_tasks = running.iter().filter(|task| task.stalled).count();
         QueueStatus {
             queued_tasks: tasks.len(),
             running_tasks,
             waiting_for_worker_limit,
+            stalled_tasks: stalled_queued_tasks + stalled_running_tasks,
+            stalled_queued_tasks,
+            stalled_running_tasks,
             tasks,
+            running,
+        }
+    }
+
+    /// 滞留状態が変わったタスクだけ audit `task_stalled` を記録する。
+    fn detect_stalls_locked(&self, state: &mut State, status: &QueueStatus, now: u64) {
+        let mut current: HashMap<String, String> = HashMap::new();
+        for task in &status.tasks {
+            if task.stalled {
+                current.insert(task.task_id.clone(), "queued".to_string());
+            }
+        }
+        for task in &status.running {
+            if task.stalled {
+                current.insert(task.task_id.clone(), "running".to_string());
+            }
+        }
+        let mut dedupe = self.dedupe.lock().unwrap();
+        dedupe
+            .stalled_tasks
+            .retain(|task_id, _| current.contains_key(task_id));
+        let mut newly_stalled = Vec::new();
+        for (task_id, state_name) in current {
+            if dedupe.stalled_tasks.get(&task_id) != Some(&state_name) {
+                dedupe
+                    .stalled_tasks
+                    .insert(task_id.clone(), state_name.clone());
+                newly_stalled.push((task_id, state_name));
+            }
+        }
+        newly_stalled.sort();
+        for (task_id, state_name) in newly_stalled {
+            let worker_id = state
+                .tasks
+                .get(&task_id)
+                .and_then(|task| task.lease.as_ref().map(|lease| lease.worker_id.clone()));
+            if state_name == "queued" {
+                if let Some(info) = status.tasks.iter().find(|task| task.task_id == task_id) {
+                    eprintln!(
+                        "task-stalled {task_id}: state=queued kind={} repo={} pull_request={} elapsed_secs={} waiting_reason={} lease_expired_count={}",
+                        info.task_kind,
+                        info.repo,
+                        info.pull_request,
+                        info.elapsed_secs,
+                        info.waiting_reason.as_deref().unwrap_or("-"),
+                        info.lease_expired_count,
+                    );
+                }
+            } else if let Some(info) = status.running.iter().find(|task| task.task_id == task_id) {
+                eprintln!(
+                    "task-stalled {task_id}: state=running kind={} repo={} pull_request={} worker_id={} elapsed_secs={} lease_expires_at={} lease_expired_count={}",
+                    info.task_kind,
+                    info.repo,
+                    info.pull_request,
+                    info.worker_id.as_deref().unwrap_or("-"),
+                    info.elapsed_secs,
+                    info.lease_expires_at
+                        .map_or_else(|| "-".to_string(), |at| at.to_string()),
+                    info.lease_expired_count,
+                );
+            }
+            state.audit.push(AuditEvent {
+                at: now,
+                kind: "task_stalled".to_string(),
+                worker_id,
+                task_id: Some(task_id),
+            });
         }
     }
 
@@ -854,6 +1028,9 @@ impl ControlPlane {
             if let Some(task) = state.tasks.get_mut(&task_id) {
                 task.state = TaskState::Queued;
                 task.lease = None;
+                task.queued_at = Some(now);
+                task.started_at = None;
+                task.lease_expired_count = task.lease_expired_count.saturating_add(1);
             }
             state.queue.push_back(task_id.clone());
             state.audit.push(AuditEvent {
@@ -920,6 +1097,7 @@ impl ControlPlane {
         state: &mut State,
         worker_id: &str,
         now: u64,
+        task_timeout_secs: u64,
     ) -> Result<WorkerStatus, ControlPlaneError> {
         Self::expire_leases_locked(state, now);
         let (name, paused, limits, daily_count) = {
@@ -953,7 +1131,7 @@ impl ControlPlane {
         } else {
             None
         };
-        let queue = Self::queue_status_locked(state, now);
+        let queue = Self::queue_status_locked(state, now, task_timeout_secs);
         Ok(WorkerStatus {
             worker_id: worker_id.to_string(),
             name,
@@ -977,7 +1155,8 @@ impl ControlPlane {
         let mut state = self.state.lock().unwrap();
         let worker_id = Self::auth_locked(&state, token)?;
         let now = self.now();
-        let status = Self::status_locked(&mut state, &worker_id, now)?;
+        let status =
+            Self::status_locked(&mut state, &worker_id, now, self.config.task_timeout_secs)?;
         self.persist_state(&state)?;
         Ok(status)
     }
@@ -998,7 +1177,12 @@ impl ControlPlane {
         });
         let mut statuses = Vec::with_capacity(ids.len());
         for worker_id in ids {
-            statuses.push(Self::status_locked(&mut state, &worker_id, now)?);
+            statuses.push(Self::status_locked(
+                &mut state,
+                &worker_id,
+                now,
+                self.config.task_timeout_secs,
+            )?);
         }
         self.persist_state(&state)?;
         Ok(statuses)
@@ -1011,7 +1195,8 @@ impl ControlPlane {
             return Err(ControlPlaneError::NotFound);
         }
         let now = self.now();
-        let status = Self::status_locked(&mut state, worker_id, now)?;
+        let status =
+            Self::status_locked(&mut state, worker_id, now, self.config.task_timeout_secs)?;
         self.persist_state(&state)?;
         Ok(status)
     }
@@ -1074,7 +1259,8 @@ impl ControlPlane {
                 task_id: None,
             });
         }
-        let status = Self::status_locked(&mut state, worker_id, now)?;
+        let status =
+            Self::status_locked(&mut state, worker_id, now, self.config.task_timeout_secs)?;
         self.persist_state(&state)?;
         Ok(status)
     }
@@ -1084,9 +1270,20 @@ impl ControlPlane {
         let mut state = self.state.lock().unwrap();
         let now = self.now();
         Self::expire_leases_locked(&mut state, now);
-        let status = Self::queue_status_locked(&mut state, now);
+        let status = Self::queue_status_locked(&mut state, now, self.config.task_timeout_secs);
+        self.detect_stalls_locked(&mut state, &status, now);
         self.persist_state(&state)?;
         Ok(status)
+    }
+
+    /// auto-merge などの周期処理から lease 切れと滞留を検知する。
+    fn detect_stalls_on_cycle(&self) -> Result<(), ControlPlaneError> {
+        let mut state = self.state.lock().unwrap();
+        let now = self.now();
+        Self::expire_leases_locked(&mut state, now);
+        let status = Self::queue_status_locked(&mut state, now, self.config.task_timeout_secs);
+        self.detect_stalls_locked(&mut state, &status, now);
+        self.persist_state(&state)
     }
 
     fn set_paused(&self, token: &str, paused: bool) -> Result<WorkerStatus, ControlPlaneError> {
@@ -1110,7 +1307,8 @@ impl ControlPlane {
                 task_id: None,
             });
         }
-        let status = Self::status_locked(&mut state, &worker_id, now)?;
+        let status =
+            Self::status_locked(&mut state, &worker_id, now, self.config.task_timeout_secs)?;
         self.persist_state(&state)?;
         Ok(status)
     }
@@ -1159,10 +1357,12 @@ impl ControlPlane {
         {
             let task = state.tasks.get_mut(task_id).expect("task checked above");
             task.lease = None;
+            task.started_at = None;
             if fail {
                 task.state = TaskState::Failed;
             } else {
                 task.state = TaskState::Queued;
+                task.queued_at = Some(now);
             }
         }
         if fail {
@@ -1402,10 +1602,12 @@ impl ControlPlane {
             fence_counter: 0,
             lease: None,
             posted: None,
+            queued_at: Some(now),
+            started_at: None,
+            lease_expired_count: 0,
         };
         state.tasks.insert(task_id.clone(), task);
         state.queue.push_back(task_id.clone());
-        let now = self.now();
         state.audit.push(AuditEvent {
             at: now,
             kind: "task_queued".to_string(),
@@ -1440,6 +1642,19 @@ impl ControlPlane {
             "PR の head SHA が期待値と一致しません: expected {}, got {}",
             expected_head_sha, last_head_sha
         )))
+    }
+
+    /// repo ごとの plan 有効 / 無効状態を記録し、無効理由が変わったときだけ告知行を返す。
+    /// plan が有効に戻ったときは前回状態をクリアする。
+    fn plan_policy_notice(&self, repo: &str, disabled_reason: Option<&str>) -> Option<String> {
+        let mut dedupe = self.dedupe.lock().unwrap();
+        let previous = dedupe.plan_policy.get(repo).cloned();
+        let current = disabled_reason.map(str::to_string);
+        if previous.as_ref() == Some(&current) {
+            return None;
+        }
+        dedupe.plan_policy.insert(repo.to_string(), current.clone());
+        current.map(|reason| format!("issue-poll {repo}: plan を実行しません: {reason}"))
     }
 
     /// open な Issue をポーリングし、必要な plan / build タスクを投入する。
@@ -1518,7 +1733,6 @@ impl ControlPlane {
         let mut processed = BTreeSet::new();
         let mut base_branch: Option<String> = None;
         let mut plan_enabled: Option<bool> = None;
-        let mut plan_disabled_logged = false;
         let mut base_cache: Option<BuildBase> = None;
         for issue in issues {
             if issue.state != "open" {
@@ -1601,11 +1815,14 @@ impl ControlPlane {
                     .find(|file| file.path == ".agents/factory.json")
                     .map(|file| file.content.as_slice());
                 let enabled = match validate_plan_config(raw) {
-                    Ok(_) => true,
+                    Ok(_) => {
+                        let _ = self.plan_policy_notice(repo, None);
+                        true
+                    }
                     Err(err) => {
-                        if !plan_disabled_logged {
-                            eprintln!("issue-poll {repo}: plan を実行しません: {err}");
-                            plan_disabled_logged = true;
+                        let reason = err.to_string();
+                        if let Some(line) = self.plan_policy_notice(repo, Some(&reason)) {
+                            eprintln!("{line}");
                         }
                         false
                     }
@@ -1954,6 +2171,7 @@ impl ControlPlane {
         }
         state.next_task += 1;
         let task_id = format!("task-{:06}", state.next_task);
+        let now = self.now();
         if let Some(persistence) = &self.persistence {
             persistence.save_task_files(&task_id, &files)?;
         }
@@ -1985,10 +2203,12 @@ impl ControlPlane {
             fence_counter: 0,
             lease: None,
             posted: None,
+            queued_at: Some(now),
+            started_at: None,
+            lease_expired_count: 0,
         };
         state.tasks.insert(task_id.clone(), task);
         state.queue.push_back(task_id.clone());
-        let now = self.now();
         state.audit.push(AuditEvent {
             at: now,
             kind: "plan_task_queued".to_string(),
@@ -2164,6 +2384,7 @@ impl ControlPlane {
         state.next_task += 1;
         let task_id = format!("task-{:06}", state.next_task);
         let branch = format!("zli-factory/{task_id}");
+        let now = self.now();
         if let Some(persistence) = &self.persistence {
             persistence.save_task_files(&task_id, &files)?;
         }
@@ -2203,10 +2424,12 @@ impl ControlPlane {
             fence_counter: 0,
             lease: None,
             posted: None,
+            queued_at: Some(now),
+            started_at: None,
+            lease_expired_count: 0,
         };
         state.tasks.insert(task_id.clone(), task);
         state.queue.push_back(task_id.clone());
-        let now = self.now();
         state.audit.push(AuditEvent {
             at: now,
             kind: "build_task_queued".to_string(),
@@ -2304,6 +2527,7 @@ impl ControlPlane {
             let fencing_token = task.fence_counter;
             let expires_at = now.saturating_add(self.config.task_timeout_secs);
             task.state = TaskState::Running;
+            task.started_at = Some(now);
             task.lease = Some(Lease {
                 worker_id: worker_id_for_lease.clone(),
                 fencing_token,
@@ -3295,7 +3519,8 @@ impl ControlPlane {
                 let mut state = self.state.lock().unwrap();
                 let now = self.now();
                 Self::expire_leases_locked(&mut state, now);
-                let queue = Self::queue_status_locked(&mut state, now);
+                let queue =
+                    Self::queue_status_locked(&mut state, now, self.config.task_timeout_secs);
                 let task_id = state
                     .tasks
                     .values()
@@ -3418,6 +3643,7 @@ impl ControlPlane {
                                         state.next_task += 1;
                                         let new_fix_task_id =
                                             format!("task-{:06}", state.next_task);
+                                        let now = self.now();
                                         if let Some(persistence) = &self.persistence {
                                             persistence
                                                 .save_task_files(&new_fix_task_id, &files)?;
@@ -3459,10 +3685,12 @@ impl ControlPlane {
                                             fence_counter: 0,
                                             lease: None,
                                             posted: None,
+                                            queued_at: Some(now),
+                                            started_at: None,
+                                            lease_expired_count: 0,
                                         };
                                         state.tasks.insert(new_fix_task_id.clone(), fix_task);
                                         state.queue.push_back(new_fix_task_id.clone());
-                                        let now = self.now();
                                         state.audit.push(AuditEvent {
                                             at: now,
                                             kind: "fix_task_queued".to_string(),
@@ -3704,6 +3932,7 @@ impl ControlPlane {
         }
         state.next_task += 1;
         let new_fix_task_id = format!("task-{:06}", state.next_task);
+        let now = self.now();
         if let Some(persistence) = &self.persistence {
             persistence.save_task_files(&new_fix_task_id, &files)?;
         }
@@ -3744,10 +3973,12 @@ impl ControlPlane {
             fence_counter: 0,
             lease: None,
             posted: None,
+            queued_at: Some(now),
+            started_at: None,
+            lease_expired_count: 0,
         };
         state.tasks.insert(new_fix_task_id.clone(), fix_task);
         state.queue.push_back(new_fix_task_id.clone());
-        let now = self.now();
         state.audit.push(AuditEvent {
             at: now,
             kind: "conflict_fix_task_queued".to_string(),
@@ -3760,6 +3991,7 @@ impl ControlPlane {
 
     /// 対象リポジトリの未マージ build PR をすべて auto-merge 判定する。
     pub fn run_auto_merge(&self, repo: &str) -> Result<Vec<AutoMergeReport>, ControlPlaneError> {
+        self.detect_stalls_on_cycle()?;
         let pull_requests: Vec<u64> = {
             let state = self.state.lock().unwrap();
             let mut numbers: Vec<u64> = state
@@ -4306,7 +4538,47 @@ impl ControlPlane {
                     queue_metrics.waiting_for_worker_limit += 1;
                 }
             }
+            if task.stalled {
+                queue_metrics.stalled += 1;
+                queue_metrics.stalled_queued += 1;
+                queue_metrics.stalled_tasks.push(StalledTaskMetrics {
+                    task_id: task.task_id.clone(),
+                    task_kind: task.task_kind.clone(),
+                    repo: task.repo.clone(),
+                    pull_request: task.pull_request,
+                    state: "queued".to_string(),
+                    elapsed_secs: task.elapsed_secs,
+                    waiting_reason: task.waiting_reason.clone(),
+                    worker_id: None,
+                    lease_expires_at: None,
+                    lease_expired_count: task.lease_expired_count,
+                });
+            }
         }
+        for task in &queue_status.running {
+            if repo.is_some_and(|repo| task.repo != repo) {
+                continue;
+            }
+            if task.stalled {
+                queue_metrics.stalled += 1;
+                queue_metrics.stalled_running += 1;
+                queue_metrics.stalled_tasks.push(StalledTaskMetrics {
+                    task_id: task.task_id.clone(),
+                    task_kind: task.task_kind.clone(),
+                    repo: task.repo.clone(),
+                    pull_request: task.pull_request,
+                    state: "running".to_string(),
+                    elapsed_secs: task.elapsed_secs,
+                    waiting_reason: None,
+                    worker_id: task.worker_id.clone(),
+                    lease_expires_at: task.lease_expires_at,
+                    lease_expired_count: task.lease_expired_count,
+                });
+            }
+        }
+        queue_metrics
+            .stalled_tasks
+            .sort_by(|a, b| a.task_id.cmp(&b.task_id));
 
         let mut worker_metrics = WorkerMetrics::default();
         for worker in &workers {
@@ -9975,5 +10247,232 @@ mod tests {
         assert_eq!(other.queue.queued, 0);
         assert_eq!(other.queue.running, 1);
         assert_eq!(other.queue.waiting_for_worker_limit, 0);
+    }
+
+    #[test]
+    fn plan_policy_notice_dedupes_until_reason_or_enabled_state_changes() {
+        let (_forge, _clock, plane) = setup_build();
+        let first = plane
+            .plan_policy_notice("Zli-UoA/zoo2", Some("plan is not enabled"))
+            .expect("first disabled notice");
+        assert!(first.contains("plan を実行しません"));
+        assert!(first.contains("plan is not enabled"));
+        assert_eq!(
+            plane.plan_policy_notice("Zli-UoA/zoo2", Some("plan is not enabled")),
+            None
+        );
+
+        let changed = plane
+            .plan_policy_notice("Zli-UoA/zoo2", Some("factory.json is invalid"))
+            .expect("changed reason notice");
+        assert!(changed.contains("factory.json is invalid"));
+        assert_eq!(
+            plane.plan_policy_notice("Zli-UoA/zoo2", Some("factory.json is invalid")),
+            None
+        );
+
+        // 有効に戻したときはログを出さず状態をクリアし、再び無効になれば出力する
+        assert_eq!(plane.plan_policy_notice("Zli-UoA/zoo2", None), None);
+        assert_eq!(plane.plan_policy_notice("Zli-UoA/zoo2", None), None);
+        let again = plane
+            .plan_policy_notice("Zli-UoA/zoo2", Some("plan is not enabled"))
+            .expect("re-disabled notice");
+        assert!(again.contains("plan is not enabled"));
+
+        // repo ごとに独立して判定する
+        assert!(plane
+            .plan_policy_notice("Zli-UoA/other", Some("plan is not enabled"))
+            .is_some());
+        assert_eq!(
+            plane.plan_policy_notice("Zli-UoA/other", Some("plan is not enabled")),
+            None
+        );
+    }
+
+    #[test]
+    fn queued_stall_is_detected_by_cycle_and_reported_in_queue_and_metrics_without_duplicate_audit()
+    {
+        let (forge, clock, plane) = setup_build();
+        forge.put_review(review(42));
+        plane.pause("builder-token-123").unwrap();
+        plane.pause("reviewer-token-123").unwrap();
+        let task_id = plane.enqueue_review("Zli-UoA/zoo2", 42).unwrap();
+
+        let initial = plane.queue_status().unwrap();
+        assert_eq!(initial.tasks[0].queued_at, Some(5_000));
+        assert_eq!(initial.tasks[0].elapsed_secs, 0);
+        assert!(!initial.tasks[0].stalled);
+        assert_eq!(initial.stalled_tasks, 0);
+
+        clock.advance(QUEUED_STALL_THRESHOLD_SECS - 1);
+        let almost = plane.queue_status().unwrap();
+        assert_eq!(almost.tasks[0].elapsed_secs, 1_799);
+        assert!(!almost.tasks[0].stalled);
+        assert_eq!(almost.stalled_queued_tasks, 0);
+
+        clock.advance(1);
+        assert!(plane.run_auto_merge("Zli-UoA/zoo2").unwrap().is_empty());
+        assert!(plane.run_auto_merge("Zli-UoA/zoo2").unwrap().is_empty());
+        let stalled = plane.queue_status().unwrap();
+        assert_eq!(stalled.stalled_tasks, 1);
+        assert_eq!(stalled.stalled_queued_tasks, 1);
+        assert_eq!(stalled.stalled_running_tasks, 0);
+        assert_eq!(stalled.tasks[0].task_id, task_id);
+        assert_eq!(stalled.tasks[0].elapsed_secs, 1_800);
+        assert!(stalled.tasks[0].stalled);
+        assert_eq!(
+            stalled.tasks[0].waiting_reason.as_deref(),
+            Some("all_workers_paused")
+        );
+        assert_eq!(stalled.tasks[0].lease_expired_count, 0);
+
+        // 同状態のまま周期性検知しても task_stalled は重複しない
+        clock.advance(10);
+        let stalled_again = plane.queue_status().unwrap();
+        assert_eq!(stalled_again.tasks[0].elapsed_secs, 1_810);
+        assert!(stalled_again.tasks[0].stalled);
+        let events = plane.audit_events();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind == "task_stalled")
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .find(|event| event.kind == "task_stalled")
+                .and_then(|event| event.task_id.as_deref()),
+            Some(task_id.as_str())
+        );
+
+        let all = plane.metrics(None);
+        assert_eq!(all.queue.stalled, 1);
+        assert_eq!(all.queue.stalled_queued, 1);
+        assert_eq!(all.queue.stalled_running, 0);
+        assert_eq!(all.queue.stalled_tasks.len(), 1);
+        let detail = &all.queue.stalled_tasks[0];
+        assert_eq!(detail.task_id, task_id);
+        assert_eq!(detail.state, "queued");
+        assert_eq!(detail.elapsed_secs, 1_810);
+        assert_eq!(detail.task_kind, "review");
+        assert_eq!(detail.repo, "Zli-UoA/zoo2");
+        assert_eq!(detail.pull_request, 42);
+        assert_eq!(detail.waiting_reason.as_deref(), Some("all_workers_paused"));
+        assert_eq!(detail.lease_expired_count, 0);
+
+        let other = plane.metrics(Some("Zli-UoA/other"));
+        assert_eq!(other.queue.stalled, 0);
+        assert!(other.queue.stalled_tasks.is_empty());
+        // metrics からの検知でも同じ滞留を重複記録しない
+        assert_eq!(
+            plane
+                .audit_events()
+                .iter()
+                .filter(|event| event.kind == "task_stalled")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn running_stall_and_lease_expiry_update_timestamps_audit_and_metrics() {
+        let (_forge, clock, plane) = setup();
+        let task_id = plane.enqueue_review("Zli-UoA/zoo2", 42).unwrap();
+        let claimed = plane
+            .next_task("alice-token-123")
+            .unwrap()
+            .expect("task claimed");
+        assert_eq!(claimed.task_id, task_id);
+
+        let initial = plane.queue_status().unwrap();
+        assert_eq!(initial.running_tasks, 1);
+        assert_eq!(initial.running.len(), 1);
+        assert_eq!(initial.running[0].started_at, Some(1_000));
+        assert_eq!(initial.running[0].lease_expires_at, Some(1_100));
+        assert_eq!(initial.running[0].elapsed_secs, 0);
+        assert!(!initial.running[0].stalled);
+        assert_eq!(initial.running[0].worker_id.as_deref(), Some("worker-1"));
+
+        // task_timeout_secs=100 なので 50 秒で実行中滞留になる
+        clock.advance(50);
+        let stalled = plane.queue_status().unwrap();
+        assert_eq!(stalled.running_tasks, 1);
+        assert_eq!(stalled.stalled_running_tasks, 1);
+        assert_eq!(stalled.stalled_tasks, 1);
+        assert_eq!(stalled.running[0].elapsed_secs, 50);
+        assert!(stalled.running[0].stalled);
+        assert_eq!(
+            plane
+                .audit_events()
+                .iter()
+                .filter(|event| event.kind == "task_stalled")
+                .count(),
+            1
+        );
+        let metrics = plane.metrics(None);
+        assert_eq!(metrics.queue.stalled, 1);
+        assert_eq!(metrics.queue.stalled_running, 1);
+        assert_eq!(metrics.queue.stalled_queued, 0);
+        assert_eq!(metrics.queue.stalled_tasks.len(), 1);
+        assert_eq!(metrics.queue.stalled_tasks[0].state, "running");
+        assert_eq!(
+            metrics.queue.stalled_tasks[0].worker_id.as_deref(),
+            Some("worker-1")
+        );
+        assert_eq!(metrics.queue.stalled_tasks[0].lease_expires_at, Some(1_100));
+
+        // lease 切れでキューへ戻り、queued_at が更新され lease_expired_count が増える
+        clock.advance(51);
+        let requeued = plane.queue_status().unwrap();
+        assert_eq!(requeued.running_tasks, 0);
+        assert!(requeued.running.is_empty());
+        assert_eq!(requeued.queued_tasks, 1);
+        assert_eq!(requeued.stalled_tasks, 0);
+        assert_eq!(requeued.tasks[0].task_id, task_id);
+        assert_eq!(requeued.tasks[0].queued_at, Some(1_101));
+        assert_eq!(requeued.tasks[0].elapsed_secs, 0);
+        assert!(!requeued.tasks[0].stalled);
+        assert_eq!(requeued.tasks[0].lease_expired_count, 1);
+        let events = plane.audit_events();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind == "lease_expired")
+                .count(),
+            1
+        );
+        assert!(events.iter().any(|event| {
+            event.kind == "lease_expired" && event.task_id.as_deref() == Some(task_id.as_str())
+        }));
+
+        let after_expiry = plane.metrics(None);
+        assert_eq!(after_expiry.queue.stalled, 0);
+        assert!(after_expiry.queue.stalled_tasks.is_empty());
+        assert_eq!(
+            after_expiry.audit_event_kinds.get("lease_expired"),
+            Some(&1)
+        );
+
+        // 再取得して再び半分以上 running になると、state が変わったので新たに記録する
+        let reclaimed = plane
+            .next_task("alice-token-123")
+            .unwrap()
+            .expect("reclaimed");
+        assert_eq!(reclaimed.task_id, task_id);
+        assert_eq!(reclaimed.fencing_token, 2);
+        clock.advance(50);
+        let stalled_again = plane.queue_status().unwrap();
+        assert!(stalled_again.running[0].stalled);
+        assert_eq!(stalled_again.running[0].lease_expired_count, 1);
+        assert_eq!(
+            plane
+                .audit_events()
+                .iter()
+                .filter(|event| event.kind == "task_stalled")
+                .count(),
+            2
+        );
     }
 }

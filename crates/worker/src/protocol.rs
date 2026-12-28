@@ -238,6 +238,26 @@ pub struct AutoMergeMetrics {
     pub other: usize,
 }
 
+/// 滞留しているタスクの詳細。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StalledTaskMetrics {
+    pub task_id: String,
+    pub task_kind: String,
+    pub repo: String,
+    pub pull_request: u64,
+    /// "queued" または "running"。
+    pub state: String,
+    pub elapsed_secs: u64,
+    #[serde(default)]
+    pub waiting_reason: Option<String>,
+    #[serde(default)]
+    pub worker_id: Option<String>,
+    #[serde(default)]
+    pub lease_expires_at: Option<u64>,
+    #[serde(default)]
+    pub lease_expired_count: u32,
+}
+
 /// キュー内タスクの状態と待機理由。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueMetrics {
@@ -247,6 +267,16 @@ pub struct QueueMetrics {
     pub waiting_for_worker_limit: usize,
     /// 待機理由ごとの件数（理由なしのタスクは含めない）。
     pub waiting_reasons: BTreeMap<String, usize>,
+    /// 滞留しているタスクの総数（待機中 + 実行中）。
+    #[serde(default)]
+    pub stalled: usize,
+    #[serde(default)]
+    pub stalled_queued: usize,
+    #[serde(default)]
+    pub stalled_running: usize,
+    /// 滞留しているタスクの詳細（task_id 順）。
+    #[serde(default)]
+    pub stalled_tasks: Vec<StalledTaskMetrics>,
 }
 
 /// ワーカー数と稼働状況（制御盤全体）。

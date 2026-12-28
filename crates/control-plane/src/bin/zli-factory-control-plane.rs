@@ -1,4 +1,5 @@
 use clap::{Args, Parser, Subcommand};
+use std::collections::HashMap;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -221,6 +222,7 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
         let issue_poll_repos = sweep_repos.clone();
         let interval_secs = args.issue_poll_interval_seconds;
         tokio::spawn(async move {
+            let mut last_created: HashMap<String, usize> = HashMap::new();
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(interval_secs)).await;
                 for repo in &issue_poll_repos {
@@ -230,11 +232,15 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
                         tokio::task::spawn_blocking(move || plane.poll_issues(&target_repo)).await;
                     match result {
                         Ok(Ok(task_ids)) => {
-                            eprintln!(
-                                "issue-poll {repo}: created={} task_ids={}",
-                                task_ids.len(),
-                                task_ids.join(",")
-                            );
+                            let created = task_ids.len();
+                            if last_created.get(repo).copied() != Some(created) {
+                                last_created.insert(repo.clone(), created);
+                                eprintln!(
+                                    "issue-poll {repo}: created={} task_ids={}",
+                                    created,
+                                    task_ids.join(",")
+                                );
+                            }
                         }
                         Ok(Err(err)) => eprintln!("issue-poll {repo} failed: {err}"),
                         Err(err) => eprintln!("issue-poll task failed: {err}"),

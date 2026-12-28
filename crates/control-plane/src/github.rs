@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::Read;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tar::Archive;
 use zli_factory_core::{ChangedFile, MAX_POLICY_FILE_BYTES};
@@ -32,6 +32,25 @@ const TOKEN_REFRESH_MARGIN_SECS: i64 = 60;
 const MAX_PAGE_COUNT: u64 = 1000;
 const MAX_SWEEP_ISSUE_PAGES: u64 = 10;
 const SWEEP_ISSUE_MARKER: &str = "<!-- zli-factory-sweep:";
+/// 一時的な失敗に対して試す最大リクエスト回数（初回 + 3 回の再試行）。
+const MAX_REQUEST_ATTEMPTS: usize = 4;
+/// 指数バックオフの初回待ち時間。
+const RETRY_BASE_DELAY: Duration = Duration::from_millis(100);
+/// 指数バックオフの待ち時間上限。
+const RETRY_MAX_DELAY: Duration = Duration::from_secs(2);
+/// `Retry-After` ヘッダを尊重するときの待ち時間上限。
+const RETRY_AFTER_MAX_DELAY: Duration = Duration::from_secs(10);
+
+type RetrySleeper = Arc<dyn Fn(Duration) + Send + Sync>;
+
+/// リクエストを再試行してよいかを呼び出し側で明示する。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetryPolicy {
+    /// GET / PATCH / PUT / DELETE や、内容が同一なら同一結果になる冪等な POST。
+    Retryable,
+    /// 重複作成を避けたい非冪等な POST。
+    NoRetry,
+}
 
 /// GitHub App の接続設定。
 #[derive(Clone)]
@@ -80,6 +99,8 @@ pub struct GitHubForge {
     client: Client,
     signing_key: EncodingKey,
     token_cache: Mutex<Option<CachedToken>>,
+    retry_base_delay: Duration,
+    retry_sleeper: RetrySleeper,
 }
 
 impl GitHubForge {
@@ -114,7 +135,19 @@ impl GitHubForge {
             client,
             signing_key,
             token_cache: Mutex::new(None),
+            retry_base_delay: RETRY_BASE_DELAY,
+            retry_sleeper: Arc::new(|duration: Duration| std::thread::sleep(duration)),
         })
+    }
+
+    #[cfg(test)]
+    fn with_test_retry<F>(mut self, sleeper: F) -> Self
+    where
+        F: Fn(Duration) + Send + Sync + 'static,
+    {
+        self.retry_base_delay = Duration::from_millis(1);
+        self.retry_sleeper = Arc::new(sleeper);
+        self
     }
 
     fn app_jwt(&self) -> Result<String, ForgeError> {
@@ -136,39 +169,79 @@ impl GitHubForge {
         accept: &str,
         token: Option<&str>,
         body: Option<&serde_json::Value>,
+        retry: RetryPolicy,
     ) -> Result<Response, ForgeError> {
-        let mut request = self
-            .client
-            .request(method.clone(), url)
-            .header("Accept", accept)
-            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
-            .header("User-Agent", USER_AGENT_VALUE);
-        if let Some(token) = token {
-            request = request.bearer_auth(token);
-        }
-        if let Some(body) = body {
-            request = request.json(body);
-        }
-        let response = request.send().map_err(|err| {
-            let reason = if err.is_timeout() {
-                "タイムアウト"
-            } else if err.is_connect() {
-                "接続失敗"
-            } else {
-                "送信失敗"
+        let max_attempts = match retry {
+            RetryPolicy::Retryable => MAX_REQUEST_ATTEMPTS,
+            RetryPolicy::NoRetry => 1,
+        };
+        let mut last_error: Option<ForgeError> = None;
+        for attempt in 0..max_attempts {
+            let mut request = self
+                .client
+                .request(method.clone(), url)
+                .header("Accept", accept)
+                .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+                .header("User-Agent", USER_AGENT_VALUE);
+            if let Some(token) = token {
+                request = request.bearer_auth(token);
+            }
+            if let Some(body) = body {
+                request = request.json(body);
+            }
+            let response = match request.send() {
+                Ok(response) => response,
+                Err(err) => {
+                    let reason = if err.is_timeout() {
+                        "タイムアウト"
+                    } else if err.is_connect() {
+                        "接続失敗"
+                    } else {
+                        "送信失敗"
+                    };
+                    let message =
+                        format!("GitHub API {method} リクエストに失敗しました ({reason})");
+                    if retry == RetryPolicy::Retryable && attempt + 1 < max_attempts {
+                        last_error = Some(ForgeError(message));
+                        self.wait_before_retry(attempt, None);
+                        continue;
+                    }
+                    return Err(ForgeError(message));
+                }
             };
-            ForgeError(format!(
-                "GitHub API {method} リクエストに失敗しました ({reason})"
-            ))
-        })?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(ForgeError(format!(
+            let status = response.status();
+            if status.is_success() {
+                return Ok(response);
+            }
+            let retryable_status = status.as_u16() == 429 || status.is_server_error();
+            let retry_after = parse_retry_after(response.headers());
+            let message = format!(
                 "GitHub API {method} が HTTP {} を返しました",
                 status.as_u16()
-            )));
+            );
+            if retry == RetryPolicy::Retryable && retryable_status && attempt + 1 < max_attempts {
+                drop(response);
+                last_error = Some(ForgeError(message));
+                self.wait_before_retry(attempt, retry_after);
+                continue;
+            }
+            return Err(ForgeError(message));
         }
-        Ok(response)
+        Err(last_error
+            .unwrap_or_else(|| ForgeError(format!("GitHub API {method} リクエストに失敗しました"))))
+    }
+
+    fn wait_before_retry(&self, attempt: usize, retry_after: Option<Duration>) {
+        let delay = match retry_after {
+            Some(delay) => delay.min(RETRY_AFTER_MAX_DELAY),
+            None => {
+                let multiplier = 1u32.checked_shl(attempt as u32).unwrap_or(u32::MAX);
+                self.retry_base_delay
+                    .saturating_mul(multiplier)
+                    .min(RETRY_MAX_DELAY)
+            }
+        };
+        (self.retry_sleeper)(delay);
     }
 
     fn get_json<T: DeserializeOwned>(
@@ -177,7 +250,14 @@ impl GitHubForge {
         accept: &str,
         token: &str,
     ) -> Result<T, ForgeError> {
-        let response = self.send_request(Method::GET, url, accept, Some(token), None)?;
+        let response = self.send_request(
+            Method::GET,
+            url,
+            accept,
+            Some(token),
+            None,
+            RetryPolicy::Retryable,
+        )?;
         let bytes = response
             .bytes()
             .map_err(|_| ForgeError("GitHub API のレスポンスを読み取れませんでした".to_string()))?;
@@ -187,7 +267,14 @@ impl GitHubForge {
     }
 
     fn get_bytes(&self, url: &str, accept: &str, token: &str) -> Result<Vec<u8>, ForgeError> {
-        let response = self.send_request(Method::GET, url, accept, Some(token), None)?;
+        let response = self.send_request(
+            Method::GET,
+            url,
+            accept,
+            Some(token),
+            None,
+            RetryPolicy::Retryable,
+        )?;
         let bytes = response
             .bytes()
             .map_err(|_| ForgeError("GitHub API のレスポンスを読み取れませんでした".to_string()))?;
@@ -200,6 +287,7 @@ impl GitHubForge {
         token: &str,
         body: &serde_json::Value,
         label: &str,
+        retry: RetryPolicy,
     ) -> Result<T, ForgeError> {
         let response = self.send_request(
             Method::POST,
@@ -207,6 +295,7 @@ impl GitHubForge {
             GITHUB_JSON_ACCEPT,
             Some(token),
             Some(body),
+            retry,
         )?;
         parse_json_response(response, label)
     }
@@ -228,8 +317,14 @@ impl GitHubForge {
             "{}/app/installations/{}/access_tokens",
             self.config.api_base_url, self.config.installation_id
         );
-        let response =
-            self.send_request(Method::POST, &url, GITHUB_JSON_ACCEPT, Some(&jwt), None)?;
+        let response = self.send_request(
+            Method::POST,
+            &url,
+            GITHUB_JSON_ACCEPT,
+            Some(&jwt),
+            None,
+            RetryPolicy::Retryable,
+        )?;
         let bytes = response.bytes().map_err(|_| {
             ForgeError("GitHub access token レスポンスを読み取れませんでした".to_string())
         })?;
@@ -542,6 +637,7 @@ impl Forge for GitHubForge {
             GITHUB_JSON_ACCEPT,
             Some(&token),
             Some(&check_body),
+            RetryPolicy::NoRetry,
         )?;
         let check_run_id = parse_id_response(check_response, "check-run")?;
 
@@ -558,6 +654,7 @@ impl Forge for GitHubForge {
                 GITHUB_JSON_ACCEPT,
                 Some(&token),
                 Some(&review_body),
+                RetryPolicy::NoRetry,
             )?;
             Some(parse_id_response(review_response, "review")?)
         } else {
@@ -716,6 +813,7 @@ impl Forge for GitHubForge {
             GITHUB_JSON_ACCEPT,
             Some(&token),
             Some(&body),
+            RetryPolicy::NoRetry,
         )?;
         let parsed: CreatedIssueResponse = parse_json_response(response, "issue 作成")?;
         if parsed.number == 0 {
@@ -758,6 +856,7 @@ impl Forge for GitHubForge {
             GITHUB_JSON_ACCEPT,
             Some(&token),
             Some(&request_body),
+            RetryPolicy::NoRetry,
         )?;
         let parsed: CreatedCommentResponse = parse_json_response(response, "issue コメント作成")?;
         Ok(CreatedSweepComment {
@@ -800,7 +899,14 @@ impl Forge for GitHubForge {
             self.config.api_base_url,
             encode_path_segment(label)
         );
-        self.send_request(Method::DELETE, &url, GITHUB_JSON_ACCEPT, Some(&token), None)?;
+        self.send_request(
+            Method::DELETE,
+            &url,
+            GITHUB_JSON_ACCEPT,
+            Some(&token),
+            None,
+            RetryPolicy::Retryable,
+        )?;
         Ok(())
     }
 
@@ -893,8 +999,13 @@ impl Forge for GitHubForge {
                     "content": encoded_content,
                     "encoding": "base64",
                 });
-                let response: GitObjectShaResponse =
-                    self.post_json(&blob_url, &token, &body, "blob 作成")?;
+                let response: GitObjectShaResponse = self.post_json(
+                    &blob_url,
+                    &token,
+                    &body,
+                    "blob 作成",
+                    RetryPolicy::Retryable,
+                )?;
                 let blob_sha = validate_sha(&response.sha, "blob sha")?.to_string();
                 blob_shas.insert(change.path.as_str(), blob_sha);
             }
@@ -928,8 +1039,13 @@ impl Forge for GitHubForge {
             "base_tree": base_tree_sha,
             "tree": tree_entries,
         });
-        let tree_response: GitObjectShaResponse =
-            self.post_json(&tree_url, &token, &tree_body, "tree 作成")?;
+        let tree_response: GitObjectShaResponse = self.post_json(
+            &tree_url,
+            &token,
+            &tree_body,
+            "tree 作成",
+            RetryPolicy::Retryable,
+        )?;
         let new_tree_sha = validate_sha(&tree_response.sha, "tree sha")?.to_string();
 
         let create_commit_url = format!("{api_base}/repos/{repo}/git/commits");
@@ -938,8 +1054,13 @@ impl Forge for GitHubForge {
             "tree": new_tree_sha,
             "parents": [base_sha.as_str()],
         });
-        let commit_response: GitObjectShaResponse =
-            self.post_json(&create_commit_url, &token, &commit_body, "commit 作成")?;
+        let commit_response: GitObjectShaResponse = self.post_json(
+            &create_commit_url,
+            &token,
+            &commit_body,
+            "commit 作成",
+            RetryPolicy::Retryable,
+        )?;
         let new_commit_sha = validate_sha(&commit_response.sha, "commit sha")?.to_string();
 
         let refs_url = format!("{api_base}/repos/{repo}/git/refs");
@@ -953,6 +1074,7 @@ impl Forge for GitHubForge {
             GITHUB_JSON_ACCEPT,
             Some(&token),
             Some(&refs_body),
+            RetryPolicy::NoRetry,
         )?;
         let _ = refs_response.bytes();
 
@@ -964,8 +1086,13 @@ impl Forge for GitHubForge {
             "base": request.base_branch,
             "draft": false,
         });
-        let pull_response: CreatedPullResponse =
-            self.post_json(&pull_url, &token, &pull_body, "PR 作成")?;
+        let pull_response: CreatedPullResponse = self.post_json(
+            &pull_url,
+            &token,
+            &pull_body,
+            "PR 作成",
+            RetryPolicy::NoRetry,
+        )?;
         if pull_response.number == 0 {
             return Err(ForgeError(
                 "GitHub PR 作成レスポンスの number が 0 でした".to_string(),
@@ -1051,8 +1178,13 @@ impl Forge for GitHubForge {
                     "content": encoded_content,
                     "encoding": "base64",
                 });
-                let response: GitObjectShaResponse =
-                    self.post_json(&blob_url, &token, &body, "blob 作成")?;
+                let response: GitObjectShaResponse = self.post_json(
+                    &blob_url,
+                    &token,
+                    &body,
+                    "blob 作成",
+                    RetryPolicy::Retryable,
+                )?;
                 let blob_sha = validate_sha(&response.sha, "blob sha")?.to_string();
                 blob_shas.insert(change.path.as_str(), blob_sha);
             }
@@ -1087,8 +1219,13 @@ impl Forge for GitHubForge {
             "base_tree": base_tree_sha,
             "tree": tree_entries,
         });
-        let tree_response: GitObjectShaResponse =
-            self.post_json(&tree_url, &token, &tree_body, "tree 作成")?;
+        let tree_response: GitObjectShaResponse = self.post_json(
+            &tree_url,
+            &token,
+            &tree_body,
+            "tree 作成",
+            RetryPolicy::Retryable,
+        )?;
         let new_tree_sha = validate_sha(&tree_response.sha, "tree sha")?.to_string();
 
         let create_commit_url = format!("{api_base}/repos/{repo}/git/commits");
@@ -1101,8 +1238,13 @@ impl Forge for GitHubForge {
             "tree": new_tree_sha,
             "parents": parents,
         });
-        let commit_response: GitObjectShaResponse =
-            self.post_json(&create_commit_url, &token, &commit_body, "commit 作成")?;
+        let commit_response: GitObjectShaResponse = self.post_json(
+            &create_commit_url,
+            &token,
+            &commit_body,
+            "commit 作成",
+            RetryPolicy::Retryable,
+        )?;
         let new_commit_sha = validate_sha(&commit_response.sha, "commit sha")?.to_string();
 
         let encoded_branch = request
@@ -1122,6 +1264,7 @@ impl Forge for GitHubForge {
             GITHUB_JSON_ACCEPT,
             Some(&token),
             Some(&update_ref_body),
+            RetryPolicy::Retryable,
         )?;
         let _ = update_ref_response.bytes();
 
@@ -1179,6 +1322,7 @@ impl Forge for GitHubForge {
             GITHUB_JSON_ACCEPT,
             Some(&token),
             Some(&merge_body),
+            RetryPolicy::Retryable,
         )?;
         let merge: MergeResponse = parse_json_response(response, "PR merge")?;
         if !merge.merged {
@@ -1448,6 +1592,17 @@ fn convert_pull_file(file: PullFileResponse) -> Result<ChangedFile, ForgeError> 
         path: file.filename,
         old_path,
     })
+}
+
+/// `Retry-After` の秒数表現を解釈する。HTTP-date など解釈できない値は指数バックオフに任せる。
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let value = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    let secs = value.parse::<u64>().ok()?;
+    Some(Duration::from_secs(secs))
 }
 
 fn parse_id_response(response: Response, label: &str) -> Result<String, ForgeError> {
@@ -4953,5 +5108,276 @@ mod tests {
         assert_eq!(branch_mismatch_server.requests().len(), 2);
         assert!(!branch_mismatch_error.to_string().contains(secret_token));
         assert!(!branch_mismatch_error.to_string().contains(&pkcs8_pem));
+    }
+
+    #[test]
+    fn retries_get_500_and_succeeds() {
+        let (pkcs8_pem, _) = test_key_pems();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let server = MockServer::start(move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/app/installations/777/access_tokens") => MockResponse::json(
+                    200,
+                    json!({"token": TOKEN, "expires_at": "2099-01-01T00:00:00Z"}),
+                ),
+                ("GET", "/repos/octo/demo") => {
+                    let call = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    if call == 1 {
+                        MockResponse::text(500, "temporary failure")
+                    } else {
+                        MockResponse::json(200, json!({"default_branch": "main"}))
+                    }
+                }
+                _ => MockResponse::text(404, "unexpected request"),
+            }
+        });
+        let forge = GitHubForge::new(test_config(&server, pkcs8_pem))
+            .expect("construct forge")
+            .with_test_retry(|_| {});
+        assert_eq!(
+            forge.fetch_default_branch("octo/demo").expect("retry GET"),
+            "main"
+        );
+        assert_eq!(server.request_count("GET", "/repos/octo/demo"), 2);
+    }
+
+    #[test]
+    fn retries_patch_502_and_succeeds() {
+        let (pkcs8_pem, _) = test_key_pems();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let server = MockServer::start(move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("PATCH", "/repos/octo/demo/git/refs/heads/feature/build") => {
+                    let call = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    if call == 1 {
+                        MockResponse::text(502, "bad gateway")
+                    } else {
+                        MockResponse::json(200, json!({"object": {"sha": HEAD_SHA}}))
+                    }
+                }
+                _ => MockResponse::text(404, "unexpected request"),
+            }
+        });
+        let forge = GitHubForge::new(test_config(&server, pkcs8_pem))
+            .expect("construct forge")
+            .with_test_retry(|_| {});
+        let body = json!({"sha": HEAD_SHA, "force": false});
+        let response = forge
+            .send_request(
+                Method::PATCH,
+                &format!(
+                    "{}/repos/octo/demo/git/refs/heads/feature/build",
+                    server.base_url
+                ),
+                GITHUB_JSON_ACCEPT,
+                Some("test-token"),
+                Some(&body),
+                RetryPolicy::Retryable,
+            )
+            .expect("retry PATCH");
+        assert_eq!(response.status().as_u16(), 200);
+        let _ = response.bytes();
+        assert_eq!(
+            server.request_count("PATCH", "/repos/octo/demo/git/refs/heads/feature/build"),
+            2
+        );
+    }
+
+    #[test]
+    fn retries_429_honoring_retry_after_with_cap() {
+        let (pkcs8_pem, _) = test_key_pems();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let server = MockServer::start(move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("GET", "/retry-after-test") => {
+                    let call = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    match call {
+                        1 => MockResponse::text(429, "").header("Retry-After", "2"),
+                        2 => MockResponse::text(429, "").header("Retry-After", "9999"),
+                        _ => MockResponse::text(200, "ok"),
+                    }
+                }
+                _ => MockResponse::text(404, "unexpected request"),
+            }
+        });
+        let delays = Arc::new(Mutex::new(Vec::new()));
+        let sleeper_delays = Arc::clone(&delays);
+        let forge = GitHubForge::new(test_config(&server, pkcs8_pem))
+            .expect("construct forge")
+            .with_test_retry(move |delay| sleeper_delays.lock().unwrap().push(delay));
+        let response = forge
+            .send_request(
+                Method::GET,
+                &format!("{}/retry-after-test", server.base_url),
+                GITHUB_JSON_ACCEPT,
+                Some("test-token"),
+                None,
+                RetryPolicy::Retryable,
+            )
+            .expect("retry 429");
+        assert_eq!(response.status().as_u16(), 200);
+        assert_eq!(server.request_count("GET", "/retry-after-test"), 3);
+        assert_eq!(
+            *delays.lock().unwrap(),
+            vec![Duration::from_secs(2), Duration::from_secs(10)]
+        );
+    }
+
+    #[test]
+    fn does_not_retry_404() {
+        let (pkcs8_pem, _) = test_key_pems();
+        let server =
+            MockServer::start(
+                |request| match (request.method.as_str(), request.path.as_str()) {
+                    ("GET", "/not-found") => MockResponse::text(404, "not found"),
+                    _ => MockResponse::text(500, "unexpected request"),
+                },
+            );
+        let forge = GitHubForge::new(test_config(&server, pkcs8_pem))
+            .expect("construct forge")
+            .with_test_retry(|_| {});
+        let error = forge
+            .send_request(
+                Method::GET,
+                &format!("{}/not-found", server.base_url),
+                GITHUB_JSON_ACCEPT,
+                Some("test-token"),
+                None,
+                RetryPolicy::Retryable,
+            )
+            .expect_err("404 must fail");
+        assert!(error.to_string().contains("404"));
+        assert_eq!(server.request_count("GET", "/not-found"), 1);
+    }
+
+    #[test]
+    fn does_not_retry_non_idempotent_post_on_500() {
+        let (pkcs8_pem, _) = test_key_pems();
+        let server =
+            MockServer::start(
+                |request| match (request.method.as_str(), request.path.as_str()) {
+                    ("POST", "/app/installations/777/access_tokens") => MockResponse::json(
+                        200,
+                        json!({"token": TOKEN, "expires_at": "2099-01-01T00:00:00Z"}),
+                    ),
+                    ("POST", "/repos/octo/demo/check-runs") => {
+                        MockResponse::text(500, "temporary failure")
+                    }
+                    _ => MockResponse::text(404, "unexpected request"),
+                },
+            );
+        let forge = GitHubForge::new(test_config(&server, pkcs8_pem.clone()))
+            .expect("construct forge")
+            .with_test_retry(|_| {});
+        let result = ReviewResult {
+            verdict: Verdict::ChangesRequired,
+            summary: "修正が必要".to_string(),
+            findings: vec![Finding {
+                severity: Severity::P2,
+                path: "src/app.js".to_string(),
+                line: 1,
+                summary: "指摘".to_string(),
+                rationale: "理由".to_string(),
+            }],
+        };
+        let publication = build_publication(&result, false);
+        let error = forge
+            .post_review("octo/demo", 7, HEAD_SHA, &publication)
+            .expect_err("check-run creation must fail");
+        assert!(error.to_string().contains("500"));
+        assert_eq!(
+            server.request_count("POST", "/repos/octo/demo/check-runs"),
+            1
+        );
+
+        let issue_server =
+            MockServer::start(
+                |request| match (request.method.as_str(), request.path.as_str()) {
+                    ("POST", "/app/installations/777/access_tokens") => MockResponse::json(
+                        200,
+                        json!({"token": TOKEN, "expires_at": "2099-01-01T00:00:00Z"}),
+                    ),
+                    ("POST", "/repos/octo/demo/issues") => {
+                        MockResponse::text(500, "temporary failure")
+                    }
+                    _ => MockResponse::text(404, "unexpected request"),
+                },
+            );
+        let issue_forge = GitHubForge::new(test_config(&issue_server, pkcs8_pem))
+            .expect("construct forge")
+            .with_test_retry(|_| {});
+        let issue = NewSweepIssue {
+            title: "title".to_string(),
+            body: "body".to_string(),
+        };
+        let error = issue_forge
+            .create_issue("octo/demo", &issue)
+            .expect_err("issue creation must fail");
+        assert!(error.to_string().contains("500"));
+        assert_eq!(
+            issue_server.request_count("POST", "/repos/octo/demo/issues"),
+            1
+        );
+    }
+
+    #[test]
+    fn retries_access_token_post_and_idempotent_git_object_post() {
+        let (pkcs8_pem, _) = test_key_pems();
+        let token_calls = Arc::new(AtomicUsize::new(0));
+        let blob_calls = Arc::new(AtomicUsize::new(0));
+        let server = MockServer::start(move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/app/installations/777/access_tokens") => {
+                    let call = token_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    if call == 1 {
+                        MockResponse::text(500, "temporary failure")
+                    } else {
+                        MockResponse::json(
+                            200,
+                            json!({"token": TOKEN, "expires_at": "2099-01-01T00:00:00Z"}),
+                        )
+                    }
+                }
+                ("GET", "/repos/octo/demo") => {
+                    MockResponse::json(200, json!({"default_branch": "main"}))
+                }
+                ("POST", "/repos/octo/demo/git/blobs") => {
+                    let call = blob_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    if call == 1 {
+                        MockResponse::text(502, "bad gateway")
+                    } else {
+                        MockResponse::json(200, json!({"sha": BLOB_AGENTS}))
+                    }
+                }
+                _ => MockResponse::text(404, "unexpected request"),
+            }
+        });
+        let forge = GitHubForge::new(test_config(&server, pkcs8_pem))
+            .expect("construct forge")
+            .with_test_retry(|_| {});
+        assert_eq!(
+            forge
+                .fetch_default_branch("octo/demo")
+                .expect("token retry"),
+            "main"
+        );
+        assert_eq!(
+            server.request_count("POST", "/app/installations/777/access_tokens"),
+            2
+        );
+        let blob: GitObjectShaResponse = forge
+            .post_json(
+                &format!("{}/repos/octo/demo/git/blobs", server.base_url),
+                "test-token",
+                &json!({"content": "aGVsbG8=", "encoding": "base64"}),
+                "blob 作成",
+                RetryPolicy::Retryable,
+            )
+            .expect("blob create");
+        assert_eq!(blob.sha, BLOB_AGENTS);
+        assert_eq!(
+            server.request_count("POST", "/repos/octo/demo/git/blobs"),
+            2
+        );
     }
 }

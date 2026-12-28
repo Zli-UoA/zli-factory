@@ -37,6 +37,13 @@
 - キュー状態: `GET /api/admin/queue`
   - キュー内の各タスクについて、取得可能なら `waiting_reason: null`、上限待ちなら `worker_daily_limit` / `worker_concurrent_limit` / `worker_limits`、停止中なら `all_workers_paused`、対象ワーカーがいなければ `no_eligible_worker` を返す
   - `detail` に該当ワーカーの日次カウントや並列使用状況を表示する
+  - 追加で `stalled_tasks`（滞留タスク総数）、`stalled_queued_tasks`、`stalled_running_tasks` を返す。`tasks` の各待機中タスクには `queued_at` / `elapsed_secs` / `stalled` / `lease_expired_count` を含め、`running` に実行中タスクの一覧（`task_id`、`task_kind`、`repo`、`pull_request`、`worker_id`、`started_at`、`lease_expires_at`、`elapsed_secs`、`stalled`、`lease_expired_count`）を返す
+  - 持続的な滞留の確認方法:
+    - 待機中タスクは `queued_at` から 30 分（`QUEUED_STALL_THRESHOLD_SECS=1800`）以上経過すると `stalled: true` になる。待機理由（上限待ち・停止中・対象ワーカーなしなど）は問わない
+    - 実行中タスクは `started_at` から `task_timeout_secs` の半分以上経過すると `stalled: true` になる（既定の `task_timeout_secs=3600` では 30 分。端的に言うと `task_timeout_secs / 2`、最低 1 秒）
+    - キュー投入・release・lease 切れによる再投入で `queued_at` を更新し、実行開始（claim）で `started_at` を記録する。lease 切れで再投入されたタスクは `lease_expired_count` が増え、監査イベント `lease_expired` が残る
+    - 滞留検知はキュー状態取得（管理 API / メトリクス経由を含む）と auto-merge の周期処理で行い、同じタスクが同じ状態（`queued` / `running`）で滞留している間は監査イベント `task_stalled` を繰り返し記録しない。滞留が解消した後に再び滞留した場合や、待機中から実行中へ状態が変わった場合は改めて記録する
+    - 旧状態のタスクで `queued_at` / `started_at` がない場合は経過時間 0 として扱い、誤って滞留扱いにしない
 
 ## 評価・計測（メトリクス）
 
@@ -57,9 +64,26 @@
 - `plans`: plan の総数とステータス内訳（`auto_approved` / `awaiting_human` / `running` / `queued` / `failed` / `cancelled`）
 - `reviews`: 投稿済み review の総数と verdict 内訳（`pass` / `changes_required` / `needs_human` / `abstain`）、最初と最後の投稿時刻
 - `auto_merge`: build outcome から集計した auto-merge の成否（`merged` / `escalated` / 判定待ち / その他）
-- `queue`: キューの `queued` / `running`、上限待ち件数、待機理由ごとの件数
+- `queue`: キューの `queued` / `running`、上限待ち件数、待機理由ごとの件数、`stalled` / `stalled_queued` / `stalled_running` と滞留タスクの詳細 `stalled_tasks`（`task_id`、`task_kind`、`repo`、`pull_request`、`state`、`elapsed_secs`、`waiting_reason`、`worker_id`、`lease_expires_at`、`lease_expired_count`）。`repo` を指定した場合はそのリポジトリのタスクに絞る
 - `workers`: ワーカー数、実行中タスクを持つワーカー数と active タスク数、一時停止中、日次・並列上限で待機中のワーカー数
 - `audit_events` / `audit_event_kinds`: 監査イベントの件数と種別内訳、最初と最後のイベント時刻（`repo` 指定時はそのリポジトリのタスクに紐づくイベント）
+
+## GitHub API の一時失敗リトライ
+
+- 以下の一時的な失敗を最大 4 試行（初回 + 3 回の再試行）まで再試行する: 送信失敗・接続失敗・タイムアウトなどのネットワークエラー、HTTP 5xx、HTTP 429
+- 待ち時間は指数バックオフ（初回 100ms、倍々で上限 2 秒）を使う。HTTP 429 や 5xx に `Retry-After` ヘッダ（秒数）がある場合はその値を尊重し、上限を 10 秒に抑える
+- HTTP 4xx（429 を除く）は恒久エラーとして再試行しない
+- 再試行するのは、GET / PATCH / PUT / DELETE と、アクセストークン取得の POST、および内容が同一なら同じ SHA になる git object 作成 POST（blobs / trees / commits）に限る
+- PR 作成、PR のレビュー / コメント投稿、check-run 作成、issue 作成 / コメント、git ref 作成などの非べき等な POST は、重複作成を避けるため HTTP 5xx を含めて自動再試行しない（1 回だけ試行する）
+- エラーメッセージにはトークン、JWT、秘密鍵を含めない。レスポンス本文もそのままエラーに含めない
+
+滞留タスクの確認は `GET /api/admin/queue` と `GET /api/admin/metrics` の `queue`、監査イベント `lease_expired` / `task_stalled` を使う。CLI では `zli-factory admin metrics` の `queue_stalled` と `queue_stalled_task` に表示される。滞留の判定基準は上記「キュー状態」を参照する。
+
+## 周期ログの重複抑制
+
+- Issue ポーリングの `issue-poll <repo>: plan を実行しません: <reason>` は、同じリポジトリで同じ無効理由が続いている間は出力しない。無効理由が変わったとき、または plan が有効に戻った後に再び無効になったときだけ出力する
+- 制御盤の常駐サーバーの定期ログ `issue-poll <repo>: created=<N> task_ids=...` は、作成件数が前回と同じ間は出力しない（`created=0` の周期重複を抑える）
+- auto-merge の定期ログは従来どおり PR ごとに直前の判定内容（eligible / merged / reasons）が変わったときだけ出力する
 
 ## ワーカー側の status とログ
 
