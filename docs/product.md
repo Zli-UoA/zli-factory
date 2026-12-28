@@ -85,7 +85,7 @@ zoo2 は 2026 年 12 月だけで 100 件以上マージされ、個人が LLM �
 ### ビルドと修正
 
 - 承認済みタスクだけを対象にする。タスク投入は Issue の `plan: approved` ラベルまたは運用者 API から行う
-- 制御盤は open な Issue の `plan: approved` ラベルを定期ポーリング（および運用者 API `POST /api/admin/issues/poll`）で取得し、同じ Issue 番号の build タスクがまだ無いものだけを build タスク化する。closed の Issue と pull request は対象外とし、同じ Issue を再ポーリングしても重複投入しない。`task:code` / `task:docs` / `task:tests` ラベルからタスク種別を決め、無ければ `code`、base ブランチは `main` とし、Issue のタイトルと本文は不信入力として build タスク契約に渡す
+- 制御盤は open な Issue の `plan: approved` ラベルを定期ポーリング（および運用者 API `POST /api/admin/issues/poll`）で取得し、同じ Issue 番号の build タスクがまだ無いものだけを build タスク化する。closed の Issue と pull request は対象外とし、同じ Issue を再ポーリングしても重複投入しない。`task:code` / `task:docs` / `task:tests` ラベルからタスク種別を決め、無ければ `code`、base ブランチはリポジトリの既定ブランチ（default branch）とし、Issue のタイトルと本文は不信入力として build タスク契約に渡す。1 件の Issue の投入に失敗しても、その Issue を記録して後続の承認済み Issue の処理を続ける
 - 制御盤はビルドタスクの作業ツリー（base スナップショット、base ポリシー、依頼内容）を配布する。ハーネスは作業ツリーで実装し、要約の `result.json` と差分を CLI で提出する
 - 制御盤が事前ゲート（結果スキーマ、変更パスが許可範囲内、保護パスなし、変更上限、Secret 検査、対象タスク種別）を通した候補だけを GitHub App で draft PR にする。失敗試行では PR を開かない
 - 1 タスク 1 PR。fix round は新しい PR を作らず、同じ draft PR の head ブランチに現在の head を親とするコミットを追加して更新する

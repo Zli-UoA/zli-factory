@@ -767,6 +767,16 @@ impl Forge for GitHubForge {
         ))
     }
 
+    fn fetch_default_branch(&self, repo: &str) -> Result<String, ForgeError> {
+        validate_repo(repo)?;
+        let token = self.installation_token()?;
+        let repo_url = format!("{}/repos/{repo}", self.config.api_base_url);
+        let repo_info: RepoResponse = self.get_json(&repo_url, GITHUB_JSON_ACCEPT, &token)?;
+        let default_branch = repo_info.default_branch;
+        validate_base_branch(&default_branch)?;
+        Ok(default_branch)
+    }
+
     fn fetch_build_base(&self, repo: &str, base_branch: &str) -> Result<BuildBase, ForgeError> {
         validate_repo(repo)?;
         validate_base_branch(base_branch)?;
@@ -3617,6 +3627,78 @@ mod tests {
             GitHubForge::new(test_config(&server, pkcs8_pem.clone())).expect("construct forge");
         let error = forge
             .fetch_open_issues_with_label("octo/demo", "plan: approved")
+            .expect_err("server error");
+        let message = error.to_string();
+        assert!(message.contains("500"));
+        assert!(!message.contains(TOKEN));
+        assert!(!message.contains("PRIVATE KEY"));
+        assert!(!message.contains(&pkcs8_pem));
+    }
+
+    #[test]
+    fn fetch_default_branch_gets_repository_default_branch() {
+        let (pkcs8_pem, _) = test_key_pems();
+        let server = MockServer::start(move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/app/installations/777/access_tokens") => MockResponse::json(
+                    200,
+                    json!({"token": TOKEN, "expires_at": "2099-01-01T00:00:00Z"}),
+                ),
+                ("GET", "/repos/octo/demo") => {
+                    MockResponse::json(200, json!({"default_branch": "trunk"}))
+                }
+                _ => MockResponse::text(404, "unexpected request"),
+            }
+        });
+        let forge =
+            GitHubForge::new(test_config(&server, pkcs8_pem.clone())).expect("construct forge");
+        assert_eq!(
+            forge
+                .fetch_default_branch("octo/demo")
+                .expect("fetch default branch"),
+            "trunk"
+        );
+        let requests_before_validation = server.requests().len();
+        for repo in ["invalid", "octo/demo/extra", "octo/..", "octo/de mo"] {
+            let error = forge
+                .fetch_default_branch(repo)
+                .expect_err("invalid repo must fail");
+            let message = error.to_string();
+            assert!(!message.contains(TOKEN));
+            assert!(!message.contains("PRIVATE KEY"));
+        }
+        assert_eq!(server.requests().len(), requests_before_validation);
+        let paths: Vec<String> = server
+            .requests()
+            .into_iter()
+            .map(|request| request.path)
+            .collect();
+        assert_eq!(
+            paths,
+            vec!["/app/installations/777/access_tokens", "/repos/octo/demo",]
+        );
+    }
+
+    #[test]
+    fn fetch_default_branch_errors_do_not_leak_credentials() {
+        let (pkcs8_pem, _) = test_key_pems();
+        let server = MockServer::start(move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/app/installations/777/access_tokens") => MockResponse::json(
+                    200,
+                    json!({"token": TOKEN, "expires_at": "2099-01-01T00:00:00Z"}),
+                ),
+                ("GET", _) => MockResponse::text(
+                    500,
+                    &format!("server error {TOKEN} {}", fake_private_key_marker()),
+                ),
+                _ => MockResponse::text(404, "unexpected request"),
+            }
+        });
+        let forge =
+            GitHubForge::new(test_config(&server, pkcs8_pem.clone())).expect("construct forge");
+        let error = forge
+            .fetch_default_branch("octo/demo")
             .expect_err("server error");
         let message = error.to_string();
         assert!(message.contains("500"));

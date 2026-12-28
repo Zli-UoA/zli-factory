@@ -822,6 +822,7 @@ impl ControlPlane {
             .map_err(|err| ControlPlaneError::Forge(err.to_string()))?;
         let mut created = Vec::new();
         let mut processed = BTreeSet::new();
+        let mut base_branch: Option<String> = None;
         for issue in issues {
             if issue.state != "open" {
                 continue;
@@ -839,17 +840,40 @@ impl ControlPlane {
             if self.has_build_for_issue(repo, issue.number) {
                 continue;
             }
+            if base_branch.is_none() {
+                let branch = self
+                    .forge
+                    .fetch_default_branch(repo)
+                    .map_err(|err| ControlPlaneError::Forge(err.to_string()))?;
+                let branch = branch.trim();
+                if branch.is_empty() {
+                    return Err(ControlPlaneError::Forge(
+                        "リポジトリの default_branch が空でした".to_string(),
+                    ));
+                }
+                base_branch = Some(branch.to_string());
+            }
             let task_type = issue_task_type(&issue.labels);
-            let (task_id, was_created) = self.enqueue_build_inner(
+            let branch = base_branch.as_deref().unwrap_or(DEFAULT_BUILD_BASE_BRANCH);
+            match self.enqueue_build_inner(
                 repo,
-                DEFAULT_BUILD_BASE_BRANCH,
+                branch,
                 &issue.title,
                 &issue.body,
                 Some(issue.number),
                 Some(task_type),
-            )?;
-            if was_created {
-                created.push(task_id);
+            ) {
+                Ok((task_id, was_created)) => {
+                    if was_created {
+                        created.push(task_id);
+                    }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "issue-poll {repo}#{} の build タスク投入を飛ばしました: {err}",
+                        issue.number
+                    );
+                }
             }
         }
         Ok(created)
@@ -3757,6 +3781,51 @@ mod tests {
         let records = plane.build_records(Some("Zli-UoA/zoo2"));
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].issue_number, Some(21));
+    }
+
+    #[test]
+    fn poll_approved_issues_uses_repository_default_branch() {
+        let (forge, _clock, plane) = setup_build();
+        let mut master_base = build_base();
+        master_base.base_branch = "master".to_string();
+        forge.put_build_base(master_base);
+        forge.put_default_branch("Zli-UoA/zoo2", "master");
+        forge.put_issue(
+            "Zli-UoA/zoo2",
+            approved_issue(31, "Master branch", "body", &["plan: approved"]),
+        );
+
+        let created = plane.poll_approved_issues("Zli-UoA/zoo2").unwrap();
+        assert_eq!(created.len(), 1);
+        let records = plane.build_records(Some("Zli-UoA/zoo2"));
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].issue_number, Some(31));
+        assert_eq!(records[0].base_branch, "master");
+    }
+
+    #[test]
+    fn poll_approved_issues_continues_after_issue_enqueue_errors() {
+        let (forge, _clock, plane) = setup_build();
+        forge.put_issue(
+            "Zli-UoA/zoo2",
+            approved_issue(41, "Control char body", "bad\u{1}body", &["plan: approved"]),
+        );
+        let oversized = "あ".repeat(30_000);
+        forge.put_issue(
+            "Zli-UoA/zoo2",
+            approved_issue(42, "Too large body", &oversized, &["plan: approved"]),
+        );
+        forge.put_issue(
+            "Zli-UoA/zoo2",
+            approved_issue(43, "Valid issue", "valid body", &["plan: approved"]),
+        );
+
+        let created = plane.poll_approved_issues("Zli-UoA/zoo2").unwrap();
+        assert_eq!(created.len(), 1);
+        let records = plane.build_records(Some("Zli-UoA/zoo2"));
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].issue_number, Some(43));
+        assert_eq!(created[0], records[0].task_id);
     }
 
     #[test]

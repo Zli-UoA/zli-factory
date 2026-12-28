@@ -80,6 +80,7 @@ struct FakeState {
     fail_issue_creates: bool,
     fail_issue_comments: bool,
     build_bases: HashMap<(String, String), BuildBase>,
+    default_branches: HashMap<String, String>,
     fail_build_base: bool,
     fail_create_pr: bool,
     fail_update_pr: bool,
@@ -200,6 +201,14 @@ impl FakeForge {
     pub fn put_build_base(&self, base: BuildBase) {
         let key = (base.repo.clone(), base.base_branch.clone());
         self.state.lock().unwrap().build_bases.insert(key, base);
+    }
+
+    pub fn put_default_branch(&self, repo: &str, branch: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .default_branches
+            .insert(repo.to_string(), branch.to_string());
     }
 
     pub fn set_fail_build_base(&self, fail: bool) {
@@ -456,6 +465,15 @@ impl Forge for FakeForge {
                     .collect()
             })
             .unwrap_or_default())
+    }
+
+    fn fetch_default_branch(&self, repo: &str) -> Result<String, ForgeError> {
+        let state = self.state.lock().unwrap();
+        Ok(state
+            .default_branches
+            .get(repo)
+            .cloned()
+            .unwrap_or_else(|| "main".to_string()))
     }
 
     fn fetch_build_base(&self, repo: &str, base_branch: &str) -> Result<BuildBase, ForgeError> {

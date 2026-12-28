@@ -242,6 +242,14 @@ pub trait Forge: Send + Sync {
         ))
     }
 
+    /// リポジトリの既定ブランチ名を取得する。
+    fn fetch_default_branch(&self, repo: &str) -> Result<String, ForgeError> {
+        let _ = repo;
+        Err(ForgeError(
+            "fetch_default_branch はこの Forge では利用できません".to_string(),
+        ))
+    }
+
     /// build の起点になる base ブランチとそのスナップショットを取得する。
     fn fetch_build_base(&self, repo: &str, base_branch: &str) -> Result<BuildBase, ForgeError> {
         let _ = (repo, base_branch);
