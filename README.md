@@ -8,6 +8,7 @@ Zli-UoA の複数リポジトリ（zoo2、zeee、AuthZ、emoji、oki、zoo2-infr
 - ハーネス（OpenCode、Codex、Claude Code など）が主。メンバーマシン上の個人契約のログイン済み環境で通常実行され、空いたら CLI で次のタスクを取って処理する
 - `zli-factory` CLI は従の操作窓口。login、タスク取得・待機・提出、状態確認、一時停止、ローカル評価を担い、LLM の認証情報や GitHub の読み書き資格情報を持たない
 - 制御盤はタスクキュー・lease・上限、GitHub からのスナップショット取得、結果検証、GitHub App による投稿を担う。LLM の API キーを持たず、アカウント共有・トークン集約をしない
+- fix round: review が `changes_required` または必須 CI が失敗したとき、base ポリシーの `max_fix_rounds` の範囲で同じ draft PR の head ブランチを更新する fix タスクを自動投入し、再レビューと CI 成功後に auto-merge する。`needs_human` / `abstain`、check pending、保護パス・Secret・許可外パス違反などは自動修正せず人間へエスカレーションする
 - ハーネスはメンバーの通常のマシンで動く。コンテナ隔離・通信制限・読み取り専用強制・固定イメージは保証せず、安全な運用はメンバー責任（推奨事項として専用ユーザー / 一時 HOME、機密ファイルを置かない、権限を絞る）
 - AI レビューは中立の判定を check run とコメントで返し、`APPROVE` は使わない。AI の判定を人間の承認として扱わない
 - 操作面は GitHub と CLI。専用 Web UI は現時点では作らない
