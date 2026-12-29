@@ -17,8 +17,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use zli_factory_core::{
-    is_allowed_path, is_protected_path, validate_build_config, validate_plan_config,
-    validate_review_result, FactoryConfig,
+    is_allowed_path, is_protected_path, is_snapshot_excluded, validate_build_config,
+    validate_plan_config, validate_review_result, FactoryConfig,
 };
 use zli_factory_worker::fs_safe::sha256_hex;
 use zli_factory_worker::{
@@ -5490,6 +5490,9 @@ fn plan_auto_approval_reasons(
         if !is_allowed_path(path, &config.auto_merge.allow_paths) {
             reasons.push(format!("path is outside allowed paths: {path}"));
         }
+        if is_snapshot_excluded(path, &config.snapshot.exclude_paths) {
+            reasons.push(format!("path is excluded by snapshot policy: {path}"));
+        }
     }
     reasons.sort();
     reasons.dedup();
@@ -10117,6 +10120,60 @@ mod tests {
             Some(build_task_id.as_str())
         );
         assert_eq!(forge.issue_comments().len(), 1);
+    }
+
+    #[test]
+    fn plan_with_snapshot_excluded_path_requires_human_approval() {
+        let policy = br#"{
+            "version": 1,
+            "agents": {"review": true, "build": true, "plan": true},
+            "auto_merge": {
+                "enabled": true,
+                "allow_paths": ["crates/**", "docs/**"],
+                "allowed_task_types": ["code", "docs"],
+                "required_checks": ["ci", "zli-factory/review"]
+            },
+            "limits": {"max_changed_files": 2},
+            "snapshot": {"exclude_paths": ["docs/images/**"]}
+        }"#
+        .to_vec();
+        let (forge, _clock, plane) = setup_build_with_policy(policy);
+        forge.put_issue(
+            "Zli-UoA/zoo2",
+            approved_issue(12, "Update image notes", "body", &["task:code"]),
+        );
+        assert_eq!(plane.poll_issues("Zli-UoA/zoo2").unwrap().len(), 1);
+        let plan_task = plane
+            .next_task_with_kind("builder-token-123", Some("plan"))
+            .unwrap()
+            .expect("plan task");
+        let result = r#"{
+            "summary":"画像ドキュメントを更新する計画です",
+            "paths":["docs/images/photo.png"],
+            "acceptance_criteria":["画像が更新される"],
+            "test_plan":["目視確認する"],
+            "risks":[],
+            "task_breakdown":[],
+            "open_questions":[]
+        }"#;
+        let response = plane
+            .submit_plan_result(
+                "builder-token-123",
+                plan_result_request(&plan_task.task_id, plan_task.fencing_token, result),
+            )
+            .unwrap();
+        assert_eq!(response.status, "awaiting_human");
+        assert!(response.build_task_id.is_none());
+        assert!(response
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("excluded by snapshot policy")
+                && reason.contains("docs/images/photo.png")));
+        assert!(plane.build_records(Some("Zli-UoA/zoo2")).is_empty());
+        let comments = forge.issue_comments();
+        assert_eq!(comments.len(), 1);
+        assert!(!comments[0].body.contains("自動承認されます"));
+        assert!(comments[0].body.contains("plan: approved"));
     }
 
     #[test]

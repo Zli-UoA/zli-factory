@@ -19,6 +19,40 @@ pub struct FactoryConfig {
     pub limits: Limits,
     #[serde(default)]
     pub checks: Checks,
+    #[serde(default)]
+    pub snapshot: Snapshot,
+}
+
+pub const DEFAULT_SNAPSHOT_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+pub const DEFAULT_SNAPSHOT_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+
+const fn default_snapshot_max_file_bytes() -> u64 {
+    DEFAULT_SNAPSHOT_MAX_FILE_BYTES
+}
+
+const fn default_snapshot_max_total_bytes() -> u64 {
+    DEFAULT_SNAPSHOT_MAX_TOTAL_BYTES
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Snapshot {
+    #[serde(default)]
+    pub exclude_paths: Vec<String>,
+    #[serde(default = "default_snapshot_max_file_bytes")]
+    pub max_file_bytes: u64,
+    #[serde(default = "default_snapshot_max_total_bytes")]
+    pub max_total_bytes: u64,
+}
+
+impl Default for Snapshot {
+    fn default() -> Self {
+        Self {
+            exclude_paths: Vec::new(),
+            max_file_bytes: default_snapshot_max_file_bytes(),
+            max_total_bytes: default_snapshot_max_total_bytes(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -152,8 +186,27 @@ impl FactoryConfig {
         if config.version != 1 {
             return Err(PolicyError::UnsupportedVersion(config.version));
         }
+        validate_snapshot_patterns(&config.snapshot)?;
         Ok(config)
     }
+}
+
+fn validate_snapshot_patterns(snapshot: &Snapshot) -> Result<(), PolicyError> {
+    for pattern in &snapshot.exclude_paths {
+        if pattern.is_empty()
+            || pattern.starts_with('/')
+            || pattern.contains('\\')
+            || pattern.chars().any(char::is_control)
+            || pattern
+                .split('/')
+                .any(|segment| segment.is_empty() || segment == "..")
+        {
+            return Err(PolicyError::Invalid(
+                "snapshot.exclude_paths に安全でないパターンがあります".to_string(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// base から取得した設定を検証し、review を実行してよいか返す。
@@ -292,6 +345,18 @@ pub fn is_allowed_path(path: &str, allow_paths: &[String]) -> bool {
         return false;
     }
     allow_paths
+        .iter()
+        .any(|pattern| path_matches_glob(path, pattern))
+}
+
+/// パスがスナップショットの除外パターンに一致するか判定する。
+///
+/// 除外パターンが空なら常に false。
+pub fn is_snapshot_excluded(path: &str, exclude_paths: &[String]) -> bool {
+    if !is_safe_relative_path(path) || exclude_paths.is_empty() {
+        return false;
+    }
+    exclude_paths
         .iter()
         .any(|pattern| path_matches_glob(path, pattern))
 }
@@ -466,6 +531,100 @@ mod tests {
             FactoryConfig::from_slice(br#"{"version":1,"checks":{"verify":{"other":true}}}"#),
             Err(PolicyError::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn snapshot_defaults_to_empty_excludes_and_size_limits() {
+        assert_eq!(
+            Snapshot::default(),
+            Snapshot {
+                exclude_paths: Vec::new(),
+                max_file_bytes: 2 * 1024 * 1024,
+                max_total_bytes: 64 * 1024 * 1024,
+            }
+        );
+        let default_config = FactoryConfig::from_slice(br#"{"version":1}"#).unwrap();
+        assert!(default_config.snapshot.exclude_paths.is_empty());
+        assert_eq!(default_config.snapshot.max_file_bytes, 2 * 1024 * 1024);
+        assert_eq!(default_config.snapshot.max_total_bytes, 64 * 1024 * 1024);
+    }
+
+    #[test]
+    fn snapshot_explicit_values_and_zero_are_read_as_written() {
+        let config = FactoryConfig::from_slice(
+            br#"{"version":1,"snapshot":{"exclude_paths":["docs/images/**","*.png"],"max_file_bytes":1024,"max_total_bytes":4096}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.snapshot.exclude_paths,
+            vec!["docs/images/**", "*.png"]
+        );
+        assert_eq!(config.snapshot.max_file_bytes, 1024);
+        assert_eq!(config.snapshot.max_total_bytes, 4096);
+
+        let zero = FactoryConfig::from_slice(
+            br#"{"version":1,"snapshot":{"max_file_bytes":0,"max_total_bytes":0}}"#,
+        )
+        .unwrap();
+        assert_eq!(zero.snapshot.max_file_bytes, 0);
+        assert_eq!(zero.snapshot.max_total_bytes, 0);
+
+        let partial = FactoryConfig::from_slice(
+            br#"{"version":1,"snapshot":{"exclude_paths":["**/*.lock"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(partial.snapshot.exclude_paths, vec!["**/*.lock"]);
+        assert_eq!(partial.snapshot.max_file_bytes, 2 * 1024 * 1024);
+        assert_eq!(partial.snapshot.max_total_bytes, 64 * 1024 * 1024);
+
+        assert!(matches!(
+            FactoryConfig::from_slice(br#"{"version":1,"snapshot":{"unknown":1}}"#),
+            Err(PolicyError::Invalid(_))
+        ));
+        assert!(matches!(
+            FactoryConfig::from_slice(br#"{"version":1,"snapshot":{"max_file_bytes":"big"}}"#),
+            Err(PolicyError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn snapshot_exclude_patterns_reject_unsafe_values() {
+        for raw in [
+            br#"{"version":1,"snapshot":{"exclude_paths":[""]}}"#.as_slice(),
+            br#"{"version":1,"snapshot":{"exclude_paths":["/etc/**"]}}"#.as_slice(),
+            br#"{"version":1,"snapshot":{"exclude_paths":["docs/../secret"]}}"#.as_slice(),
+            br#"{"version":1,"snapshot":{"exclude_paths":["docs/**\nnext"]}}"#.as_slice(),
+            br#"{"version":1,"snapshot":{"exclude_paths":["docs\\images/**"]}}"#.as_slice(),
+        ] {
+            assert!(
+                matches!(FactoryConfig::from_slice(raw), Err(PolicyError::Invalid(_))),
+                "pattern should be rejected: {}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+        let valid = FactoryConfig::from_slice(
+            br#"{"version":1,"snapshot":{"exclude_paths":["docs/images/**","*.png","**/*.lock"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(valid.snapshot.exclude_paths.len(), 3);
+    }
+
+    #[test]
+    fn snapshot_excluded_paths_match_globs_and_empty_list_matches_nothing() {
+        let patterns = vec![
+            "docs/images/**".to_string(),
+            "*.png".to_string(),
+            "**/*.lock".to_string(),
+        ];
+        assert!(is_snapshot_excluded("docs/images/a/b.png", &patterns));
+        assert!(is_snapshot_excluded("logo.png", &patterns));
+        assert!(is_snapshot_excluded("crates/app/Cargo.lock", &patterns));
+        assert!(!is_snapshot_excluded("docs/guide.md", &patterns));
+        assert!(!is_snapshot_excluded("src/logo.png", &patterns));
+        assert!(!is_snapshot_excluded("docs/images/a/b.png", &[]));
+        assert!(!is_snapshot_excluded("", &patterns));
+        assert!(!is_snapshot_excluded("/docs/images/a.png", &patterns));
+        assert!(!is_snapshot_excluded("docs/../images/a.png", &patterns));
     }
 
     #[test]

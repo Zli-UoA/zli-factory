@@ -20,7 +20,9 @@ use std::io::Read;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tar::Archive;
-use zli_factory_core::{ChangedFile, MAX_POLICY_FILE_BYTES};
+use zli_factory_core::{
+    is_snapshot_excluded, ChangedFile, FactoryConfig, Snapshot, MAX_POLICY_FILE_BYTES,
+};
 use zli_factory_worker::{CiCheck, CiStatus, TaskFile};
 
 const DEFAULT_API_BASE_URL: &str = "https://api.github.com";
@@ -40,6 +42,10 @@ const RETRY_BASE_DELAY: Duration = Duration::from_millis(100);
 const RETRY_MAX_DELAY: Duration = Duration::from_secs(2);
 /// `Retry-After` ヘッダを尊重するときの待ち時間上限。
 const RETRY_AFTER_MAX_DELAY: Duration = Duration::from_secs(10);
+/// リポジトリの tarball としてダウンロードする最大バイト数。
+const MAX_TARBALL_BYTES: u64 = 256 * 1024 * 1024;
+/// ストリームを読み取るときのチャンクサイズ。
+const STREAM_READ_CHUNK_BYTES: usize = 64 * 1024;
 
 type RetrySleeper = Arc<dyn Fn(Duration) + Send + Sync>;
 
@@ -101,6 +107,7 @@ pub struct GitHubForge {
     token_cache: Mutex<Option<CachedToken>>,
     retry_base_delay: Duration,
     retry_sleeper: RetrySleeper,
+    tarball_max_bytes: u64,
 }
 
 impl GitHubForge {
@@ -137,6 +144,7 @@ impl GitHubForge {
             token_cache: Mutex::new(None),
             retry_base_delay: RETRY_BASE_DELAY,
             retry_sleeper: Arc::new(|duration: Duration| std::thread::sleep(duration)),
+            tarball_max_bytes: MAX_TARBALL_BYTES,
         })
     }
 
@@ -147,6 +155,12 @@ impl GitHubForge {
     {
         self.retry_base_delay = Duration::from_millis(1);
         self.retry_sleeper = Arc::new(sleeper);
+        self
+    }
+
+    #[cfg(test)]
+    fn with_tarball_max_bytes(mut self, limit: u64) -> Self {
+        self.tarball_max_bytes = limit;
         self
     }
 
@@ -279,6 +293,26 @@ impl GitHubForge {
             .bytes()
             .map_err(|_| ForgeError("GitHub API のレスポンスを読み取れませんでした".to_string()))?;
         Ok(bytes.to_vec())
+    }
+
+    fn get_tarball(&self, url: &str, token: &str) -> Result<Vec<u8>, ForgeError> {
+        let response = self.send_request(
+            Method::GET,
+            url,
+            GITHUB_JSON_ACCEPT,
+            Some(token),
+            None,
+            RetryPolicy::Retryable,
+        )?;
+        let limit = self.tarball_max_bytes;
+        if let Some(length) = response.content_length() {
+            if length > limit {
+                return Err(ForgeError(format!(
+                    "GitHub の tarball サイズが上限 ({limit} バイト) を超えています"
+                )));
+            }
+        }
+        read_stream_limited(response, limit, "GitHub の tarball")
     }
 
     fn post_json<T: DeserializeOwned>(
@@ -574,10 +608,21 @@ impl Forge for GitHubForge {
         let raw_diff = self.get_bytes(&diff_url, GITHUB_DIFF_ACCEPT, &token)?;
 
         let policy_files = self.fetch_policy_files(repo, &base_sha, &token)?;
+        let snapshot = snapshot_config_from_files(&policy_files);
 
         let tarball_url = format!("{api_base}/repos/{repo}/tarball/{head_sha}");
-        let tarball = self.get_bytes(&tarball_url, GITHUB_JSON_ACCEPT, &token)?;
-        let repo_files = extract_head_snapshot(&tarball)?;
+        let tarball = self.get_tarball(&tarball_url, &token)?;
+        let mut force_include = HashSet::new();
+        for file in &policy_files {
+            force_include.insert(file.path.clone());
+        }
+        for file in &changed_files {
+            force_include.insert(file.path.clone());
+            if let Some(old_path) = &file.old_path {
+                force_include.insert(old_path.clone());
+            }
+        }
+        let repo_files = extract_head_snapshot(&tarball, &snapshot, &force_include)?;
         let ci_status = CiStatus::from_checks(
             self.fetch_check_runs(repo, &head_sha, &token)?
                 .into_iter()
@@ -948,9 +993,12 @@ impl Forge for GitHubForge {
         let base_sha = validate_sha(&commit.sha, "base branch の sha")?.to_string();
 
         let policy_files = self.fetch_policy_files(repo, &base_sha, &token)?;
+        let snapshot = snapshot_config_from_files(&policy_files);
         let tarball_url = format!("{api_base}/repos/{repo}/tarball/{base_sha}");
-        let tarball = self.get_bytes(&tarball_url, GITHUB_JSON_ACCEPT, &token)?;
-        let repo_files = extract_head_snapshot(&tarball)?;
+        let tarball = self.get_tarball(&tarball_url, &token)?;
+        let force_include: HashSet<String> =
+            policy_files.iter().map(|file| file.path.clone()).collect();
+        let repo_files = extract_head_snapshot(&tarball, &snapshot, &force_include)?;
 
         Ok(BuildBase {
             repo: repo.to_string(),
@@ -1782,13 +1830,51 @@ fn validate_repo_relative_path(path: &str) -> Result<(), ForgeError> {
     Ok(())
 }
 
-fn extract_head_snapshot(tarball: &[u8]) -> Result<Vec<TaskFile>, ForgeError> {
+fn snapshot_config_from_files(policy_files: &[TaskFile]) -> Snapshot {
+    policy_files
+        .iter()
+        .find(|file| file.path == ".agents/factory.json")
+        .and_then(|file| FactoryConfig::from_slice(&file.content).ok())
+        .map(|config| config.snapshot)
+        .unwrap_or_default()
+}
+
+fn read_stream_limited<R: Read>(
+    mut reader: R,
+    limit: u64,
+    label: &str,
+) -> Result<Vec<u8>, ForgeError> {
+    let mut bytes = Vec::new();
+    let mut buffer = [0u8; STREAM_READ_CHUNK_BYTES];
+    loop {
+        let read = reader
+            .read(&mut buffer)
+            .map_err(|_| ForgeError(format!("{label} を読み取れませんでした")))?;
+        if read == 0 {
+            break;
+        }
+        if (bytes.len() as u64).saturating_add(read as u64) > limit {
+            return Err(ForgeError(format!(
+                "{label} のサイズが上限 ({limit} バイト) を超えています"
+            )));
+        }
+        bytes.extend_from_slice(&buffer[..read]);
+    }
+    Ok(bytes)
+}
+
+fn extract_head_snapshot(
+    tarball: &[u8],
+    snapshot: &Snapshot,
+    force_include_paths: &HashSet<String>,
+) -> Result<Vec<TaskFile>, ForgeError> {
     let decoder = GzDecoder::new(tarball);
     let mut archive = Archive::new(decoder);
     let entries = archive
         .entries()
         .map_err(|_| ForgeError("head の tarball を読み取れませんでした".to_string()))?;
     let mut files = Vec::new();
+    let mut total_bytes: u64 = 0;
     for entry in entries {
         let mut entry = entry.map_err(|_| {
             ForgeError("head の tarball エントリを読み取れませんでした".to_string())
@@ -1811,10 +1897,27 @@ fn extract_head_snapshot(tarball: &[u8]) -> Result<Vec<TaskFile>, ForgeError> {
         let Some(relative) = relative else {
             continue;
         };
+        let force_include = force_include_paths.contains(&relative);
+        if !force_include && is_snapshot_excluded(&relative, &snapshot.exclude_paths) {
+            continue;
+        }
+        if entry.size() > snapshot.max_file_bytes {
+            continue;
+        }
         let mut content = Vec::new();
         entry.read_to_end(&mut content).map_err(|_| {
             ForgeError("head の tarball ファイルを読み取れませんでした".to_string())
         })?;
+        if content.len() as u64 > snapshot.max_file_bytes {
+            continue;
+        }
+        total_bytes = total_bytes.saturating_add(content.len() as u64);
+        if total_bytes > snapshot.max_total_bytes {
+            return Err(ForgeError(format!(
+                "スナップショットの総サイズが上限 ({} バイト) を超えています",
+                snapshot.max_total_bytes
+            )));
+        }
         files.push(TaskFile {
             path: relative,
             content,
@@ -2185,8 +2288,7 @@ mod tests {
         }
     }
 
-    fn build_head_tarball() -> Vec<u8> {
-        let prefix = format!("octo-demo-{HEAD_SHA}");
+    fn build_tarball_with_files(prefix: &str, files: Vec<(String, Vec<u8>)>) -> Vec<u8> {
         let encoder = GzEncoder::new(Vec::new(), Compression::default());
         let mut builder = tar::Builder::new(encoder);
 
@@ -2199,18 +2301,8 @@ mod tests {
             .append_data(&mut dir_header, format!("{prefix}/"), std::io::empty())
             .expect("append directory");
 
-        let files: Vec<(String, Vec<u8>)> = vec![
-            (format!("{prefix}/README.md"), b"hello head\n".to_vec()),
-            (
-                format!("{prefix}/src/app.js"),
-                b"console.log(1);\n".to_vec(),
-            ),
-            (
-                format!("{prefix}/.agents/factory.json"),
-                b"{\"version\":\"1\",\"head\":true}\n".to_vec(),
-            ),
-        ];
-        for (path, content) in files {
+        for (relative, content) in files {
+            let path = format!("{prefix}/{relative}");
             let mut header = tar::Header::new_gnu();
             header.set_entry_type(tar::EntryType::Regular);
             header.set_mode(0o644);
@@ -2233,6 +2325,21 @@ mod tests {
 
         let encoder = builder.into_inner().expect("finish tar");
         encoder.finish().expect("finish gzip")
+    }
+
+    fn build_head_tarball() -> Vec<u8> {
+        let prefix = format!("octo-demo-{HEAD_SHA}");
+        build_tarball_with_files(
+            &prefix,
+            vec![
+                ("README.md".to_string(), b"hello head\n".to_vec()),
+                ("src/app.js".to_string(), b"console.log(1);\n".to_vec()),
+                (
+                    ".agents/factory.json".to_string(),
+                    b"{\"version\":\"1\",\"head\":true}\n".to_vec(),
+                ),
+            ],
+        )
     }
 
     #[test]
@@ -4173,6 +4280,344 @@ mod tests {
             assert!(!message.contains("PRIVATE KEY"));
             assert!(!message.contains(&pkcs8_pem));
         }
+    }
+
+    #[test]
+    fn extract_head_snapshot_treats_zero_max_file_bytes_as_zero_byte_limit() {
+        let tarball = build_tarball_with_files(
+            "prefix",
+            vec![
+                ("empty.txt".to_string(), Vec::new()),
+                ("nonempty.txt".to_string(), b"x".to_vec()),
+            ],
+        );
+        let snapshot = Snapshot {
+            exclude_paths: Vec::new(),
+            max_file_bytes: 0,
+            max_total_bytes: 1024,
+        };
+        let files = extract_head_snapshot(&tarball, &snapshot, &HashSet::new()).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "empty.txt");
+        assert!(files[0].content.is_empty());
+
+        let zero_total = Snapshot {
+            exclude_paths: Vec::new(),
+            max_file_bytes: 1024,
+            max_total_bytes: 0,
+        };
+        let error = extract_head_snapshot(&tarball, &zero_total, &HashSet::new())
+            .expect_err("non-empty total must exceed zero limit");
+        assert!(error.to_string().contains("総サイズ"));
+    }
+
+    #[test]
+    fn fetch_build_base_applies_snapshot_policy_and_force_includes_policy_files() {
+        let (pkcs8_pem, _) = test_key_pems();
+        let policy = r#"{
+            "version": 1,
+            "agents": {"build": true},
+            "snapshot": {
+                "exclude_paths": ["docs/images/**", "**/*.lock", ".agents/**"],
+                "max_file_bytes": 512,
+                "max_total_bytes": 4096
+            }
+        }"#;
+        let factory_config = policy.as_bytes().to_vec();
+        let tarball = build_tarball_with_files(
+            &format!("octo-demo-{BASE_SHA}"),
+            vec![
+                (".agents/factory.json".to_string(), factory_config.clone()),
+                ("docs/images/photo.png".to_string(), b"png".to_vec()),
+                ("crates/app/Cargo.lock".to_string(), b"lock".to_vec()),
+                ("src/app.js".to_string(), b"console.log(1);\n".to_vec()),
+                ("assets/big.bin".to_string(), vec![b'x'; 513]),
+                ("empty.txt".to_string(), Vec::new()),
+            ],
+        );
+        let tree_json = json!({
+            "tree": [
+                {
+                    "path": ".agents/factory.json",
+                    "mode": "100644",
+                    "type": "blob",
+                    "sha": BLOB_FACTORY_CONFIG,
+                    "size": factory_config.len(),
+                }
+            ],
+            "truncated": false,
+        });
+        let blob_factory_json = json!({
+            "content": base64_with_newline(policy.as_bytes()),
+            "encoding": "base64",
+        });
+        let server = MockServer::start(move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/app/installations/777/access_tokens") => MockResponse::json(
+                    200,
+                    json!({"token": TOKEN, "expires_at": "2099-01-01T00:00:00Z"}),
+                ),
+                ("GET", "/repos/octo/demo/commits/main") => {
+                    MockResponse::json(200, json!({"sha": BASE_SHA}))
+                }
+                ("GET", p) if p == format!("/repos/octo/demo/git/trees/{BASE_SHA}?recursive=1") => {
+                    MockResponse::json(200, tree_json.clone())
+                }
+                ("GET", p) if p == format!("/repos/octo/demo/git/blobs/{BLOB_FACTORY_CONFIG}") => {
+                    MockResponse::json(200, blob_factory_json.clone())
+                }
+                ("GET", p) if p == format!("/repos/octo/demo/tarball/{BASE_SHA}") => {
+                    MockResponse::bytes(200, tarball.clone())
+                }
+                _ => MockResponse::text(404, "unexpected request"),
+            }
+        });
+        let forge = GitHubForge::new(test_config(&server, pkcs8_pem)).expect("construct forge");
+        let base = forge
+            .fetch_build_base("octo/demo", "main")
+            .expect("fetch build base");
+
+        assert_eq!(base.policy_files.len(), 1);
+        assert_eq!(base.policy_files[0].path, ".agents/factory.json");
+        let paths: Vec<&str> = base
+            .repo_files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            vec![".agents/factory.json", "src/app.js", "empty.txt"]
+        );
+        assert_eq!(base.repo_files[0].content, factory_config);
+        assert_eq!(base.repo_files[2].content, Vec::<u8>::new());
+    }
+
+    #[test]
+    fn fetch_review_force_includes_changed_files_even_if_excluded() {
+        let (pkcs8_pem, _) = test_key_pems();
+        let policy = r#"{
+            "version": 1,
+            "agents": {"review": true},
+            "snapshot": {
+                "exclude_paths": ["docs/images/**", ".agents/**"],
+                "max_file_bytes": 512,
+                "max_total_bytes": 4096
+            }
+        }"#;
+        let factory_config = policy.as_bytes().to_vec();
+        let tarball = build_tarball_with_files(
+            &format!("octo-demo-{HEAD_SHA}"),
+            vec![
+                (".agents/factory.json".to_string(), factory_config.clone()),
+                ("docs/images/changed.png".to_string(), b"changed".to_vec()),
+                ("docs/images/old-name.png".to_string(), b"old".to_vec()),
+                ("docs/images/renamed.png".to_string(), b"renamed".to_vec()),
+                ("docs/images/too-big.png".to_string(), vec![b'z'; 513]),
+                (
+                    "docs/images/unrelated.png".to_string(),
+                    b"unrelated".to_vec(),
+                ),
+                ("src/app.js".to_string(), b"app\n".to_vec()),
+                ("src/other.js".to_string(), b"other\n".to_vec()),
+            ],
+        );
+        let changed_files = json!([
+            {"filename": "docs/images/changed.png", "status": "added"},
+            {
+                "filename": "docs/images/renamed.png",
+                "previous_filename": "docs/images/old-name.png",
+                "status": "renamed"
+            },
+            {"filename": "docs/images/too-big.png", "status": "added"},
+            {"filename": "src/app.js", "status": "modified"}
+        ]);
+        let tree_json = json!({
+            "tree": [
+                {
+                    "path": ".agents/factory.json",
+                    "mode": "100644",
+                    "type": "blob",
+                    "sha": BLOB_FACTORY_CONFIG,
+                    "size": factory_config.len(),
+                }
+            ],
+            "truncated": false,
+        });
+        let blob_factory_json = json!({
+            "content": base64_with_newline(policy.as_bytes()),
+            "encoding": "base64",
+        });
+        let server = MockServer::start(move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/app/installations/777/access_tokens") => MockResponse::json(
+                    200,
+                    json!({"token": TOKEN, "expires_at": "2099-01-01T00:00:00Z"}),
+                ),
+                ("GET", "/repos/octo/demo/pulls/7") => MockResponse::json(
+                    200,
+                    json!({
+                        "head": {"sha": HEAD_SHA},
+                        "base": {"sha": BASE_SHA},
+                    }),
+                ),
+                ("GET", p) if p == format!("/repos/octo/demo/compare/{BASE_SHA}...{HEAD_SHA}") => {
+                    MockResponse::json(200, json!({"merge_base_commit": {"sha": MERGE_BASE_SHA}}))
+                }
+                ("GET", p)
+                    if p == format!("/repos/octo/demo/compare/{MERGE_BASE_SHA}...{HEAD_SHA}") =>
+                {
+                    if request.header("accept") == Some(GITHUB_DIFF_ACCEPT) {
+                        MockResponse::bytes(200, RAW_DIFF.to_vec())
+                    } else {
+                        MockResponse::text(406, "diff accept header required")
+                    }
+                }
+                ("GET", "/repos/octo/demo/pulls/7/files?per_page=100&page=1") => {
+                    MockResponse::json(200, changed_files.clone())
+                }
+                ("GET", p) if p == format!("/repos/octo/demo/git/trees/{BASE_SHA}?recursive=1") => {
+                    MockResponse::json(200, tree_json.clone())
+                }
+                ("GET", p) if p == format!("/repos/octo/demo/git/blobs/{BLOB_FACTORY_CONFIG}") => {
+                    MockResponse::json(200, blob_factory_json.clone())
+                }
+                ("GET", p) if p == format!("/repos/octo/demo/tarball/{HEAD_SHA}") => {
+                    MockResponse::bytes(200, tarball.clone())
+                }
+                ("GET", p)
+                    if p == format!(
+                        "/repos/octo/demo/commits/{HEAD_SHA}/check-runs?per_page=100&page=1"
+                    ) =>
+                {
+                    MockResponse::json(200, json!({"total_count": 0, "check_runs": []}))
+                }
+                _ => MockResponse::text(404, "unexpected request"),
+            }
+        });
+        let forge = GitHubForge::new(test_config(&server, pkcs8_pem)).expect("construct forge");
+        let review = forge.fetch_review("octo/demo", 7).expect("fetch review");
+
+        assert_eq!(review.changed_files.len(), 4);
+        let paths: Vec<&str> = review
+            .repo_files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                ".agents/factory.json",
+                "docs/images/changed.png",
+                "docs/images/old-name.png",
+                "docs/images/renamed.png",
+                "src/app.js",
+                "src/other.js",
+            ]
+        );
+        assert!(!paths.contains(&"docs/images/unrelated.png"));
+        assert!(!paths.contains(&"docs/images/too-big.png"));
+    }
+
+    #[test]
+    fn fetch_build_base_rejects_total_size_over_limit_without_leaking_content() {
+        let (pkcs8_pem, _) = test_key_pems();
+        let chunk = format!("SECRET_MARKER_{}", "A".repeat(500)).into_bytes();
+        let tarball = build_tarball_with_files(
+            &format!("octo-demo-{BASE_SHA}"),
+            vec![
+                ("a.txt".to_string(), chunk.clone()),
+                ("b.txt".to_string(), chunk.clone()),
+            ],
+        );
+        let max_total_bytes = tarball.len() as u64 + 8;
+        assert!(max_total_bytes < (chunk.len() * 2) as u64);
+        let policy = format!(
+            r#"{{"version":1,"agents":{{"build":true}},"snapshot":{{"max_file_bytes":4096,"max_total_bytes":{max_total_bytes}}}}}"#
+        );
+        let factory_config = policy.as_bytes().to_vec();
+        let tree_json = json!({
+            "tree": [
+                {
+                    "path": ".agents/factory.json",
+                    "mode": "100644",
+                    "type": "blob",
+                    "sha": BLOB_FACTORY_CONFIG,
+                    "size": factory_config.len(),
+                }
+            ],
+            "truncated": false,
+        });
+        let blob_factory_json = json!({
+            "content": base64_with_newline(policy.as_bytes()),
+            "encoding": "base64",
+        });
+        let server = MockServer::start(move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/app/installations/777/access_tokens") => MockResponse::json(
+                    200,
+                    json!({"token": TOKEN, "expires_at": "2099-01-01T00:00:00Z"}),
+                ),
+                ("GET", "/repos/octo/demo/commits/main") => {
+                    MockResponse::json(200, json!({"sha": BASE_SHA}))
+                }
+                ("GET", p) if p == format!("/repos/octo/demo/git/trees/{BASE_SHA}?recursive=1") => {
+                    MockResponse::json(200, tree_json.clone())
+                }
+                ("GET", p) if p == format!("/repos/octo/demo/git/blobs/{BLOB_FACTORY_CONFIG}") => {
+                    MockResponse::json(200, blob_factory_json.clone())
+                }
+                ("GET", p) if p == format!("/repos/octo/demo/tarball/{BASE_SHA}") => {
+                    MockResponse::bytes(200, tarball.clone())
+                }
+                _ => MockResponse::text(404, "unexpected request"),
+            }
+        });
+        let forge = GitHubForge::new(test_config(&server, pkcs8_pem)).expect("construct forge");
+        let error = forge
+            .fetch_build_base("octo/demo", "main")
+            .expect_err("total size over limit must fail");
+        let message = error.to_string();
+        assert!(message.contains("総サイズ"));
+        assert!(!message.contains("SECRET_MARKER"));
+        assert!(!message.contains("AAAA"));
+    }
+
+    #[test]
+    fn tarball_download_limit_rejects_large_content_length_and_stream() {
+        let (pkcs8_pem, _) = test_key_pems();
+        let within = read_stream_limited(std::io::Cursor::new(vec![b'a'; 10]), 10, "tarball")
+            .expect("within limit");
+        assert_eq!(within.len(), 10);
+        let error = read_stream_limited(std::io::Cursor::new(vec![b'a'; 11]), 10, "tarball")
+            .expect_err("stream over limit must fail");
+        assert!(error.to_string().contains("上限"));
+
+        let tree_json = json!({"tree": [], "truncated": false});
+        let server = MockServer::start(move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/app/installations/777/access_tokens") => MockResponse::json(
+                    200,
+                    json!({"token": TOKEN, "expires_at": "2099-01-01T00:00:00Z"}),
+                ),
+                ("GET", "/repos/octo/demo/commits/main") => {
+                    MockResponse::json(200, json!({"sha": BASE_SHA}))
+                }
+                ("GET", p) if p == format!("/repos/octo/demo/git/trees/{BASE_SHA}?recursive=1") => {
+                    MockResponse::json(200, tree_json.clone())
+                }
+                ("GET", p) if p == format!("/repos/octo/demo/tarball/{BASE_SHA}") => {
+                    MockResponse::bytes(200, vec![b'x'; 64])
+                }
+                _ => MockResponse::text(404, "unexpected request"),
+            }
+        });
+        let forge = GitHubForge::new(test_config(&server, pkcs8_pem))
+            .expect("construct forge")
+            .with_tarball_max_bytes(16);
+        let error = forge
+            .fetch_build_base("octo/demo", "main")
+            .expect_err("content length over limit must fail");
+        assert!(error.to_string().contains("上限"));
     }
 
     #[test]

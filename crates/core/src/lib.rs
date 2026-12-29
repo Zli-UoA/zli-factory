@@ -5,9 +5,10 @@ pub mod review;
 pub mod secret;
 
 pub use policy::{
-    is_allowed_path, is_protected_path, path_matches_glob, validate_auto_merge_config,
-    validate_build_config, validate_plan_config, validate_review_config, Checks, FactoryConfig,
-    Limits, PolicyError, PolicyStatus, ReviewCheck, VerifyCheck,
+    is_allowed_path, is_protected_path, is_snapshot_excluded, path_matches_glob,
+    validate_auto_merge_config, validate_build_config, validate_plan_config,
+    validate_review_config, Checks, FactoryConfig, Limits, PolicyError, PolicyStatus, ReviewCheck,
+    Snapshot, VerifyCheck, DEFAULT_SNAPSHOT_MAX_FILE_BYTES, DEFAULT_SNAPSHOT_MAX_TOTAL_BYTES,
 };
 pub use review::{
     review_schema, validate_review_result, ChangedFile, Finding, ReviewResult, Severity,
