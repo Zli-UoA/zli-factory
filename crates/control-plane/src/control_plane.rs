@@ -1958,25 +1958,41 @@ impl ControlPlane {
                 duplicate: true,
             });
         }
-        {
+        let recorded_issue_numbers: Vec<u64> = {
             let state = self.state.lock().unwrap();
-            if let Some(record) = state
+            state
                 .feedback
                 .iter()
-                .find(|record| record.repo == repo && record.fingerprint == fingerprint)
-            {
-                if open_issues
-                    .iter()
-                    .any(|issue| issue.state == "open" && issue.number == record.issue_number)
-                {
-                    return Ok(FeedbackSubmitResponse {
-                        repo: repo.to_string(),
-                        issue_number: record.issue_number,
-                        category,
-                        duplicate: true,
-                    });
-                }
+                .filter(|record| record.repo == repo && record.fingerprint == fingerprint)
+                .map(|record| record.issue_number)
+                .collect()
+        };
+        for issue_number in recorded_issue_numbers {
+            let open_in_list = open_issues
+                .iter()
+                .any(|issue| issue.state == "open" && issue.number == issue_number);
+            let still_open = if open_in_list {
+                true
+            } else {
+                // GitHub の open Issue 一覧は作成直後に新 Issue を返さないことがあるため、
+                // 状態 DB の記録がある場合は個別取得で open / closed を確認する。
+                self.forge
+                    .fetch_issue(repo, issue_number)
+                    .map_err(|err| ControlPlaneError::Forge(err.to_string()))?
+                    .state
+                    == "open"
+            };
+            if still_open {
+                return Ok(FeedbackSubmitResponse {
+                    repo: repo.to_string(),
+                    issue_number,
+                    category,
+                    duplicate: true,
+                });
             }
+        }
+        {
+            let state = self.state.lock().unwrap();
             let day = now / 86_400;
             let worker_count = state
                 .feedback
@@ -12424,6 +12440,46 @@ mod tests {
                 number: 77,
                 title: "[feedback] 重複テスト".to_string(),
                 body: format!("手動で作られた Issue\n{}\n", feedback_marker(&fingerprint)),
+                state: "closed".to_string(),
+                labels: Vec::new(),
+            },
+        );
+        let reopened = plane.submit_feedback(FEEDBACK_TOKEN, request).unwrap();
+        assert!(!reopened.duplicate);
+        assert_ne!(reopened.issue_number, first.issue_number);
+        assert_eq!(forge.created_issues().len(), 2);
+    }
+
+    #[test]
+    fn feedback_submit_dedups_via_state_and_direct_fetch_when_open_list_is_stale() {
+        let (forge, _clock, plane) = setup_feedback();
+        let request = feedback_request(FEEDBACK_REPO, "一覧遅延の重複", "同じ本文");
+        let first = plane
+            .submit_feedback(FEEDBACK_TOKEN, request.clone())
+            .unwrap();
+        assert!(!first.duplicate);
+
+        // 作成直後の open Issue 一覧にまだ現れない状態を再現する。
+        forge.set_issue_hidden_from_open_list(FEEDBACK_REPO, first.issue_number, true);
+        let second = plane
+            .submit_feedback(FEEDBACK_TOKEN, request.clone())
+            .unwrap();
+        assert!(second.duplicate);
+        assert_eq!(second.issue_number, first.issue_number);
+        assert_eq!(forge.created_issues().len(), 1);
+
+        // 個別取得で closed と分かれば再報告できる。
+        let created = forge
+            .created_issues()
+            .into_iter()
+            .find(|issue| issue.number == first.issue_number)
+            .expect("first feedback issue");
+        forge.put_issue(
+            FEEDBACK_REPO,
+            ForgeIssue {
+                number: created.number,
+                title: created.title,
+                body: created.body,
                 state: "closed".to_string(),
                 labels: Vec::new(),
             },

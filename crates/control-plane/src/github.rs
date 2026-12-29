@@ -915,6 +915,35 @@ impl Forge for GitHubForge {
         self.fetch_open_issues_pages(repo, None)
     }
 
+    fn fetch_issue(&self, repo: &str, issue_number: u64) -> Result<ForgeIssue, ForgeError> {
+        validate_repo(repo)?;
+        if issue_number == 0 {
+            return Err(ForgeError(
+                "issue_number は 1 以上でなければなりません".to_string(),
+            ));
+        }
+        let token = self.installation_token()?;
+        let url = format!(
+            "{}/repos/{repo}/issues/{issue_number}",
+            self.config.api_base_url
+        );
+        let item: OpenIssueResponse = self.get_json(&url, GITHUB_JSON_ACCEPT, &token)?;
+        let labels = item
+            .labels
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|label| label.name)
+            .filter(|name| !name.is_empty())
+            .collect();
+        Ok(ForgeIssue {
+            number: item.number,
+            title: item.title,
+            body: item.body.unwrap_or_default(),
+            state: item.state,
+            labels,
+        })
+    }
+
     fn fetch_open_issues_with_label(
         &self,
         repo: &str,
@@ -3458,6 +3487,38 @@ mod tests {
             ),
             1
         );
+    }
+
+    #[test]
+    fn fetch_issue_returns_closed_issue_by_number() {
+        let (pkcs8_pem, _) = test_key_pems();
+        let server =
+            MockServer::start(
+                |request| match (request.method.as_str(), request.path.as_str()) {
+                    ("POST", "/app/installations/777/access_tokens") => MockResponse::json(
+                        200,
+                        json!({"token": TOKEN, "expires_at": "2099-01-01T00:00:00Z"}),
+                    ),
+                    ("GET", "/repos/octo/demo/issues/51") => MockResponse::json(
+                        200,
+                        json!({
+                            "number": 51,
+                            "title": "[feedback] 不具合",
+                            "body": "本文",
+                            "state": "closed",
+                            "labels": [{"name": "bug"}],
+                        }),
+                    ),
+                    _ => MockResponse::text(404, "unexpected request"),
+                },
+            );
+        let forge = GitHubForge::new(test_config(&server, pkcs8_pem)).expect("construct forge");
+        let issue = forge.fetch_issue("octo/demo", 51).expect("fetch issue");
+        assert_eq!(issue.number, 51);
+        assert_eq!(issue.title, "[feedback] 不具合");
+        assert_eq!(issue.body, "本文");
+        assert_eq!(issue.state, "closed");
+        assert_eq!(issue.labels, vec!["bug"]);
     }
 
     #[test]
