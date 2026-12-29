@@ -12805,7 +12805,13 @@ mod tests {
         {
             let mut state = plane.state.lock().unwrap();
             let task = state.tasks.get_mut(&plan.task_id).unwrap();
-            task.plan.as_mut().unwrap().outcome.as_mut().unwrap().posted_at = 0;
+            task.plan
+                .as_mut()
+                .unwrap()
+                .outcome
+                .as_mut()
+                .unwrap()
+                .posted_at = 0;
         }
 
         clock.advance(40);

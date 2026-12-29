@@ -1665,31 +1665,33 @@ mod tests {
 
     #[test]
     fn metrics_text_and_json_include_ci_revert_and_human_intervention_breakdown() {
-        let mut report = MetricsReport::default();
-        report.repo = Some("Zli-UoA/zoo2".to_string());
-        report.generated_at = 1_234;
-        report.ci_failures = zli_factory_worker::CiFailureMetrics {
-            total: 4,
-            evaluated: 2,
-            success: 1,
-            failure: 1,
-            pending: 1,
-            unknown: 0,
-            none: 1,
-            failure_rate_bps: 5_000,
-        };
-        report.reverts = zli_factory_worker::RevertMetrics {
-            merged: 3,
-            reverted: 2,
-            revert_rate_bps: 6_666,
-        };
-        report.human_intervention = zli_factory_worker::HumanInterventionMetrics {
-            completed_samples: 2,
-            total_wait_secs: 90,
-            average_wait_secs: 45,
-            max_wait_secs: 60,
-            unresolved: 1,
-            longest_unresolved_wait_secs: 25,
+        let report = MetricsReport {
+            repo: Some("Zli-UoA/zoo2".to_string()),
+            generated_at: 1_234,
+            ci_failures: zli_factory_worker::CiFailureMetrics {
+                total: 4,
+                evaluated: 2,
+                success: 1,
+                failure: 1,
+                pending: 1,
+                unknown: 0,
+                none: 1,
+                failure_rate_bps: 5_000,
+            },
+            reverts: zli_factory_worker::RevertMetrics {
+                merged: 3,
+                reverted: 2,
+                revert_rate_bps: 6_666,
+            },
+            human_intervention: zli_factory_worker::HumanInterventionMetrics {
+                completed_samples: 2,
+                total_wait_secs: 90,
+                average_wait_secs: 45,
+                max_wait_secs: 60,
+                unresolved: 1,
+                longest_unresolved_wait_secs: 25,
+            },
+            ..Default::default()
         };
 
         let text = format_metrics(&report);
