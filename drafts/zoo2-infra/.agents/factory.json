@@ -1,0 +1,57 @@
+{
+  "version": 1,
+  "agents": {
+    "review": true,
+    "sweep": true,
+    "triage": false,
+    "plan": false,
+    "build": false,
+    "fix": false
+  },
+  "workers": {
+    "allowed_owners": [],
+    "allowed_agents": [],
+    "allowed_tiers": []
+  },
+  "protected_paths": [
+    ".sops.yaml",
+    "**/*.sops.yaml",
+    "kubernetes/**",
+    "terraform/**",
+    "nix/**",
+    "workers/**",
+    "images/**",
+    "scripts/**",
+    "flake.nix",
+    "flake.lock",
+    "docs/secrets.md",
+    "docs/operations.md"
+  ],
+  "auto_merge": {
+    "enabled": false,
+    "allow_paths": [],
+    "allowed_task_types": [],
+    "required_checks": []
+  },
+  "limits": {
+    "task_timeout_minutes": 60,
+    "max_attempts": 2,
+    "max_fix_rounds": 2,
+    "max_tasks_per_worker_per_day": 5,
+    "max_concurrent_tasks_per_worker": 1,
+    "max_changed_files": 10
+  },
+  "checks": {
+    "review": {
+      "require_strong_tier": true
+    },
+    "verify": {
+      "required": false
+    }
+  },
+  "snapshot": {
+    "exclude_paths": [],
+    "max_file_bytes": 2097152,
+    "max_total_bytes": 67108864
+  }
+}

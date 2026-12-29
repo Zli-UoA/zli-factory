@@ -88,6 +88,24 @@
   "checks": {
     "review": {
       "require_strong_tier": true
+    },
+    "verify": {
+      "required": false
     }
+  },
+  "snapshot": {
+    "exclude_paths": [
+      "docs/images/**",
+      "**/*.png",
+      "**/*.jpg",
+      "**/*.jpeg",
+      "**/*.gif",
+      "**/*.webp",
+      "frontend/public/emojibase-data/**",
+      "ios/Sources/Resources/emoji-kitchen.json",
+      "frontend/src/lib/emoji/emoji-kitchen.json"
+    ],
+    "max_file_bytes": 2097152,
+    "max_total_bytes": 67108864
   }
 }

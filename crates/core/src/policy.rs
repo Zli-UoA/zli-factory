@@ -366,6 +366,7 @@ mod tests {
     use super::*;
 
     const DRAFT: &str = include_str!("../../../drafts/zoo2/.agents/factory.json");
+    const DRAFT_INFRA: &str = include_str!("../../../drafts/zoo2-infra/.agents/factory.json");
 
     #[test]
     fn draft_policy_is_valid_and_enables_review() {
@@ -373,6 +374,23 @@ mod tests {
             validate_review_config(Some(DRAFT.as_bytes())).unwrap(),
             PolicyStatus::Enabled
         );
+        let config = FactoryConfig::from_slice(DRAFT.as_bytes()).unwrap();
+        assert!(config
+            .snapshot
+            .exclude_paths
+            .iter()
+            .any(|p| p == "docs/images/**"));
+        assert_eq!(config.snapshot.max_total_bytes, 64 * 1024 * 1024);
+    }
+
+    #[test]
+    fn draft_infra_policy_is_valid_and_stays_read_only() {
+        let config = FactoryConfig::from_slice(DRAFT_INFRA.as_bytes()).unwrap();
+        assert!(config.agents.review);
+        assert!(!config.agents.plan);
+        assert!(!config.agents.build);
+        assert!(!config.auto_merge.enabled);
+        assert_eq!(config.snapshot.max_file_bytes, 2 * 1024 * 1024);
     }
 
     #[test]
