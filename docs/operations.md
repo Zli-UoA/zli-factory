@@ -113,6 +113,35 @@
 
 滞留タスクの確認は `GET /api/admin/queue` と `GET /api/admin/metrics` の `queue`、監査イベント `lease_expired` / `task_stalled` を使う。CLI では `zli-factory admin metrics` の `queue_stalled` と `queue_stalled_task` に表示される。滞留の判定基準は上記「キュー状態」を参照する。
 
+## スナップショットの上限と除外
+
+大きなリポジトリでタスク配布が破綻しないよう、base ポリシーの `snapshot` でタスクの `repo/` スナップショットを制御できる。
+
+```json
+{
+  "snapshot": {
+    "exclude_paths": ["docs/images/**", "**/*.png"],
+    "max_file_bytes": 2097152,
+    "max_total_bytes": 67108864
+  }
+}
+```
+
+- 既定値は `exclude_paths` が空、`max_file_bytes` が 2 MiB（2097152）、`max_total_bytes` が 64 MiB（67108864）
+- `exclude_paths` は glob（`*` は `/` 以外、`**` は `/` を含む）。パスは安全な相対パスとして解釈できない場合はポリシー不正になる。`**/*.lock` はルート直下の `Cargo.lock` には一致しないため、必要なら `*.lock` も併記する
+- 除外とサイズ省略は build 作業ツリーと plan 調査スナップショットに適用される。PR の変更ファイルと `.agents/factory.json` などのポリシーファイルは除外対象でもレビュー・検証のためスナップショットに含める（`max_file_bytes` は適用される）
+- 展開後の合計サイズが `max_total_bytes` を超える場合、または tarball がダウンロード上限（256 MiB）を超える場合は fail closed でエラーになり、タスクは作成されない。内容はエラーに含まれない
+- 事前ゲートと plan の自動承認は `exclude_paths` に一致するパスを許可しない。除外したパスを変更する計画や PR は人間へエスカレーションされる
+- `zoo2` のように画像・生成物が多いリポジトリでは、まず `snapshot.exclude_paths` で大きなアセットを除外し、メトリクスや実タスクで `max_total_bytes` 内に収まるか確認する。草案は `drafts/zoo2/.agents/factory.json` を参照
+- ポリシーに `snapshot` を書かない既存リポジトリは既定値で動く。明示的に `0` を指定した場合は既定値に戻さず 0 バイト上限として扱う
+
+## 複数リポジトリの運用
+
+- 制御盤の `--sweep-repo` は複数指定できる。Issue ポーリング・auto-merge 判定・スイープは指定したリポジトリごとに実行される
+- base ポリシーは各リポジトリの default branch の `.agents/factory.json` から読む。導入初期はリポジトリごとに `agents.build` / `auto_merge.enabled` を小さく始め、`docs/repo-onboarding.md` の段階に従う
+- GitHub App は対象リポジトリだけにインストールし、必要権限を最小にする。private リポジトリ（`zoo2-infra` など）はデータがタスクパッケージ経由でメンバーマシンと LLM へ送信され得ることを確認してから有効化する。草案は `drafts/zoo2-infra/.agents/factory.json` を参照
+- `GET /api/admin/metrics?repo=<owner>/<repo>` でリポジトリ別の集計を確認できる。フィードバック送信先も対象リポジトリの形式と GitHub App の権限に従う
+
 ## 周期ログの重複抑制
 
 - Issue ポーリングの `issue-poll <repo>: plan を実行しません: <reason>` は、同じリポジトリで同じ無効理由が続いている間は出力しない。無効理由が変わったとき、または plan が有効に戻った後に再び無効になったときだけ出力する
