@@ -558,6 +558,16 @@ mod tests {
             Some(&1)
         );
         assert_eq!(report.workers.total, 2);
+        // 新フィールドを含まない旧形式の応答も既定値でデシリアライズできる
+        assert_eq!(
+            report.ci_failures,
+            zli_factory_worker::CiFailureMetrics::default()
+        );
+        assert_eq!(report.reverts, zli_factory_worker::RevertMetrics::default());
+        assert_eq!(
+            report.human_intervention,
+            zli_factory_worker::HumanInterventionMetrics::default()
+        );
         let raw = handle.join().unwrap();
         let (head, _) = raw.split_once("\r\n\r\n").unwrap();
         assert_eq!(
@@ -577,6 +587,73 @@ mod tests {
             head.lines().next().unwrap(),
             "GET /api/admin/metrics HTTP/1.1"
         );
+    }
+
+    #[test]
+    fn admin_metrics_deserializes_new_metric_fields() {
+        let body = r#"{
+            "repo": null,
+            "generated_at": 2000,
+            "audit_events": 0,
+            "audit_event_kinds": {},
+            "first_event_at": null,
+            "last_event_at": null,
+            "builds": {
+                "total": 0, "merged": 0, "escalated": 0, "pr_created": 0,
+                "pr_updated": 0, "queued": 0, "running": 0, "failed": 0,
+                "cancelled": 0, "by_status": {},
+                "fix_rounds_total": 0, "fix_tasks": 0
+            },
+            "plans": {
+                "total": 0, "auto_approved": 0, "awaiting_human": 0, "running": 0,
+                "queued": 0, "failed": 0, "cancelled": 0, "by_status": {}
+            },
+            "reviews": {
+                "total": 0, "pass": 0, "changes_required": 0, "needs_human": 0,
+                "abstain": 0, "by_verdict": {},
+                "first_posted_at": null, "last_posted_at": null
+            },
+            "verify": {
+                "total": 0, "pass": 0, "changes_required": 0, "needs_human": 0,
+                "abstain": 0, "by_verdict": {},
+                "first_posted_at": null, "last_posted_at": null
+            },
+            "auto_merge": {"merged": 0, "escalated": 0, "pending": 0, "other": 0},
+            "ci_failures": {
+                "total": 5, "evaluated": 3, "success": 1, "failure": 2,
+                "pending": 1, "unknown": 0, "none": 1, "failure_rate_bps": 6666
+            },
+            "reverts": {"merged": 3, "reverted": 1, "revert_rate_bps": 3333},
+            "human_intervention": {
+                "completed_samples": 2, "total_wait_secs": 90,
+                "average_wait_secs": 45, "max_wait_secs": 60,
+                "unresolved": 1, "longest_unresolved_wait_secs": 25
+            },
+            "queue": {
+                "queued": 0, "running": 0, "waiting_for_worker_limit": 0,
+                "waiting_reasons": {}
+            },
+            "workers": {
+                "total": 0, "active_workers": 0, "active_tasks": 0, "paused": 0,
+                "limit_blocked": 0, "daily_limit_reached": 0,
+                "concurrent_limit_reached": 0
+            }
+        }"#;
+        let (url, handle) = mock_server("200 OK", body);
+        let client = ApiClient::new(&url, "admin-token-value").unwrap();
+        let report = client.metrics(None).unwrap();
+        handle.join().unwrap();
+
+        assert_eq!(report.ci_failures.total, 5);
+        assert_eq!(report.ci_failures.evaluated, 3);
+        assert_eq!(report.ci_failures.failure, 2);
+        assert_eq!(report.ci_failures.failure_rate_bps, 6_666);
+        assert_eq!(report.reverts.merged, 3);
+        assert_eq!(report.reverts.reverted, 1);
+        assert_eq!(report.reverts.revert_rate_bps, 3_333);
+        assert_eq!(report.human_intervention.completed_samples, 2);
+        assert_eq!(report.human_intervention.average_wait_secs, 45);
+        assert_eq!(report.human_intervention.longest_unresolved_wait_secs, 25);
     }
 
     #[test]

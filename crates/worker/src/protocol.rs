@@ -334,6 +334,70 @@ pub struct WorkerMetrics {
     pub concurrent_limit_reached: usize,
 }
 
+/// auto-merge 判定時に観測した PR head ごとの CI 状態の集計。
+/// 失敗率は success / failure を分母にした basis points（0〜10000）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CiFailureMetrics {
+    /// 観測した PR head の総数（success / failure / pending / unknown / none の合計）。
+    #[serde(default)]
+    pub total: usize,
+    /// 失敗率の分母。success または failure と確定した PR head 数。
+    #[serde(default)]
+    pub evaluated: usize,
+    #[serde(default)]
+    pub success: usize,
+    #[serde(default)]
+    pub failure: usize,
+    #[serde(default)]
+    pub pending: usize,
+    #[serde(default)]
+    pub unknown: usize,
+    #[serde(default)]
+    pub none: usize,
+    /// failure / evaluated * 10000。evaluated が 0 のときは 0。
+    #[serde(default)]
+    pub failure_rate_bps: u32,
+}
+
+/// auto-merge でマージされた PR と revert 検出結果の集計。
+/// revert 率はマージ済み PR を母数にした basis points（0〜10000）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevertMetrics {
+    /// auto-merge でマージされた PR の母数。
+    #[serde(default)]
+    pub merged: usize,
+    /// revert PR と照合できたマージ済み PR の件数。
+    #[serde(default)]
+    pub reverted: usize,
+    /// reverted / merged * 10000。merged が 0 のときは 0。
+    #[serde(default)]
+    pub revert_rate_bps: u32,
+}
+
+/// plan の awaiting_human からリンク済み build の build_task_queued までの承認待ち時間。
+/// 人間の実際の作業時間ではなく代理指標。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HumanInterventionMetrics {
+    /// 承認待ちが完了して build が投入されたサンプル数。
+    #[serde(default)]
+    pub completed_samples: usize,
+    /// 完了サンプルの待ち時間合計（秒）。
+    #[serde(default)]
+    pub total_wait_secs: u64,
+    /// 完了サンプルの平均待ち時間（秒）。サンプル 0 のときは 0。
+    #[serde(default)]
+    pub average_wait_secs: u64,
+    /// 完了サンプルの最大待ち時間（秒）。
+    #[serde(default)]
+    pub max_wait_secs: u64,
+    /// まだ build が投入されていない awaiting_human の plan 件数。
+    #[serde(default)]
+    pub unresolved: usize,
+    /// 未解決の待ち時間の最大（秒）。
+    #[serde(default)]
+    pub longest_unresolved_wait_secs: u64,
+}
+
 /// 制御盤の評価・計測用の集計レポート。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetricsReport {
@@ -355,6 +419,12 @@ pub struct MetricsReport {
     #[serde(default)]
     pub verify: VerifyMetrics,
     pub auto_merge: AutoMergeMetrics,
+    #[serde(default)]
+    pub ci_failures: CiFailureMetrics,
+    #[serde(default)]
+    pub reverts: RevertMetrics,
+    #[serde(default)]
+    pub human_intervention: HumanInterventionMetrics,
     pub queue: QueueMetrics,
     pub workers: WorkerMetrics,
 }

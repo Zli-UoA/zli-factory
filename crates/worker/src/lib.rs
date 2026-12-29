@@ -26,8 +26,9 @@ pub use plan_task::{
 };
 pub use protocol::{
     ApiError, AutoMergeMetrics, BuildMetrics, BuildSubmitRequest, BuildSubmitResponse,
-    CancelTaskResponse, FeedbackSubmitRequest, FeedbackSubmitResponse, FileChange, MetricsReport,
-    NextTaskResponse, PlanMetrics, PlanSubmitResponse, PostedSummary, QueueMetrics, ReviewMetrics,
+    CancelTaskResponse, CiFailureMetrics, FeedbackSubmitRequest, FeedbackSubmitResponse,
+    FileChange, HumanInterventionMetrics, MetricsReport, NextTaskResponse, PlanMetrics,
+    PlanSubmitResponse, PostedSummary, QueueMetrics, RevertMetrics, ReviewMetrics,
     StalledTaskMetrics, SubmitBuildRequest, SubmitRequest, SubmitResponse, TaskActionRequest,
     TaskActionResponse, TaskEnvelope, TaskPackageFile, VerifyMetrics, WorkerMetrics, WorkerStatus,
 };

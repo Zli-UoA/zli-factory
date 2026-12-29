@@ -1,8 +1,8 @@
 use crate::clock::{Clock, SystemClock};
 use crate::error::ControlPlaneError;
 use crate::forge::{
-    BuildBase, Forge, ForgeFileChange, ForgeIssue, ForgeReview, NewPullRequest, NewSweepIssue,
-    SweepIssue, UpdatePullRequest,
+    parse_revert_target, BuildBase, ClosedPullRequest, Forge, ForgeFileChange, ForgeIssue,
+    ForgeReview, NewPullRequest, NewSweepIssue, SweepIssue, UpdatePullRequest,
 };
 use crate::gate::{
     evaluate_auto_merge, validate_candidate, CandidateFile, ReviewEvidence, VerifyEvidence,
@@ -30,8 +30,9 @@ use zli_factory_worker::{
     TaskFile, TaskPackageFile, TaskPackageInput, WorkerStatus,
 };
 pub use zli_factory_worker::{
-    AutoMergeMetrics, BuildMetrics, FeedbackSubmitRequest, FeedbackSubmitResponse, MetricsReport,
-    PlanMetrics, QueueMetrics, ReviewMetrics, StalledTaskMetrics, VerifyMetrics, WorkerMetrics,
+    AutoMergeMetrics, BuildMetrics, CiFailureMetrics, FeedbackSubmitRequest,
+    FeedbackSubmitResponse, HumanInterventionMetrics, MetricsReport, PlanMetrics, QueueMetrics,
+    RevertMetrics, ReviewMetrics, StalledTaskMetrics, VerifyMetrics, WorkerMetrics,
 };
 
 /// PR 作成・更新直後は GitHub API が古い head を返すことがあるため、
@@ -681,6 +682,41 @@ struct SweepRepoState {
     problems: HashMap<String, SweepProblemState>,
 }
 
+/// auto-merge 判定時に観測した PR head ごとの CI 状態。最新値で重複排除する。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CiObservation {
+    repo: String,
+    pull_request: u64,
+    head_sha: String,
+    state: CiState,
+    observed_at: u64,
+}
+
+/// スイープで検出した revert と、照合できた auto-merge 済み PR の記録。
+/// PR のタイトル・本文は保存せず、番号と SHA だけを保持する。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct RevertObservation {
+    repo: String,
+    /// revert された元の auto-merge 済み PR 番号。
+    pull_request: u64,
+    /// 元 PR の merge SHA（不明な旧状態では None）。
+    merge_sha: Option<String>,
+    /// 検出元の revert PR 番号。
+    revert_pull_request: u64,
+    detected_at: u64,
+}
+
+/// awaiting_human の plan からリンクされた build の投入待ち時間サンプル。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct HumanWaitRecord {
+    plan_task_id: String,
+    repo: String,
+    issue_number: u64,
+    build_task_id: String,
+    awaiting_since: u64,
+    build_queued_at: u64,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct State {
     workers: HashMap<String, WorkerRecord>,
@@ -694,6 +730,16 @@ struct State {
     sweep: HashMap<String, SweepRepoState>,
     #[serde(default)]
     feedback: Vec<FeedbackRecord>,
+    #[serde(default)]
+    ci_observations: BTreeMap<String, CiObservation>,
+    #[serde(default)]
+    revert_observations: BTreeMap<String, RevertObservation>,
+    #[serde(default)]
+    human_waits: BTreeMap<String, HumanWaitRecord>,
+    /// close / `plan: rejected` になった Issue の awaiting_human plan のタスク ID。
+    /// 未解決の人間待ち件数から除外する。
+    #[serde(default)]
+    inactive_plan_tasks: BTreeSet<String>,
 }
 
 /// 周期処理・ログの重複を抑えるための実行時状態（永続化しない）。
@@ -2124,6 +2170,7 @@ impl ControlPlane {
             &approved_issues,
             &rejected_issues,
         )?;
+        self.refresh_inactive_plan_tasks(repo, &open_issues, &rejected_issues)?;
         if !cancelled.is_empty() {
             eprintln!(
                 "issue-poll {repo}: cancelled={} task_ids={}",
@@ -2285,6 +2332,45 @@ impl ControlPlane {
             }
         }
         Ok(created)
+    }
+
+    /// close / `plan: rejected` の Issue に紐づく awaiting_human plan を未解決から除外する。
+    /// open かつ rejected でなくなった Issue は再び対象に戻す。
+    fn refresh_inactive_plan_tasks(
+        &self,
+        repo: &str,
+        open_issues: &BTreeSet<u64>,
+        rejected_issues: &BTreeSet<u64>,
+    ) -> Result<(), ControlPlaneError> {
+        let mut state = self.state.lock().unwrap();
+        let updates: Vec<(String, bool)> = state
+            .tasks
+            .values()
+            .filter(|task| task.task_kind == TaskKind::Plan && task.repo == repo)
+            .filter_map(|task| {
+                let plan = task.plan.as_ref()?;
+                let outcome = plan.outcome.as_ref()?;
+                if outcome.status != "awaiting_human" {
+                    return None;
+                }
+                let issue_number = plan.issue_number?;
+                let inactive =
+                    !open_issues.contains(&issue_number) || rejected_issues.contains(&issue_number);
+                Some((task.id.clone(), inactive))
+            })
+            .collect();
+        let mut changed = false;
+        for (task_id, inactive) in updates {
+            if inactive {
+                changed |= state.inactive_plan_tasks.insert(task_id);
+            } else {
+                changed |= state.inactive_plan_tasks.remove(&task_id);
+            }
+        }
+        if changed {
+            self.persist_state(&state)?;
+        }
+        Ok(())
     }
 
     /// 指定した Issue に紐づく未実行（queued / running）の build・plan タスクをキャンセルする。
@@ -2832,8 +2918,28 @@ impl ControlPlane {
             started_at: None,
             lease_expired_count: 0,
         };
+        let linked_repo = task.repo.clone();
         state.tasks.insert(task_id.clone(), task);
         state.queue.push_back(task_id.clone());
+        if !auto_approved_plan {
+            if let Some(issue_number) = issue_number {
+                if let Some((plan_task_id, awaiting_since)) =
+                    find_unlinked_awaiting_plan(&state, &linked_repo, issue_number)
+                {
+                    state.human_waits.insert(
+                        plan_task_id.clone(),
+                        HumanWaitRecord {
+                            plan_task_id,
+                            repo: linked_repo,
+                            issue_number,
+                            build_task_id: task_id.clone(),
+                            awaiting_since,
+                            build_queued_at: now,
+                        },
+                    );
+                }
+            }
+        }
         state.audit.push(AuditEvent {
             at: now,
             kind: "build_task_queued".to_string(),
@@ -4131,6 +4237,22 @@ impl ControlPlane {
             .forge
             .fetch_review(repo, pull_request)
             .map_err(|err| ControlPlaneError::Forge(err.to_string()))?;
+        let observed_ci = self.observed_ci_state(repo, pull_request, &snapshot);
+        {
+            let mut state = self.state.lock().unwrap();
+            let now = self.now();
+            state.ci_observations.insert(
+                ci_observation_key(repo, pull_request, &snapshot.head_sha),
+                CiObservation {
+                    repo: repo.to_string(),
+                    pull_request,
+                    head_sha: snapshot.head_sha.clone(),
+                    state: observed_ci,
+                    observed_at: now,
+                },
+            );
+            self.persist_state(&state)?;
+        }
         let mut reasons = Vec::new();
         if outcome
             .head_sha
@@ -4886,6 +5008,9 @@ impl ControlPlane {
         }
         let now = self.now();
         let day = now / 86_400;
+        if let Ok(closed_pull_requests) = self.forge.fetch_closed_pull_requests(repo) {
+            self.record_revert_observations(repo, &closed_pull_requests, now)?;
+        }
         let problems = detect_problems(&snapshot, now, &self.config.sweep);
         let mut report = SweepReport {
             repo: repo.to_string(),
@@ -5250,6 +5375,77 @@ impl ControlPlane {
         self.state.lock().unwrap().audit.clone()
     }
 
+    fn observed_ci_state(&self, repo: &str, pull_request: u64, snapshot: &ForgeReview) -> CiState {
+        let mut observed = snapshot.ci_status.state;
+        if observed == CiState::Unknown {
+            let state = self.state.lock().unwrap();
+            let mut candidates: Vec<(&String, CiState)> = state
+                .tasks
+                .values()
+                .filter(|task| {
+                    matches!(task.task_kind, TaskKind::Review | TaskKind::Verify)
+                        && task.repo == repo
+                        && task.pull_request == pull_request
+                        && task.head_sha == snapshot.head_sha
+                        && task.ci_state != CiState::Unknown
+                })
+                .map(|task| (&task.id, task.ci_state))
+                .collect();
+            candidates.sort_by(|left, right| left.0.cmp(right.0));
+            if let Some((_, ci_state)) = candidates.last() {
+                observed = *ci_state;
+            }
+        }
+        observed
+    }
+
+    fn record_revert_observations(
+        &self,
+        repo: &str,
+        closed_pull_requests: &[ClosedPullRequest],
+        now: u64,
+    ) -> Result<(), ControlPlaneError> {
+        let mut closed: Vec<&ClosedPullRequest> = closed_pull_requests
+            .iter()
+            .filter(|pull_request| pull_request.merged)
+            .collect();
+        closed.sort_by_key(|pull_request| pull_request.number);
+        let mut state = self.state.lock().unwrap();
+        let merged = collect_merged_auto_merge_prs(&state, Some(repo));
+        let mut changed = false;
+        for pull_request in closed {
+            let Some(target) = parse_revert_target(repo, &pull_request.title, &pull_request.body)
+            else {
+                continue;
+            };
+            let matched = merged.iter().find(|record| {
+                revert_target_matches(record.pull_request, record.merge_sha.as_deref(), &target)
+            });
+            let Some(record) = matched else {
+                continue;
+            };
+            let key = revert_observation_key(repo, record.pull_request);
+            if state.revert_observations.contains_key(&key) {
+                continue;
+            }
+            state.revert_observations.insert(
+                key,
+                RevertObservation {
+                    repo: repo.to_string(),
+                    pull_request: record.pull_request,
+                    merge_sha: record.merge_sha.clone(),
+                    revert_pull_request: pull_request.number,
+                    detected_at: now,
+                },
+            );
+            changed = true;
+        }
+        if changed {
+            self.persist_state(&state)?;
+        }
+        Ok(())
+    }
+
     /// 評価・計測用に、build / plan / review / auto-merge / キュー / ワーカーの集計を返す。
     /// `repo` を指定すると、そのリポジトリのタスクに紐づく集計に絞る。
     pub fn metrics(&self, repo: Option<&str>) -> MetricsReport {
@@ -5390,6 +5586,165 @@ impl ControlPlane {
             );
         }
 
+        let now = self.now();
+        let (ci_failures, reverts, human_intervention) = {
+            let state = self.state.lock().unwrap();
+            let mut ci_failures = CiFailureMetrics::default();
+            for observation in state.ci_observations.values() {
+                if repo.is_some_and(|repo| observation.repo != repo) {
+                    continue;
+                }
+                ci_failures.total += 1;
+                match observation.state {
+                    CiState::Success => {
+                        ci_failures.success += 1;
+                        ci_failures.evaluated += 1;
+                    }
+                    CiState::Failure => {
+                        ci_failures.failure += 1;
+                        ci_failures.evaluated += 1;
+                    }
+                    CiState::Pending => ci_failures.pending += 1,
+                    CiState::Unknown => ci_failures.unknown += 1,
+                    CiState::None => ci_failures.none += 1,
+                }
+            }
+            ci_failures.failure_rate_bps =
+                integer_rate_bps(ci_failures.failure as u64, ci_failures.evaluated as u64);
+
+            let merged = collect_merged_auto_merge_prs(&state, repo);
+            let reverted = state
+                .revert_observations
+                .values()
+                .filter(|observation| {
+                    !repo.is_some_and(|repo| observation.repo != repo)
+                        && merged.iter().any(|record| {
+                            record.repo == observation.repo
+                                && record.pull_request == observation.pull_request
+                        })
+                })
+                .count();
+            let reverts = RevertMetrics {
+                merged: merged.len(),
+                reverted,
+                revert_rate_bps: integer_rate_bps(reverted as u64, merged.len() as u64),
+            };
+
+            let mut human = HumanInterventionMetrics::default();
+            for record in state.human_waits.values() {
+                if repo.is_some_and(|repo| record.repo != repo) {
+                    continue;
+                }
+                // 旧状態では posted_at が欠損して awaiting_since が 0 になる。
+                // 未解決側と同様に待ち時間 0 として扱い、epoch 秒規模の値を集計しない。
+                let wait = if record.awaiting_since == 0 {
+                    0
+                } else {
+                    record.build_queued_at.saturating_sub(record.awaiting_since)
+                };
+                human.completed_samples += 1;
+                human.total_wait_secs = human.total_wait_secs.saturating_add(wait);
+                human.max_wait_secs = human.max_wait_secs.max(wait);
+            }
+            // 同じ Issue に複数の awaiting_human plan がある場合（plan: replan 後など）は、
+            // 最新の plan だけを現在の計画として扱う。古い plan を完了・未解決に二重計上しない。
+            let mut latest_awaiting_plan: HashMap<(String, u64), (u64, String)> = HashMap::new();
+            for task in state.tasks.values() {
+                if repo.is_some_and(|repo| task.repo != repo) || task.task_kind != TaskKind::Plan {
+                    continue;
+                }
+                let Some(plan) = task.plan.as_ref() else {
+                    continue;
+                };
+                let Some(outcome) = plan.outcome.as_ref() else {
+                    continue;
+                };
+                let Some(issue_number) = plan.issue_number else {
+                    continue;
+                };
+                if outcome.status != "awaiting_human"
+                    || state.inactive_plan_tasks.contains(&task.id)
+                {
+                    continue;
+                }
+                let key = (task.repo.clone(), issue_number);
+                let candidate = (outcome.posted_at, task.id.clone());
+                let replace = latest_awaiting_plan
+                    .get(&key)
+                    .is_none_or(|current| candidate > *current);
+                if replace {
+                    latest_awaiting_plan.insert(key, candidate);
+                }
+            }
+            for task in state.tasks.values() {
+                if repo.is_some_and(|repo| task.repo != repo) || task.task_kind != TaskKind::Plan {
+                    continue;
+                }
+                let Some(plan) = task.plan.as_ref() else {
+                    continue;
+                };
+                let Some(outcome) = plan.outcome.as_ref() else {
+                    continue;
+                };
+                if outcome.status != "awaiting_human"
+                    || state.inactive_plan_tasks.contains(&task.id)
+                {
+                    continue;
+                }
+                if let Some(issue_number) = plan.issue_number {
+                    if latest_awaiting_plan
+                        .get(&(task.repo.clone(), issue_number))
+                        .is_none_or(|(_, latest_task_id)| latest_task_id != &task.id)
+                    {
+                        continue;
+                    }
+                }
+                if state.human_waits.contains_key(&task.id) {
+                    continue;
+                }
+                // 旧状態では human_waits がなく、awaiting_human の plan と既存 build の
+                // 対応が記録されていない。同じ Issue の build が既にあるなら完了サンプルとして
+                // 再構成し、未解決に数え続けない。
+                let linked_build_queued_at = plan.issue_number.and_then(|issue_number| {
+                    state
+                        .tasks
+                        .values()
+                        .filter(|candidate| candidate.repo == task.repo)
+                        .filter(|candidate| {
+                            candidate
+                                .build
+                                .as_ref()
+                                .and_then(|build| build.issue_number)
+                                == Some(issue_number)
+                        })
+                        .map(|candidate| candidate.queued_at)
+                        .min()
+                });
+                let completed_wait = linked_build_queued_at.and_then(|queued_at| {
+                    let queued_at = queued_at?;
+                    (outcome.posted_at != 0 && queued_at >= outcome.posted_at)
+                        .then(|| queued_at - outcome.posted_at)
+                });
+                if let Some(wait) = completed_wait {
+                    human.completed_samples += 1;
+                    human.total_wait_secs = human.total_wait_secs.saturating_add(wait);
+                    human.max_wait_secs = human.max_wait_secs.max(wait);
+                    continue;
+                }
+                human.unresolved += 1;
+                let wait = if outcome.posted_at == 0 {
+                    0
+                } else {
+                    now.saturating_sub(outcome.posted_at)
+                };
+                human.longest_unresolved_wait_secs = human.longest_unresolved_wait_secs.max(wait);
+            }
+            if human.completed_samples > 0 {
+                human.average_wait_secs = human.total_wait_secs / human.completed_samples as u64;
+            }
+            (ci_failures, reverts, human)
+        };
+
         let mut queue_metrics = QueueMetrics {
             running: repo_running.unwrap_or(queue_status.running_tasks),
             ..QueueMetrics::default()
@@ -5503,10 +5858,124 @@ impl ControlPlane {
             reviews: reviews_metrics,
             verify: verify_metrics,
             auto_merge,
+            ci_failures,
+            reverts,
+            human_intervention,
             queue: queue_metrics,
             workers: worker_metrics,
         }
     }
+}
+
+fn ci_observation_key(repo: &str, pull_request: u64, head_sha: &str) -> String {
+    format!("{repo}#{pull_request}@{head_sha}")
+}
+
+fn revert_observation_key(repo: &str, pull_request: u64) -> String {
+    format!("{repo}#{pull_request}")
+}
+
+fn integer_rate_bps(numerator: u64, denominator: u64) -> u32 {
+    if denominator == 0 {
+        return 0;
+    }
+    ((u128::from(numerator) * 10_000) / u128::from(denominator)) as u32
+}
+
+struct MergedAutoMergePr {
+    repo: String,
+    pull_request: u64,
+    merge_sha: Option<String>,
+}
+
+fn collect_merged_auto_merge_prs(state: &State, repo: Option<&str>) -> Vec<MergedAutoMergePr> {
+    let mut merged: BTreeMap<(String, u64), Option<String>> = BTreeMap::new();
+    for task in state.tasks.values() {
+        if repo.is_some_and(|repo| task.repo != repo) || task.task_kind != TaskKind::Build {
+            continue;
+        }
+        let Some(build) = task.build.as_ref() else {
+            continue;
+        };
+        let Some(outcome) = build.outcome.as_ref() else {
+            continue;
+        };
+        if outcome.status != "merged" {
+            continue;
+        }
+        let Some(pull_request) = outcome.pull_request.or(build.pull_request) else {
+            continue;
+        };
+        let entry = merged
+            .entry((task.repo.clone(), pull_request))
+            .or_insert_with(|| outcome.merge_sha.clone());
+        if entry.is_none() {
+            *entry = outcome.merge_sha.clone();
+        }
+    }
+    merged
+        .into_iter()
+        .map(|((repo, pull_request), merge_sha)| MergedAutoMergePr {
+            repo,
+            pull_request,
+            merge_sha,
+        })
+        .collect()
+}
+
+fn revert_target_matches(
+    record_pull_request: u64,
+    merge_sha: Option<&str>,
+    target: &crate::forge::RevertTarget,
+) -> bool {
+    if target.pull_request == Some(record_pull_request) {
+        return true;
+    }
+    let Some(sha) = target.commit_sha.as_deref() else {
+        return false;
+    };
+    // 短縮 SHA は 7 文字以上（Git の最小の一意 prefix）だけ照合する。
+    if sha.len() < 7 {
+        return false;
+    }
+    merge_sha.is_some_and(|merge_sha| {
+        merge_sha.len() >= sha.len()
+            && merge_sha
+                .get(..sha.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(sha))
+    })
+}
+
+fn find_unlinked_awaiting_plan(
+    state: &State,
+    repo: &str,
+    issue_number: u64,
+) -> Option<(String, u64)> {
+    let mut candidates: Vec<(&String, u64)> = state
+        .tasks
+        .values()
+        .filter_map(|task| {
+            if task.task_kind != TaskKind::Plan || task.repo != repo {
+                return None;
+            }
+            let plan = task.plan.as_ref()?;
+            if plan.issue_number != Some(issue_number) {
+                return None;
+            }
+            let outcome = plan.outcome.as_ref()?;
+            if outcome.status != "awaiting_human"
+                || state.human_waits.contains_key(&task.id)
+                || state.inactive_plan_tasks.contains(&task.id)
+            {
+                return None;
+            }
+            Some((&task.id, outcome.posted_at))
+        })
+        .collect();
+    candidates.sort_by(|left, right| (left.1, left.0).cmp(&(right.1, right.0)));
+    candidates
+        .last()
+        .map(|(task_id, posted_at)| ((*task_id).clone(), *posted_at))
 }
 
 fn auto_approved_plan_issue_numbers(state: &State, repo: &str) -> BTreeSet<u64> {
@@ -6377,8 +6846,8 @@ mod tests {
     use crate::clock::Clock;
     use crate::fake::FakeForge;
     use crate::forge::{
-        BuildBase, ForgeIssue, ForgeReview, SweepCheck, SweepIssue, SweepIssueComment,
-        SweepPullRequest, SweepSnapshot,
+        BuildBase, ClosedPullRequest, ForgeIssue, ForgeReview, SweepCheck, SweepIssue,
+        SweepIssueComment, SweepPullRequest, SweepSnapshot,
     };
     use crate::store::SqlitePersistence;
     use crate::sweep::issue_marker;
@@ -6683,6 +7152,70 @@ mod tests {
 
     fn create_initial_build_pr(plane: &ControlPlane) -> (String, String, String) {
         create_build_pr(plane, Some(7))
+    }
+
+    fn submit_build_pr(
+        plane: &ControlPlane,
+        repo: &str,
+        title: &str,
+        issue_number: Option<u64>,
+        content: &str,
+    ) -> (String, u64, String, String) {
+        let task_id = plane
+            .enqueue_build(repo, "main", title, "Body", issue_number, Some("code"))
+            .unwrap();
+        let build = plane
+            .next_task_with_kind("builder-token-123", Some("build"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(build.task_id, task_id);
+        let response = plane
+            .submit_build_result(
+                "builder-token-123",
+                build_submit_request(
+                    &task_id,
+                    build.fencing_token,
+                    vec![change("crates/app/src/lib.rs", "M", Some(content))],
+                ),
+            )
+            .unwrap();
+        (
+            task_id,
+            response.pull_request.unwrap(),
+            response.head_sha.unwrap(),
+            response.review_task_id.unwrap(),
+        )
+    }
+
+    fn create_and_merge_build_pr(
+        plane: &ControlPlane,
+        forge: &FakeForge,
+        repo: &str,
+        title: &str,
+        issue_number: u64,
+        content: &str,
+        policy: &[u8],
+    ) -> (u64, String) {
+        let (_task_id, pull_request, head_sha, review_task_id) =
+            submit_build_pr(plane, repo, title, Some(issue_number), content);
+        let review = plane
+            .next_task_with_kind("reviewer-token-123", Some("review"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(review.task_id, review_task_id);
+        plane
+            .submit_result(
+                "reviewer-token-123",
+                submit_request(&review.task_id, review.fencing_token, pass_result()),
+            )
+            .unwrap();
+        let mut snapshot = build_pr_snapshot_with_policy(&head_sha, true, policy.to_vec());
+        snapshot.repo = repo.to_string();
+        snapshot.pull_request = pull_request;
+        forge.replace_review(snapshot);
+        let report = plane.auto_merge_pull_request(repo, pull_request).unwrap();
+        assert!(report.merged, "{:?}", report.reasons);
+        (pull_request, head_sha)
     }
 
     fn task_file_text(task: &TaskEnvelope, path: &str) -> String {
@@ -11579,6 +12112,12 @@ mod tests {
         assert_eq!(all.plans, PlanMetrics::default());
         assert_eq!(all.reviews, ReviewMetrics::default());
         assert_eq!(all.auto_merge, AutoMergeMetrics::default());
+        assert_eq!(all.ci_failures, CiFailureMetrics::default());
+        assert_eq!(all.reverts, RevertMetrics::default());
+        assert_eq!(all.human_intervention, HumanInterventionMetrics::default());
+        assert_eq!(all.ci_failures.failure_rate_bps, 0);
+        assert_eq!(all.reverts.revert_rate_bps, 0);
+        assert_eq!(all.human_intervention.average_wait_secs, 0);
         assert_eq!(all.queue, QueueMetrics::default());
         assert_eq!(all.workers, WorkerMetrics::default());
 
@@ -11590,6 +12129,12 @@ mod tests {
         assert_eq!(scoped.queue.queued, 0);
         assert_eq!(scoped.workers.total, 0);
         assert_eq!(scoped.audit_events, 0);
+        assert_eq!(scoped.ci_failures, CiFailureMetrics::default());
+        assert_eq!(scoped.reverts, RevertMetrics::default());
+        assert_eq!(
+            scoped.human_intervention,
+            HumanInterventionMetrics::default()
+        );
     }
 
     #[test]
@@ -12048,6 +12593,881 @@ mod tests {
         assert_eq!(other.queue.queued, 0);
         assert_eq!(other.queue.running, 1);
         assert_eq!(other.queue.waiting_for_worker_limit, 0);
+    }
+
+    #[test]
+    fn metrics_aggregate_ci_failures_latest_per_head_and_filter_by_repo() {
+        let forge = Arc::new(FakeForge::new());
+        let policy = build_policy_with_fix(2);
+        forge.put_build_base(build_base_with_policy(policy.clone()));
+        let mut other_base = build_base_with_policy(policy.clone());
+        other_base.repo = "Zli-UoA/other".to_string();
+        forge.put_build_base(other_base);
+        let clock = Arc::new(TestClock::new(10_000));
+        let plane = ControlPlane::with_clock(
+            forge.clone(),
+            ControlPlaneConfig {
+                task_timeout_secs: 1000,
+                shadow: false,
+                sweep: SweepConfig::default(),
+            },
+            clock.clone(),
+        );
+        plane
+            .register_worker(
+                "builder",
+                "builder-token-123",
+                WorkerLimits {
+                    max_concurrent: 1,
+                    max_tasks_per_day: 20,
+                },
+            )
+            .unwrap();
+        plane
+            .register_worker(
+                "reviewer",
+                "reviewer-token-123",
+                WorkerLimits {
+                    max_concurrent: 1,
+                    max_tasks_per_day: 20,
+                },
+            )
+            .unwrap();
+
+        // success: auto-merge で merged になる PR
+        let (pr100, _head100) = create_and_merge_build_pr(
+            &plane,
+            &forge,
+            "Zli-UoA/zoo2",
+            "Change value",
+            1,
+            "pub fn value() -> i32 { 2 }\n",
+            &policy,
+        );
+        assert_eq!(pr100, 100);
+
+        // failure: 同じ head を 2 回判定しても 1 件に重複排除される
+        let (_task101, pr101, head101, _review101) = submit_build_pr(
+            &plane,
+            "Zli-UoA/zoo2",
+            "Failing change",
+            Some(2),
+            "pub fn value() -> i32 { 3 }\n",
+        );
+        let mut failing = build_pr_snapshot_with_policy(&head101, true, policy.clone());
+        failing.pull_request = pr101;
+        failing.ci_status.state = CiState::Failure;
+        forge.replace_review(failing.clone());
+        assert!(
+            !plane
+                .auto_merge_pull_request("Zli-UoA/zoo2", pr101)
+                .unwrap()
+                .merged
+        );
+        assert!(
+            !plane
+                .auto_merge_pull_request("Zli-UoA/zoo2", pr101)
+                .unwrap()
+                .merged
+        );
+
+        // pending は母数に含めず内訳に数える
+        let (_task102, pr102, head102, _review102) = submit_build_pr(
+            &plane,
+            "Zli-UoA/zoo2",
+            "Pending change",
+            Some(3),
+            "pub fn value() -> i32 { 4 }\n",
+        );
+        let mut pending = build_pr_snapshot_with_policy(&head102, true, policy.clone());
+        pending.pull_request = pr102;
+        pending.ci_status.state = CiState::Pending;
+        forge.replace_review(pending);
+        let _ = plane
+            .auto_merge_pull_request("Zli-UoA/zoo2", pr102)
+            .unwrap();
+
+        // unknown を観測した後に同じ head を none で観測すると最新値に置き換わる
+        let (_task103, pr103, head103, _review103) = submit_build_pr(
+            &plane,
+            "Zli-UoA/zoo2",
+            "Unknown change",
+            Some(4),
+            "pub fn value() -> i32 { 5 }\n",
+        );
+        let mut unknown = build_pr_snapshot_with_policy(&head103, true, policy.clone());
+        unknown.pull_request = pr103;
+        unknown.ci_status.state = CiState::Unknown;
+        forge.replace_review(unknown);
+        let _ = plane
+            .auto_merge_pull_request("Zli-UoA/zoo2", pr103)
+            .unwrap();
+        let mut none = build_pr_snapshot_with_policy(&head103, true, policy.clone());
+        none.pull_request = pr103;
+        none.ci_status.state = CiState::None;
+        forge.replace_review(none);
+        let _ = plane
+            .auto_merge_pull_request("Zli-UoA/zoo2", pr103)
+            .unwrap();
+
+        // 別 repo の失敗も全体には入るが repo フィルタで分離される
+        let (_task_other, pr_other, head_other, _review_other) = submit_build_pr(
+            &plane,
+            "Zli-UoA/other",
+            "Other failing change",
+            Some(9),
+            "pub fn value() -> i32 { 6 }\n",
+        );
+        let mut other_failing = build_pr_snapshot_with_policy(&head_other, true, policy.clone());
+        other_failing.repo = "Zli-UoA/other".to_string();
+        other_failing.pull_request = pr_other;
+        other_failing.ci_status.state = CiState::Failure;
+        forge.replace_review(other_failing);
+        let _ = plane
+            .auto_merge_pull_request("Zli-UoA/other", pr_other)
+            .unwrap();
+
+        let all = plane.metrics(None);
+        assert_eq!(all.ci_failures.total, 5);
+        assert_eq!(all.ci_failures.evaluated, 3);
+        assert_eq!(all.ci_failures.success, 1);
+        assert_eq!(all.ci_failures.failure, 2);
+        assert_eq!(all.ci_failures.pending, 1);
+        assert_eq!(all.ci_failures.unknown, 0);
+        assert_eq!(all.ci_failures.none, 1);
+        assert_eq!(all.ci_failures.failure_rate_bps, 6_666);
+
+        let zoo2 = plane.metrics(Some("Zli-UoA/zoo2"));
+        assert_eq!(zoo2.ci_failures.total, 4);
+        assert_eq!(zoo2.ci_failures.evaluated, 2);
+        assert_eq!(zoo2.ci_failures.success, 1);
+        assert_eq!(zoo2.ci_failures.failure, 1);
+        assert_eq!(zoo2.ci_failures.pending, 1);
+        assert_eq!(zoo2.ci_failures.unknown, 0);
+        assert_eq!(zoo2.ci_failures.none, 1);
+        assert_eq!(zoo2.ci_failures.failure_rate_bps, 5_000);
+
+        let other = plane.metrics(Some("Zli-UoA/other"));
+        assert_eq!(other.ci_failures.total, 1);
+        assert_eq!(other.ci_failures.evaluated, 1);
+        assert_eq!(other.ci_failures.failure, 1);
+        assert_eq!(other.ci_failures.failure_rate_bps, 10_000);
+        // 既存の集計と repo フィルタは維持される
+        assert_eq!(zoo2.auto_merge.merged, 1);
+        assert_eq!(other.auto_merge.escalated, 1);
+        assert_eq!(other.builds.total, 1);
+    }
+
+    #[test]
+    fn metrics_human_intervention_counts_completed_and_unresolved_but_excludes_auto_approved() {
+        let forge = Arc::new(FakeForge::new());
+        forge.put_build_base(build_base_with_policy(plan_policy()));
+        let clock = Arc::new(TestClock::new(10_000));
+        let plane = ControlPlane::with_clock(
+            forge.clone(),
+            ControlPlaneConfig {
+                task_timeout_secs: 1000,
+                shadow: false,
+                sweep: SweepConfig::default(),
+            },
+            clock.clone(),
+        );
+        plane
+            .register_worker(
+                "builder",
+                "builder-token-123",
+                WorkerLimits {
+                    max_concurrent: 1,
+                    max_tasks_per_day: 20,
+                },
+            )
+            .unwrap();
+
+        // 完了: awaiting_human から 40 秒後に build が投入される
+        forge.put_issue(
+            "Zli-UoA/zoo2",
+            approved_issue(1, "Human approved plan", "body", &["task:code"]),
+        );
+        assert_eq!(plane.poll_issues("Zli-UoA/zoo2").unwrap().len(), 1);
+        let p1 = plane
+            .next_task_with_kind("builder-token-123", Some("plan"))
+            .unwrap()
+            .unwrap();
+        let response = plane
+            .submit_plan_result(
+                "builder-token-123",
+                plan_result_request(
+                    &p1.task_id,
+                    p1.fencing_token,
+                    r#"{"summary":"out","paths":["elsewhere/file.txt"]}"#,
+                ),
+            )
+            .unwrap();
+        assert_eq!(response.status, "awaiting_human");
+        clock.advance(40);
+        forge.set_issue_labels(
+            "Zli-UoA/zoo2",
+            1,
+            vec!["plan: approved".to_string(), "task:code".to_string()],
+        );
+        assert_eq!(plane.poll_issues("Zli-UoA/zoo2").unwrap().len(), 1);
+
+        // 自動承認: 完了サンプルにも未解決にも含めない
+        forge.put_issue(
+            "Zli-UoA/zoo2",
+            approved_issue(2, "Auto plan", "body", &["task:code"]),
+        );
+        assert_eq!(plane.poll_issues("Zli-UoA/zoo2").unwrap().len(), 1);
+        let p2 = plane
+            .next_task_with_kind("builder-token-123", Some("plan"))
+            .unwrap()
+            .unwrap();
+        let auto = plane
+            .submit_plan_result(
+                "builder-token-123",
+                plan_result_request(
+                    &p2.task_id,
+                    p2.fencing_token,
+                    r#"{"summary":"plan","paths":["crates/app/src/lib.rs"],"acceptance_criteria":["done"]}"#,
+                ),
+            )
+            .unwrap();
+        assert_eq!(auto.status, "auto_approved");
+
+        // 未解決: 承認されない plan が 2 件、待ち時間は 35 秒と 15 秒
+        forge.put_issue(
+            "Zli-UoA/zoo2",
+            approved_issue(3, "Waiting plan 3", "body", &["task:code"]),
+        );
+        assert_eq!(plane.poll_issues("Zli-UoA/zoo2").unwrap().len(), 1);
+        let p3 = plane
+            .next_task_with_kind("builder-token-123", Some("plan"))
+            .unwrap()
+            .unwrap();
+        let response3 = plane
+            .submit_plan_result(
+                "builder-token-123",
+                plan_result_request(
+                    &p3.task_id,
+                    p3.fencing_token,
+                    r#"{"summary":"out 3","paths":["elsewhere/file.txt"]}"#,
+                ),
+            )
+            .unwrap();
+        assert_eq!(response3.status, "awaiting_human");
+        clock.advance(20);
+        forge.put_issue(
+            "Zli-UoA/zoo2",
+            approved_issue(4, "Waiting plan 4", "body", &["task:code"]),
+        );
+        assert_eq!(plane.poll_issues("Zli-UoA/zoo2").unwrap().len(), 1);
+        let p4 = plane
+            .next_task_with_kind("builder-token-123", Some("plan"))
+            .unwrap()
+            .unwrap();
+        let response4 = plane
+            .submit_plan_result(
+                "builder-token-123",
+                plan_result_request(
+                    &p4.task_id,
+                    p4.fencing_token,
+                    r#"{"summary":"out 4","paths":["elsewhere/file.txt"]}"#,
+                ),
+            )
+            .unwrap();
+        assert_eq!(response4.status, "awaiting_human");
+        clock.advance(15);
+
+        let metrics = plane.metrics(Some("Zli-UoA/zoo2"));
+        assert_eq!(metrics.human_intervention.completed_samples, 1);
+        assert_eq!(metrics.human_intervention.total_wait_secs, 40);
+        assert_eq!(metrics.human_intervention.average_wait_secs, 40);
+        assert_eq!(metrics.human_intervention.max_wait_secs, 40);
+        assert_eq!(metrics.human_intervention.unresolved, 2);
+        assert_eq!(metrics.human_intervention.longest_unresolved_wait_secs, 35);
+
+        let other = plane.metrics(Some("Zli-UoA/other"));
+        assert_eq!(
+            other.human_intervention,
+            HumanInterventionMetrics::default()
+        );
+    }
+
+    #[test]
+    fn metrics_human_intervention_treats_legacy_missing_posted_at_as_zero_wait() {
+        let forge = Arc::new(FakeForge::new());
+        forge.put_build_base(build_base_with_policy(plan_policy()));
+        let clock = Arc::new(TestClock::new(10_000));
+        let plane = ControlPlane::with_clock(
+            forge.clone(),
+            ControlPlaneConfig {
+                task_timeout_secs: 1000,
+                shadow: false,
+                sweep: SweepConfig::default(),
+            },
+            clock.clone(),
+        );
+        plane
+            .register_worker(
+                "builder",
+                "builder-token-123",
+                WorkerLimits {
+                    max_concurrent: 1,
+                    max_tasks_per_day: 20,
+                },
+            )
+            .unwrap();
+
+        forge.put_issue(
+            "Zli-UoA/zoo2",
+            approved_issue(1, "Legacy plan", "body", &["task:code"]),
+        );
+        assert_eq!(plane.poll_issues("Zli-UoA/zoo2").unwrap().len(), 1);
+        let plan = plane
+            .next_task_with_kind("builder-token-123", Some("plan"))
+            .unwrap()
+            .unwrap();
+        let response = plane
+            .submit_plan_result(
+                "builder-token-123",
+                plan_result_request(
+                    &plan.task_id,
+                    plan.fencing_token,
+                    r#"{"summary":"out","paths":["elsewhere/file.txt"]}"#,
+                ),
+            )
+            .unwrap();
+        assert_eq!(response.status, "awaiting_human");
+
+        // posted_at を持たない旧状態を再現する（serde(default) で 0 になる）。
+        {
+            let mut state = plane.state.lock().unwrap();
+            let task = state.tasks.get_mut(&plan.task_id).unwrap();
+            task.plan
+                .as_mut()
+                .unwrap()
+                .outcome
+                .as_mut()
+                .unwrap()
+                .posted_at = 0;
+        }
+
+        clock.advance(40);
+        forge.set_issue_labels(
+            "Zli-UoA/zoo2",
+            1,
+            vec!["plan: approved".to_string(), "task:code".to_string()],
+        );
+        assert_eq!(plane.poll_issues("Zli-UoA/zoo2").unwrap().len(), 1);
+        {
+            let state = plane.state.lock().unwrap();
+            assert_eq!(state.human_waits.len(), 1);
+            let record = state.human_waits.values().next().unwrap();
+            assert_eq!(record.awaiting_since, 0);
+            assert_eq!(record.build_queued_at, 10_040);
+        }
+
+        let metrics = plane.metrics(Some("Zli-UoA/zoo2"));
+        assert_eq!(metrics.human_intervention.completed_samples, 1);
+        assert_eq!(metrics.human_intervention.total_wait_secs, 0);
+        assert_eq!(metrics.human_intervention.average_wait_secs, 0);
+        assert_eq!(metrics.human_intervention.max_wait_secs, 0);
+        assert_eq!(metrics.human_intervention.unresolved, 0);
+    }
+
+    #[test]
+    fn metrics_human_intervention_reconstructs_legacy_plan_with_existing_build() {
+        let forge = Arc::new(FakeForge::new());
+        forge.put_build_base(build_base_with_policy(plan_policy()));
+        let clock = Arc::new(TestClock::new(10_000));
+        let plane = ControlPlane::with_clock(
+            forge.clone(),
+            ControlPlaneConfig {
+                task_timeout_secs: 1000,
+                shadow: false,
+                sweep: SweepConfig::default(),
+            },
+            clock.clone(),
+        );
+        plane
+            .register_worker(
+                "builder",
+                "builder-token-123",
+                WorkerLimits {
+                    max_concurrent: 1,
+                    max_tasks_per_day: 20,
+                },
+            )
+            .unwrap();
+
+        forge.put_issue(
+            "Zli-UoA/zoo2",
+            approved_issue(1, "Legacy linked plan", "body", &["task:code"]),
+        );
+        assert_eq!(plane.poll_issues("Zli-UoA/zoo2").unwrap().len(), 1);
+        let plan = plane
+            .next_task_with_kind("builder-token-123", Some("plan"))
+            .unwrap()
+            .unwrap();
+        let response = plane
+            .submit_plan_result(
+                "builder-token-123",
+                plan_result_request(
+                    &plan.task_id,
+                    plan.fencing_token,
+                    r#"{"summary":"out","paths":["elsewhere/file.txt"]}"#,
+                ),
+            )
+            .unwrap();
+        assert_eq!(response.status, "awaiting_human");
+
+        clock.advance(40);
+        forge.set_issue_labels(
+            "Zli-UoA/zoo2",
+            1,
+            vec!["plan: approved".to_string(), "task:code".to_string()],
+        );
+        assert_eq!(plane.poll_issues("Zli-UoA/zoo2").unwrap().len(), 1);
+
+        // 旧状態では人間承認の記録がなく、plan と build タスクだけが残っている。
+        {
+            let mut state = plane.state.lock().unwrap();
+            state.human_waits.clear();
+        }
+
+        let metrics = plane.metrics(Some("Zli-UoA/zoo2"));
+        assert_eq!(metrics.human_intervention.completed_samples, 1);
+        assert_eq!(metrics.human_intervention.total_wait_secs, 40);
+        assert_eq!(metrics.human_intervention.average_wait_secs, 40);
+        assert_eq!(metrics.human_intervention.max_wait_secs, 40);
+        assert_eq!(metrics.human_intervention.unresolved, 0);
+
+        // plan より前に投入された build は完了サンプルに誤計上しない。
+        {
+            let mut state = plane.state.lock().unwrap();
+            for task in state.tasks.values_mut() {
+                if task.build.is_some() {
+                    task.queued_at = Some(9_999);
+                }
+            }
+        }
+        let invalid = plane.metrics(Some("Zli-UoA/zoo2"));
+        assert_eq!(invalid.human_intervention.completed_samples, 0);
+        assert_eq!(invalid.human_intervention.unresolved, 1);
+    }
+
+    #[test]
+    fn metrics_human_intervention_ignores_closed_or_rejected_issue_plans() {
+        let forge = Arc::new(FakeForge::new());
+        forge.put_build_base(build_base_with_policy(plan_policy()));
+        let clock = Arc::new(TestClock::new(10_000));
+        let plane = ControlPlane::with_clock(
+            forge.clone(),
+            ControlPlaneConfig {
+                task_timeout_secs: 1000,
+                shadow: false,
+                sweep: SweepConfig::default(),
+            },
+            clock.clone(),
+        );
+        plane
+            .register_worker(
+                "builder",
+                "builder-token-123",
+                WorkerLimits {
+                    max_concurrent: 1,
+                    max_tasks_per_day: 20,
+                },
+            )
+            .unwrap();
+        forge.put_issue(
+            "Zli-UoA/zoo2",
+            approved_issue(1, "Open plan", "body", &["task:code"]),
+        );
+        assert_eq!(plane.poll_issues("Zli-UoA/zoo2").unwrap().len(), 1);
+        let plan = plane
+            .next_task_with_kind("builder-token-123", Some("plan"))
+            .unwrap()
+            .unwrap();
+        let response = plane
+            .submit_plan_result(
+                "builder-token-123",
+                plan_result_request(
+                    &plan.task_id,
+                    plan.fencing_token,
+                    r#"{"summary":"out","paths":["elsewhere/file.txt"]}"#,
+                ),
+            )
+            .unwrap();
+        assert_eq!(response.status, "awaiting_human");
+        assert_eq!(
+            plane
+                .metrics(Some("Zli-UoA/zoo2"))
+                .human_intervention
+                .unresolved,
+            1
+        );
+
+        // close された Issue の plan は未解決から外れる。
+        forge.put_issue(
+            "Zli-UoA/zoo2",
+            ForgeIssue {
+                number: 1,
+                title: "Open plan".to_string(),
+                body: "body".to_string(),
+                state: "closed".to_string(),
+                labels: vec!["task:code".to_string()],
+            },
+        );
+        assert!(plane.poll_issues("Zli-UoA/zoo2").unwrap().is_empty());
+        assert_eq!(
+            plane
+                .metrics(Some("Zli-UoA/zoo2"))
+                .human_intervention
+                .unresolved,
+            0
+        );
+
+        // plan: rejected の Issue も未解決から外れる。
+        forge.put_issue(
+            "Zli-UoA/zoo2",
+            ForgeIssue {
+                number: 1,
+                title: "Open plan".to_string(),
+                body: "body".to_string(),
+                state: "open".to_string(),
+                labels: vec!["task:code".to_string(), PLAN_REJECTED_LABEL.to_string()],
+            },
+        );
+        assert!(plane.poll_issues("Zli-UoA/zoo2").unwrap().is_empty());
+        assert_eq!(
+            plane
+                .metrics(Some("Zli-UoA/zoo2"))
+                .human_intervention
+                .unresolved,
+            0
+        );
+
+        // reopen して rejected を外すと再び未解決に戻る。
+        forge.set_issue_labels("Zli-UoA/zoo2", 1, vec!["task:code".to_string()]);
+        assert!(plane.poll_issues("Zli-UoA/zoo2").unwrap().is_empty());
+        assert_eq!(
+            plane
+                .metrics(Some("Zli-UoA/zoo2"))
+                .human_intervention
+                .unresolved,
+            1
+        );
+    }
+
+    #[test]
+    fn revert_target_matches_short_sha_prefixes() {
+        let short = crate::forge::RevertTarget {
+            pull_request: None,
+            commit_sha: Some("abc1234".to_string()),
+        };
+        assert!(revert_target_matches(
+            10,
+            Some("abc1234ffffffffffff"),
+            &short
+        ));
+        assert!(revert_target_matches(
+            10,
+            Some("ABC1234FFFFFFFFFFFF"),
+            &short
+        ));
+        assert!(!revert_target_matches(10, Some("abc1235ffffffff"), &short));
+        let too_short = crate::forge::RevertTarget {
+            pull_request: None,
+            commit_sha: Some("abc123".to_string()),
+        };
+        assert!(!revert_target_matches(
+            10,
+            Some("abc1234ffffffff"),
+            &too_short
+        ));
+        let by_number = crate::forge::RevertTarget {
+            pull_request: Some(42),
+            commit_sha: None,
+        };
+        assert!(revert_target_matches(42, None, &by_number));
+        assert!(!revert_target_matches(43, None, &by_number));
+    }
+
+    #[test]
+    fn metrics_human_intervention_does_not_double_count_replanned_plans() {
+        let forge = Arc::new(FakeForge::new());
+        forge.put_build_base(build_base_with_policy(plan_policy()));
+        let clock = Arc::new(TestClock::new(10_000));
+        let plane = ControlPlane::with_clock(
+            forge.clone(),
+            ControlPlaneConfig {
+                task_timeout_secs: 1000,
+                shadow: false,
+                sweep: SweepConfig::default(),
+            },
+            clock.clone(),
+        );
+        plane
+            .register_worker(
+                "builder",
+                "builder-token-123",
+                WorkerLimits {
+                    max_concurrent: 1,
+                    max_tasks_per_day: 20,
+                },
+            )
+            .unwrap();
+
+        forge.put_issue(
+            "Zli-UoA/zoo2",
+            approved_issue(1, "Replanned issue", "body", &["task:code"]),
+        );
+        assert_eq!(plane.poll_issues("Zli-UoA/zoo2").unwrap().len(), 1);
+        let old_plan = plane
+            .next_task_with_kind("builder-token-123", Some("plan"))
+            .unwrap()
+            .unwrap();
+        let old_response = plane
+            .submit_plan_result(
+                "builder-token-123",
+                plan_result_request(
+                    &old_plan.task_id,
+                    old_plan.fencing_token,
+                    r#"{"summary":"old","paths":["elsewhere/file.txt"]}"#,
+                ),
+            )
+            .unwrap();
+        assert_eq!(old_response.status, "awaiting_human");
+
+        clock.advance(10);
+        forge.set_issue_labels(
+            "Zli-UoA/zoo2",
+            1,
+            vec!["task:code".to_string(), PLAN_REPLAN_LABEL.to_string()],
+        );
+        assert_eq!(plane.poll_issues("Zli-UoA/zoo2").unwrap().len(), 1);
+        let new_plan = plane
+            .next_task_with_kind("builder-token-123", Some("plan"))
+            .unwrap()
+            .unwrap();
+        let new_response = plane
+            .submit_plan_result(
+                "builder-token-123",
+                plan_result_request(
+                    &new_plan.task_id,
+                    new_plan.fencing_token,
+                    r#"{"summary":"new","paths":["elsewhere/file.txt"]}"#,
+                ),
+            )
+            .unwrap();
+        assert_eq!(new_response.status, "awaiting_human");
+
+        clock.advance(30);
+        forge.set_issue_labels(
+            "Zli-UoA/zoo2",
+            1,
+            vec!["task:code".to_string(), PLAN_APPROVED_LABEL.to_string()],
+        );
+        assert_eq!(plane.poll_issues("Zli-UoA/zoo2").unwrap().len(), 1);
+
+        let metrics = plane.metrics(Some("Zli-UoA/zoo2"));
+        assert_eq!(metrics.human_intervention.completed_samples, 1);
+        assert_eq!(metrics.human_intervention.total_wait_secs, 30);
+        assert_eq!(metrics.human_intervention.average_wait_secs, 30);
+        assert_eq!(metrics.human_intervention.max_wait_secs, 30);
+        assert_eq!(metrics.human_intervention.unresolved, 0);
+
+        // human_waits がない旧状態でも最新の plan だけを 1 サンプルとして再構成する。
+        {
+            let mut state = plane.state.lock().unwrap();
+            state.human_waits.clear();
+        }
+        let legacy = plane.metrics(Some("Zli-UoA/zoo2"));
+        assert_eq!(legacy.human_intervention.completed_samples, 1);
+        assert_eq!(legacy.human_intervention.total_wait_secs, 30);
+        assert_eq!(legacy.human_intervention.unresolved, 0);
+    }
+
+    #[test]
+    fn sweep_persists_revert_observations_by_sha_and_pr_number_without_false_positives() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("state.db");
+        let forge = Arc::new(FakeForge::new());
+        let policy = build_policy_with_fix(2);
+        forge.put_build_base(build_base_with_policy(policy.clone()));
+        forge.put_sweep_snapshot(SweepSnapshot {
+            repo: "Zli-UoA/zoo2".to_string(),
+            default_branch: "main".to_string(),
+            main_sha: "a".repeat(40),
+            main_checks: Vec::new(),
+            pull_requests: Vec::new(),
+            issues: Vec::new(),
+        });
+        let clock = Arc::new(TestClock::new(50_000));
+        let config = ControlPlaneConfig {
+            task_timeout_secs: 1000,
+            shadow: false,
+            sweep: SweepConfig::default(),
+        };
+        let store = Arc::new(SqlitePersistence::open(&db_path).unwrap());
+        let plane =
+            ControlPlane::with_persistence(forge.clone(), config.clone(), clock.clone(), store)
+                .unwrap();
+        plane
+            .register_worker(
+                "builder",
+                "builder-token-123",
+                WorkerLimits {
+                    max_concurrent: 1,
+                    max_tasks_per_day: 20,
+                },
+            )
+            .unwrap();
+        plane
+            .register_worker(
+                "reviewer",
+                "reviewer-token-123",
+                WorkerLimits {
+                    max_concurrent: 1,
+                    max_tasks_per_day: 20,
+                },
+            )
+            .unwrap();
+
+        let (pr100, _) = create_and_merge_build_pr(
+            &plane,
+            &forge,
+            "Zli-UoA/zoo2",
+            "Change value",
+            1,
+            "pub fn value() -> i32 { 2 }\n",
+            &policy,
+        );
+        let (pr101, _) = create_and_merge_build_pr(
+            &plane,
+            &forge,
+            "Zli-UoA/zoo2",
+            "Other change",
+            2,
+            "pub fn value() -> i32 { 3 }\n",
+            &policy,
+        );
+        let (pr102, _) = create_and_merge_build_pr(
+            &plane,
+            &forge,
+            "Zli-UoA/zoo2",
+            "Third change",
+            3,
+            "pub fn value() -> i32 { 4 }\n",
+            &policy,
+        );
+        assert_eq!((pr100, pr101, pr102), (100, 101, 102));
+
+        // merge SHA 一致で検出（本文にマーカーを含めても保存しない）
+        forge.put_closed_pull_request(
+            "Zli-UoA/zoo2",
+            ClosedPullRequest {
+                number: 200,
+                title: "Revert \"Change value\"".to_string(),
+                body: "This reverts commit merge-100.\n\nUNIQUE_REVERT_BODY_MARKER".to_string(),
+                merged: true,
+                merge_commit_sha: None,
+            },
+        );
+        // 元 PR 番号一致で検出
+        forge.put_closed_pull_request(
+            "Zli-UoA/zoo2",
+            ClosedPullRequest {
+                number: 201,
+                title: "Revert \"Other change\"".to_string(),
+                body: "Reverts Zli-UoA/zoo2#101".to_string(),
+                merged: true,
+                merge_commit_sha: None,
+            },
+        );
+        // 通常 PR・一致しない SHA・別 repo 番号・未マージ revert は誤検出しない
+        forge.put_closed_pull_request(
+            "Zli-UoA/zoo2",
+            ClosedPullRequest {
+                number: 202,
+                title: "Revert documentation cleanup".to_string(),
+                body: "No target in this body.".to_string(),
+                merged: true,
+                merge_commit_sha: None,
+            },
+        );
+        forge.put_closed_pull_request(
+            "Zli-UoA/zoo2",
+            ClosedPullRequest {
+                number: 203,
+                title: "Normal change".to_string(),
+                body: "This reverts commit unrelated-sha.".to_string(),
+                merged: true,
+                merge_commit_sha: None,
+            },
+        );
+        forge.put_closed_pull_request(
+            "Zli-UoA/zoo2",
+            ClosedPullRequest {
+                number: 204,
+                title: "Revert wrong repo".to_string(),
+                body: "Reverts Zli-UoA/other#101".to_string(),
+                merged: true,
+                merge_commit_sha: None,
+            },
+        );
+        forge.put_closed_pull_request(
+            "Zli-UoA/zoo2",
+            ClosedPullRequest {
+                number: 205,
+                title: "Revert \"Third change\"".to_string(),
+                body: "This reverts commit merge-102.".to_string(),
+                merged: false,
+                merge_commit_sha: None,
+            },
+        );
+
+        let report = plane.run_sweep("Zli-UoA/zoo2").unwrap();
+        assert!(report.detected.is_empty());
+
+        let state_json = {
+            let state = plane.state.lock().unwrap();
+            serde_json::to_string(&*state).unwrap()
+        };
+        assert!(!state_json.contains("UNIQUE_REVERT_BODY_MARKER"));
+        assert!(!state_json.contains("No target in this body."));
+
+        let metrics = plane.metrics(Some("Zli-UoA/zoo2"));
+        assert_eq!(metrics.reverts.merged, 3);
+        assert_eq!(metrics.reverts.reverted, 2);
+        assert_eq!(metrics.reverts.revert_rate_bps, 6_666);
+        assert_eq!(metrics.ci_failures.success, 3);
+        assert_eq!(metrics.ci_failures.failure_rate_bps, 0);
+
+        // metrics は Forge へアクセスせず永続化済みの観測値だけで応答する
+        forge.set_fail_fetches(true);
+        forge.set_fail_sweep_fetches(true);
+        forge.set_fail_closed_pr_fetches(true);
+        let offline = plane.metrics(Some("Zli-UoA/zoo2"));
+        assert_eq!(offline.reverts, metrics.reverts);
+        assert_eq!(offline.ci_failures, metrics.ci_failures);
+
+        // closed PR 取得失敗時も既存の sweep 本体は成功し、観測値は変わらない
+        forge.set_fail_sweep_fetches(false);
+        forge.set_fail_closed_pr_fetches(true);
+        let report = plane.run_sweep("Zli-UoA/zoo2").unwrap();
+        assert!(report.detected.is_empty());
+        assert_eq!(plane.metrics(Some("Zli-UoA/zoo2")).reverts, metrics.reverts);
+
+        // 再起動後も revert 観測と metrics が維持される
+        drop(plane);
+        let store = Arc::new(SqlitePersistence::open(&db_path).unwrap());
+        let plane = ControlPlane::with_persistence(forge.clone(), config, clock, store).unwrap();
+        let after_restart = plane.metrics(Some("Zli-UoA/zoo2"));
+        assert_eq!(after_restart.reverts.merged, 3);
+        assert_eq!(after_restart.reverts.reverted, 2);
+        assert_eq!(after_restart.reverts.revert_rate_bps, 6_666);
     }
 
     #[test]
@@ -12741,6 +14161,9 @@ mod tests {
         }))
         .unwrap();
         assert!(legacy.feedback.is_empty());
+        assert!(legacy.ci_observations.is_empty());
+        assert!(legacy.revert_observations.is_empty());
+        assert!(legacy.human_waits.is_empty());
 
         let temp = tempfile::tempdir().unwrap();
         let db_path = temp.path().join("state.db");

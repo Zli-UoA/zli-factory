@@ -1,10 +1,10 @@
 //! GitHub App を使った `Forge` の実装。
 
 use crate::forge::{
-    BuildBase, CreatedPullRequest, CreatedSweepComment, CreatedSweepIssue, Forge, ForgeError,
-    ForgeFileChange, ForgeIssue, ForgeReview, MergeOutcome, NewPullRequest, NewSweepIssue,
-    PostedReview, SweepCheck, SweepIssue, SweepIssueComment, SweepPullRequest, SweepSnapshot,
-    UpdatePullRequest,
+    BuildBase, ClosedPullRequest, CreatedPullRequest, CreatedSweepComment, CreatedSweepIssue,
+    Forge, ForgeError, ForgeFileChange, ForgeIssue, ForgeReview, MergeOutcome, NewPullRequest,
+    NewSweepIssue, PostedReview, SweepCheck, SweepIssue, SweepIssueComment, SweepPullRequest,
+    SweepSnapshot, UpdatePullRequest,
 };
 use crate::publication::ReviewPublication;
 use base64::Engine;
@@ -33,6 +33,8 @@ const USER_AGENT_VALUE: &str = "zli-factory-control-plane";
 const TOKEN_REFRESH_MARGIN_SECS: i64 = 60;
 const MAX_PAGE_COUNT: u64 = 1000;
 const MAX_SWEEP_ISSUE_PAGES: u64 = 10;
+/// revert 検出で取得する closed / merged PR の最大ページ数（1 ページ 100 件）。
+const MAX_SWEEP_CLOSED_PR_PAGES: u64 = 5;
 const SWEEP_ISSUE_MARKER: &str = "<!-- zli-factory-sweep:";
 /// 一時的な失敗に対して試す最大リクエスト回数（初回 + 3 回の再試行）。
 const MAX_REQUEST_ATTEMPTS: usize = 4;
@@ -828,6 +830,47 @@ impl Forge for GitHubForge {
         })
     }
 
+    fn fetch_closed_pull_requests(&self, repo: &str) -> Result<Vec<ClosedPullRequest>, ForgeError> {
+        validate_repo(repo)?;
+        let token = self.installation_token()?;
+        let api_base = &self.config.api_base_url;
+        let mut closed = Vec::new();
+        for page in 1..=MAX_SWEEP_CLOSED_PR_PAGES {
+            let url = format!(
+                "{api_base}/repos/{repo}/pulls?state=closed&per_page=100&sort=updated&direction=desc&page={page}"
+            );
+            let items: Vec<ClosedPullResponse> = self.get_json(&url, GITHUB_JSON_ACCEPT, &token)?;
+            let count = items.len();
+            for item in items {
+                let merged = match item.merged_at.as_deref() {
+                    Some(value) if !value.trim().is_empty() => {
+                        parse_timestamp(value, "closed PR の merged_at")?;
+                        true
+                    }
+                    _ => false,
+                };
+                let merge_commit_sha = item
+                    .merge_commit_sha
+                    .map(|sha| sha.trim().to_string())
+                    .filter(|sha| !sha.is_empty());
+                closed.push(ClosedPullRequest {
+                    number: item.number,
+                    title: item.title,
+                    body: item.body.unwrap_or_default(),
+                    merged,
+                    merge_commit_sha,
+                });
+            }
+            if count < 100 {
+                break;
+            }
+        }
+        // ページ上限に達した場合は、更新日時の新しい順で取得できた範囲だけを返す。
+        // 大きなリポジトリでも revert 観測が毎回エラーで止まらないようにする。
+        closed.sort_by_key(|pull_request| pull_request.number);
+        Ok(closed)
+    }
+
     fn create_issue(
         &self,
         repo: &str,
@@ -1532,6 +1575,18 @@ struct SweepPullResponse {
     user: Option<Actor>,
     updated_at: String,
     head: GitRef,
+}
+
+#[derive(Deserialize)]
+struct ClosedPullResponse {
+    number: u64,
+    title: String,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    merged_at: Option<String>,
+    #[serde(default)]
+    merge_commit_sha: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -5885,5 +5940,223 @@ mod tests {
             server.request_count("POST", "/repos/octo/demo/git/blobs"),
             2
         );
+    }
+
+    #[test]
+    fn parses_revert_targets_and_rejects_normal_pull_requests() {
+        let target = crate::forge::parse_revert_target(
+            "octo/demo",
+            "Revert \"Fix flaky test\"",
+            "This reverts commit 0123456789abcdef0123456789abcdef01234567.\n\nbody",
+        )
+        .expect("sha revert");
+        assert_eq!(
+            target.commit_sha.as_deref(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
+        assert_eq!(target.pull_request, None);
+
+        let target = crate::forge::parse_revert_target(
+            "octo/demo",
+            "Revert \"Add feature\"",
+            "Reverts octo/demo#42",
+        )
+        .expect("pr revert");
+        assert_eq!(target.pull_request, Some(42));
+        assert_eq!(target.commit_sha, None);
+
+        let target = crate::forge::parse_revert_target(
+            "octo/demo",
+            "Normal title",
+            "This reverts commit abcdef1234567890.",
+        )
+        .expect("sha phrase revert");
+        assert_eq!(target.commit_sha.as_deref(), Some("abcdef1234567890"));
+
+        assert!(crate::forge::parse_revert_target(
+            "octo/demo",
+            "Revert documentation cleanup",
+            "No target in this body.",
+        )
+        .is_none());
+        assert!(
+            crate::forge::parse_revert_target("octo/demo", "Normal", "Reverts octo/demo#42",)
+                .is_none()
+        );
+        assert!(crate::forge::parse_revert_target(
+            "octo/demo",
+            "Revert \"other\"",
+            "Reverts octo/other#42",
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn fetch_closed_pull_requests_pages_and_parses_merged_reverts() {
+        let (pkcs8_pem, _) = test_key_pems();
+        let mut page1 = vec![json!({
+            "number": 12,
+            "title": "Revert \"Fix flaky test\"",
+            "body": "This reverts commit 0123456789abcdef0123456789abcdef01234567.\nsecret-body-marker",
+            "merged_at": "2026-12-25T00:00:00Z",
+            "merge_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+        })];
+        for index in 1..100 {
+            page1.push(json!({
+                "number": 1000 + index,
+                "title": format!("filler {index}"),
+                "body": null,
+                "merged_at": null,
+                "merge_commit_sha": null,
+            }));
+        }
+        let page2 = vec![json!({
+            "number": 11,
+            "title": "Normal closed PR",
+            "body": "normal body",
+            "merged_at": "2026-12-24T00:00:00Z",
+            "merge_commit_sha": null,
+        })];
+        let page1_for_handler = page1.clone();
+        let server = MockServer::start(move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/app/installations/777/access_tokens") => MockResponse::json(
+                    200,
+                    json!({"token": TOKEN, "expires_at": "2099-01-01T00:00:00Z"}),
+                ),
+                (
+                    "GET",
+                    "/repos/octo/demo/pulls?state=closed&per_page=100&sort=updated&direction=desc&page=1",
+                ) => MockResponse::json(200, Value::Array(page1_for_handler.clone())),
+                (
+                    "GET",
+                    "/repos/octo/demo/pulls?state=closed&per_page=100&sort=updated&direction=desc&page=2",
+                ) => MockResponse::json(200, Value::Array(page2.clone())),
+                _ => MockResponse::text(404, "unexpected request"),
+            }
+        });
+        let forge = GitHubForge::new(test_config(&server, pkcs8_pem)).expect("construct forge");
+        let closed = forge
+            .fetch_closed_pull_requests("octo/demo")
+            .expect("fetch closed PRs");
+        assert_eq!(closed.len(), 101);
+        let revert = closed
+            .iter()
+            .find(|pull_request| pull_request.number == 12)
+            .unwrap();
+        assert!(revert.merged);
+        assert_eq!(
+            revert.merge_commit_sha.as_deref(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
+        assert!(revert.body.contains("secret-body-marker"));
+        let normal = closed
+            .iter()
+            .find(|pull_request| pull_request.number == 11)
+            .unwrap();
+        assert!(normal.merged);
+        assert_eq!(normal.merge_commit_sha, None);
+        let non_merged = closed
+            .iter()
+            .find(|pull_request| pull_request.number == 1001)
+            .unwrap();
+        assert!(!non_merged.merged);
+        assert_eq!(closed[0].number, 11);
+
+        assert_eq!(
+            server.request_count(
+                "GET",
+                "/repos/octo/demo/pulls?state=closed&per_page=100&sort=updated&direction=desc&page=1"
+            ),
+            1
+        );
+        assert_eq!(
+            server.request_count(
+                "GET",
+                "/repos/octo/demo/pulls?state=closed&per_page=100&sort=updated&direction=desc&page=2"
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn fetch_closed_pull_requests_caps_pages_and_hides_credentials_on_bad_responses() {
+        let (pkcs8_pem, _) = test_key_pems();
+        let full_page = Value::Array(
+            (1..=100)
+                .map(|index| {
+                    json!({
+                        "number": index,
+                        "title": format!("filler {index}"),
+                        "body": null,
+                        "merged_at": null,
+                        "merge_commit_sha": null,
+                    })
+                })
+                .collect(),
+        );
+        let full_page_for_handler = full_page.clone();
+        let limit_server = MockServer::start(move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/app/installations/777/access_tokens") => MockResponse::json(
+                    200,
+                    json!({"token": TOKEN, "expires_at": "2099-01-01T00:00:00Z"}),
+                ),
+                ("GET", path)
+                    if path.starts_with(
+                        "/repos/octo/demo/pulls?state=closed&per_page=100&sort=updated&direction=desc&page=",
+                    ) =>
+                {
+                    MockResponse::json(200, full_page_for_handler.clone())
+                }
+                _ => MockResponse::text(404, "unexpected request"),
+            }
+        });
+        let limit_forge =
+            GitHubForge::new(test_config(&limit_server, pkcs8_pem.clone())).expect("forge");
+        let closed = limit_forge
+            .fetch_closed_pull_requests("octo/demo")
+            .expect("page cap must return partial closed PRs");
+        assert_eq!(closed.len(), 500);
+        for page in 1..=5 {
+            assert_eq!(
+                limit_server.request_count(
+                    "GET",
+                    &format!(
+                        "/repos/octo/demo/pulls?state=closed&per_page=100&sort=updated&direction=desc&page={page}"
+                    )
+                ),
+                1
+            );
+        }
+        assert_eq!(
+            limit_server.request_count(
+                "GET",
+                "/repos/octo/demo/pulls?state=closed&per_page=100&sort=updated&direction=desc&page=6"
+            ),
+            0
+        );
+
+        let bad_server = MockServer::start(|request| {
+            match (request.method.as_str(), request.path.as_str()) {
+            ("POST", "/app/installations/777/access_tokens") => MockResponse::json(
+                200,
+                json!({"token": TOKEN, "expires_at": "2099-01-01T00:00:00Z"}),
+            ),
+            (
+                "GET",
+                "/repos/octo/bad/pulls?state=closed&per_page=100&sort=updated&direction=desc&page=1",
+            ) => MockResponse::text(200, "{\"token\":\"ghs_secret_body\" malformed"),
+            _ => MockResponse::text(404, "unexpected request"),
+        }
+        });
+        let bad_forge = GitHubForge::new(test_config(&bad_server, pkcs8_pem)).expect("forge");
+        let error = bad_forge
+            .fetch_closed_pull_requests("octo/bad")
+            .expect_err("bad JSON must error");
+        let message = error.to_string();
+        assert!(message.contains("解釈できません"));
+        assert!(!message.contains(TOKEN));
+        assert!(!message.contains("ghs_secret_body"));
     }
 }
