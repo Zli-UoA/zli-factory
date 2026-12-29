@@ -40,12 +40,15 @@ Zli-UoA の複数リポジトリ（zoo2、zeee、AuthZ、emoji、oki、zoo2-infr
 - Issue が close されたり `plan: approved` が外れたりすると、その Issue の未実行（queued / running）の build タスクはポーリング時にキャンセルされ、PR は作られない。作成済みの PR は自動で閉じない
 - 運用者は運用者 API または CLI（`zli-factory admin task cancel`）で queued / running の build・review タスクをキャンセルできる
 - 失敗や人間の判断が必要な場合は自動マージせず、人間へエスカレーションされる
+- フィードバックは CLI `zli-factory feedback submit` または `POST /api/feedback` から受け付け、Secret 検査・日次上限・重複抑止のうえ GitHub Issue にする。作成された Issue は人間のトリアージまで自動 build されない
+- 大きなリポジトリでは base ポリシーの `snapshot.exclude_paths` / `snapshot.max_file_bytes` / `snapshot.max_total_bytes` でタスク配布スナップショットを制限できる
 
 ## ドキュメント
 
 - [docs/product.md](docs/product.md): 何を作るか。目的、利用者、機能、自律性、振る舞い、安全境界、非目標
 - [docs/roadmap.md](docs/roadmap.md): フェーズ計画、exit criteria、成功指標、未決定事項、直近のバックログ
-- [docs/operations.md](docs/operations.md): 常駐ワーカーの上限の推奨値、状態確認・上限変更の管理 API、キュー待機理由の見方
+- [docs/operations.md](docs/operations.md): 常駐ワーカーの上限の推奨値、状態確認・上限変更の管理 API、キュー待機理由、フィードバック、スナップショット、複数リポジトリ運用
+- [docs/repo-onboarding.md](docs/repo-onboarding.md): 対象リポジトリ追加前の確認、base ポリシー例、段階的な有効化、zoo2 / zoo2-infra 固有の注意点
 - [eval/README.md](eval/README.md): 評価の考え方、ベースライン、合否基準
 - [AGENTS.md](AGENTS.md): このリポジトリで作業するエージェント向けのルール
 
