@@ -4,7 +4,7 @@
     "review": true,
     "sweep": true,
     "triage": false,
-    "plan": false,
+    "plan": true,
     "build": true,
     "fix": true
   },
