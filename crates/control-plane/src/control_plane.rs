@@ -736,6 +736,10 @@ struct State {
     revert_observations: BTreeMap<String, RevertObservation>,
     #[serde(default)]
     human_waits: BTreeMap<String, HumanWaitRecord>,
+    /// close / `plan: rejected` になった Issue の awaiting_human plan のタスク ID。
+    /// 未解決の人間待ち件数から除外する。
+    #[serde(default)]
+    inactive_plan_tasks: BTreeSet<String>,
 }
 
 /// 周期処理・ログの重複を抑えるための実行時状態（永続化しない）。
@@ -2166,6 +2170,7 @@ impl ControlPlane {
             &approved_issues,
             &rejected_issues,
         )?;
+        self.refresh_inactive_plan_tasks(repo, &open_issues, &rejected_issues)?;
         if !cancelled.is_empty() {
             eprintln!(
                 "issue-poll {repo}: cancelled={} task_ids={}",
@@ -2327,6 +2332,45 @@ impl ControlPlane {
             }
         }
         Ok(created)
+    }
+
+    /// close / `plan: rejected` の Issue に紐づく awaiting_human plan を未解決から除外する。
+    /// open かつ rejected でなくなった Issue は再び対象に戻す。
+    fn refresh_inactive_plan_tasks(
+        &self,
+        repo: &str,
+        open_issues: &BTreeSet<u64>,
+        rejected_issues: &BTreeSet<u64>,
+    ) -> Result<(), ControlPlaneError> {
+        let mut state = self.state.lock().unwrap();
+        let updates: Vec<(String, bool)> = state
+            .tasks
+            .values()
+            .filter(|task| task.task_kind == TaskKind::Plan && task.repo == repo)
+            .filter_map(|task| {
+                let plan = task.plan.as_ref()?;
+                let outcome = plan.outcome.as_ref()?;
+                if outcome.status != "awaiting_human" {
+                    return None;
+                }
+                let issue_number = plan.issue_number?;
+                let inactive =
+                    !open_issues.contains(&issue_number) || rejected_issues.contains(&issue_number);
+                Some((task.id.clone(), inactive))
+            })
+            .collect();
+        let mut changed = false;
+        for (task_id, inactive) in updates {
+            if inactive {
+                changed |= state.inactive_plan_tasks.insert(task_id);
+            } else {
+                changed |= state.inactive_plan_tasks.remove(&task_id);
+            }
+        }
+        if changed {
+            self.persist_state(&state)?;
+        }
+        Ok(())
     }
 
     /// 指定した Issue に紐づく未実行（queued / running）の build・plan タスクをキャンセルする。
@@ -5375,13 +5419,7 @@ impl ControlPlane {
                 continue;
             };
             let matched = merged.iter().find(|record| {
-                target.pull_request == Some(record.pull_request)
-                    || target.commit_sha.as_deref().is_some_and(|sha| {
-                        record
-                            .merge_sha
-                            .as_deref()
-                            .is_some_and(|merge_sha| merge_sha.eq_ignore_ascii_case(sha))
-                    })
+                revert_target_matches(record.pull_request, record.merge_sha.as_deref(), &target)
             });
             let Some(record) = matched else {
                 continue;
@@ -5624,7 +5662,9 @@ impl ControlPlane {
                 let Some(issue_number) = plan.issue_number else {
                     continue;
                 };
-                if outcome.status != "awaiting_human" {
+                if outcome.status != "awaiting_human"
+                    || state.inactive_plan_tasks.contains(&task.id)
+                {
                     continue;
                 }
                 let key = (task.repo.clone(), issue_number);
@@ -5646,7 +5686,9 @@ impl ControlPlane {
                 let Some(outcome) = plan.outcome.as_ref() else {
                     continue;
                 };
-                if outcome.status != "awaiting_human" {
+                if outcome.status != "awaiting_human"
+                    || state.inactive_plan_tasks.contains(&task.id)
+                {
                     continue;
                 }
                 if let Some(issue_number) = plan.issue_number {
@@ -5678,15 +5720,12 @@ impl ControlPlane {
                         .map(|candidate| candidate.queued_at)
                         .min()
                 });
-                if let Some(queued_at) = linked_build_queued_at {
-                    let wait = match queued_at {
-                        Some(queued_at)
-                            if outcome.posted_at != 0 && queued_at >= outcome.posted_at =>
-                        {
-                            queued_at - outcome.posted_at
-                        }
-                        _ => 0,
-                    };
+                let completed_wait = linked_build_queued_at.and_then(|queued_at| {
+                    let queued_at = queued_at?;
+                    (outcome.posted_at != 0 && queued_at >= outcome.posted_at)
+                        .then(|| queued_at - outcome.posted_at)
+                });
+                if let Some(wait) = completed_wait {
                     human.completed_samples += 1;
                     human.total_wait_secs = human.total_wait_secs.saturating_add(wait);
                     human.max_wait_secs = human.max_wait_secs.max(wait);
@@ -5884,6 +5923,29 @@ fn collect_merged_auto_merge_prs(state: &State, repo: Option<&str>) -> Vec<Merge
         .collect()
 }
 
+fn revert_target_matches(
+    record_pull_request: u64,
+    merge_sha: Option<&str>,
+    target: &crate::forge::RevertTarget,
+) -> bool {
+    if target.pull_request == Some(record_pull_request) {
+        return true;
+    }
+    let Some(sha) = target.commit_sha.as_deref() else {
+        return false;
+    };
+    // 短縮 SHA は 7 文字以上（Git の最小の一意 prefix）だけ照合する。
+    if sha.len() < 7 {
+        return false;
+    }
+    merge_sha.is_some_and(|merge_sha| {
+        merge_sha.len() >= sha.len()
+            && merge_sha
+                .get(..sha.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(sha))
+    })
+}
+
 fn find_unlinked_awaiting_plan(
     state: &State,
     repo: &str,
@@ -5901,7 +5963,10 @@ fn find_unlinked_awaiting_plan(
                 return None;
             }
             let outcome = plan.outcome.as_ref()?;
-            if outcome.status != "awaiting_human" || state.human_waits.contains_key(&task.id) {
+            if outcome.status != "awaiting_human"
+                || state.human_waits.contains_key(&task.id)
+                || state.inactive_plan_tasks.contains(&task.id)
+            {
                 return None;
             }
             Some((&task.id, outcome.posted_at))
@@ -12976,6 +13041,157 @@ mod tests {
         assert_eq!(metrics.human_intervention.average_wait_secs, 40);
         assert_eq!(metrics.human_intervention.max_wait_secs, 40);
         assert_eq!(metrics.human_intervention.unresolved, 0);
+
+        // plan より前に投入された build は完了サンプルに誤計上しない。
+        {
+            let mut state = plane.state.lock().unwrap();
+            for task in state.tasks.values_mut() {
+                if task.build.is_some() {
+                    task.queued_at = Some(9_999);
+                }
+            }
+        }
+        let invalid = plane.metrics(Some("Zli-UoA/zoo2"));
+        assert_eq!(invalid.human_intervention.completed_samples, 0);
+        assert_eq!(invalid.human_intervention.unresolved, 1);
+    }
+
+    #[test]
+    fn metrics_human_intervention_ignores_closed_or_rejected_issue_plans() {
+        let forge = Arc::new(FakeForge::new());
+        forge.put_build_base(build_base_with_policy(plan_policy()));
+        let clock = Arc::new(TestClock::new(10_000));
+        let plane = ControlPlane::with_clock(
+            forge.clone(),
+            ControlPlaneConfig {
+                task_timeout_secs: 1000,
+                shadow: false,
+                sweep: SweepConfig::default(),
+            },
+            clock.clone(),
+        );
+        plane
+            .register_worker(
+                "builder",
+                "builder-token-123",
+                WorkerLimits {
+                    max_concurrent: 1,
+                    max_tasks_per_day: 20,
+                },
+            )
+            .unwrap();
+        forge.put_issue(
+            "Zli-UoA/zoo2",
+            approved_issue(1, "Open plan", "body", &["task:code"]),
+        );
+        assert_eq!(plane.poll_issues("Zli-UoA/zoo2").unwrap().len(), 1);
+        let plan = plane
+            .next_task_with_kind("builder-token-123", Some("plan"))
+            .unwrap()
+            .unwrap();
+        let response = plane
+            .submit_plan_result(
+                "builder-token-123",
+                plan_result_request(
+                    &plan.task_id,
+                    plan.fencing_token,
+                    r#"{"summary":"out","paths":["elsewhere/file.txt"]}"#,
+                ),
+            )
+            .unwrap();
+        assert_eq!(response.status, "awaiting_human");
+        assert_eq!(
+            plane
+                .metrics(Some("Zli-UoA/zoo2"))
+                .human_intervention
+                .unresolved,
+            1
+        );
+
+        // close された Issue の plan は未解決から外れる。
+        forge.put_issue(
+            "Zli-UoA/zoo2",
+            ForgeIssue {
+                number: 1,
+                title: "Open plan".to_string(),
+                body: "body".to_string(),
+                state: "closed".to_string(),
+                labels: vec!["task:code".to_string()],
+            },
+        );
+        assert!(plane.poll_issues("Zli-UoA/zoo2").unwrap().is_empty());
+        assert_eq!(
+            plane
+                .metrics(Some("Zli-UoA/zoo2"))
+                .human_intervention
+                .unresolved,
+            0
+        );
+
+        // plan: rejected の Issue も未解決から外れる。
+        forge.put_issue(
+            "Zli-UoA/zoo2",
+            ForgeIssue {
+                number: 1,
+                title: "Open plan".to_string(),
+                body: "body".to_string(),
+                state: "open".to_string(),
+                labels: vec!["task:code".to_string(), PLAN_REJECTED_LABEL.to_string()],
+            },
+        );
+        assert!(plane.poll_issues("Zli-UoA/zoo2").unwrap().is_empty());
+        assert_eq!(
+            plane
+                .metrics(Some("Zli-UoA/zoo2"))
+                .human_intervention
+                .unresolved,
+            0
+        );
+
+        // reopen して rejected を外すと再び未解決に戻る。
+        forge.set_issue_labels("Zli-UoA/zoo2", 1, vec!["task:code".to_string()]);
+        assert!(plane.poll_issues("Zli-UoA/zoo2").unwrap().is_empty());
+        assert_eq!(
+            plane
+                .metrics(Some("Zli-UoA/zoo2"))
+                .human_intervention
+                .unresolved,
+            1
+        );
+    }
+
+    #[test]
+    fn revert_target_matches_short_sha_prefixes() {
+        let short = crate::forge::RevertTarget {
+            pull_request: None,
+            commit_sha: Some("abc1234".to_string()),
+        };
+        assert!(revert_target_matches(
+            10,
+            Some("abc1234ffffffffffff"),
+            &short
+        ));
+        assert!(revert_target_matches(
+            10,
+            Some("ABC1234FFFFFFFFFFFF"),
+            &short
+        ));
+        assert!(!revert_target_matches(10, Some("abc1235ffffffff"), &short));
+        let too_short = crate::forge::RevertTarget {
+            pull_request: None,
+            commit_sha: Some("abc123".to_string()),
+        };
+        assert!(!revert_target_matches(
+            10,
+            Some("abc1234ffffffff"),
+            &too_short
+        ));
+        let by_number = crate::forge::RevertTarget {
+            pull_request: Some(42),
+            commit_sha: None,
+        };
+        assert!(revert_target_matches(42, None, &by_number));
+        assert!(!revert_target_matches(43, None, &by_number));
     }
 
     #[test]

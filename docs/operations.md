@@ -104,12 +104,14 @@
   - auto-merge 判定時に取得した CI 状態が `unknown` の場合のみ、同じ PR head の既存 review / verify の `ci_state` で補完することがある
 - `reverts`: auto-merge で `merged` になった PR を母数にした revert 検出の集計。内訳は `merged`、`reverted`、`revert_rate_bps`
   - 分母 `merged` は auto-merge 成功した一意な PR 数、分子 `reverted` は revert PR と照合できた PR 数。`revert_rate_bps` は `reverted / merged * 10000` を切り捨てた整数の basis points（0〜10000）で、`merged` が 0 のときは 0 を返す
-  - 既存の sweep サイクルで最近の closed / merged PR を上限付きで取得し、Revert タイトルや `This reverts commit <sha>` / `Reverts <owner>/<repo>#<n>` を解析して、元 PR の番号または merge SHA と一致したものだけを永続化する。通常 PR は一致先がない限り数えない
-  - 解析結果は元 PR 番号・merge SHA・revert PR 番号などの最小情報だけを保存し、PR のタイトルや本文全体は保存しない。取得失敗・不正レスポンス・ページ上限時は観測をスキップし、既存の sweep や既存の観測値には影響させない
+  - 既存の sweep サイクルで最近の closed / merged PR を上限付きで取得し、Revert タイトルや `This reverts commit <sha>` / `Reverts <owner>/<repo>#<n>` を解析して、元 PR の番号または merge SHA（7 文字以上の短縮 SHA を含む）と一致したものだけを永続化する。通常 PR は一致先がない限り数えない
+  - 解析結果は元 PR 番号・merge SHA・revert PR 番号などの最小情報だけを保存し、PR のタイトルや本文全体は保存しない。取得失敗・不正レスポンス時は観測をスキップし、既存の sweep や既存の観測値には影響させない。closed / merged PR がページ上限を超える場合は更新日時の新しい順で取得できた範囲だけを解析し、ページ上限超過自体はエラーにしない
   - metrics の参照時は永続化済みの検出結果だけを集計し、Forge / GitHub への追加ネットワーク呼び出しは行わない。検出は sweep 周期に依存するため、次の sweep まで反映が遅れる。また観測ウィンドウ外の revert や Revert 以外の表現（手動修正・cherry-pick 取り消しなど）は検出できないため、revert 率は観測ウィンドウ内の下限値として扱う
 - `human_intervention`: 人間介入時間の代理指標。plan が `awaiting_human` になった時刻から、同じ Issue にリンクされた build の `build_task_queued` 時刻までの承認待ち秒数を集計する。内訳は `completed_samples`、`total_wait_secs`、`average_wait_secs`、`max_wait_secs`、`unresolved`、`longest_unresolved_wait_secs`
   - `completed_samples` / `total_wait_secs` / `average_wait_secs` / `max_wait_secs` は完了サンプルの件数、合計、平均（完了サンプル 0 のときは 0）、最大。`auto_approved` の plan や build が作られていない plan は完了サンプルに含めない
   - `unresolved` は build がまだ投入されていない `awaiting_human` の plan 件数、`longest_unresolved_wait_secs` は現在時刻までの最長待ち秒数
+  - 同じ Issue に複数の `awaiting_human` plan がある場合（`plan: replan` 後など）は最新の plan だけを対象にする。close や `plan: rejected` になった Issue の `awaiting_human` plan は未解決から除外し、open かつ rejected でなくなれば再び対象に戻す
+  - 旧状態で人間承認の記録がない場合は、同じ Issue の build が plan の提示後に投入されていれば完了サンプルとして待ち時間を再構成する。plan より前に投入された build は完了サンプルに数えない
   - これは実際の人間の作業時間や auto-merge escalation 後の対応時間ではなく、plan 承認待ちの時間を代理指標として測ったもの
 - `queue`: キューの `queued` / `running`、上限待ち件数、待機理由ごとの件数、`stalled` / `stalled_queued` / `stalled_running` と滞留タスクの詳細 `stalled_tasks`（`task_id`、`task_kind`、`repo`、`pull_request`、`state`、`elapsed_secs`、`waiting_reason`、`worker_id`、`lease_expires_at`、`lease_expired_count`）。`repo` を指定した場合はそのリポジトリのタスクに絞る
 - `workers`: ワーカー数、実行中タスクを持つワーカー数と active タスク数、一時停止中、日次・並列上限で待機中のワーカー数
