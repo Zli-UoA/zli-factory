@@ -4,7 +4,7 @@ use crate::forge::{
     PostedReview, SweepIssue, SweepIssueComment, SweepSnapshot, UpdatePullRequest,
 };
 use crate::publication::ReviewPublication;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use zli_factory_core::ChangedFile;
 use zli_factory_worker::{CiStatus, TaskFile};
@@ -77,6 +77,7 @@ struct FakeState {
     fail_posts: bool,
     fail_fetches: bool,
     issues: HashMap<String, Vec<StoredIssue>>,
+    hidden_open_issues: HashSet<(String, u64)>,
     fail_issue_fetch: bool,
     fail_issue_label_removal: bool,
     removed_issue_labels: Vec<FakeRemovedIssueLabel>,
@@ -190,6 +191,17 @@ impl FakeForge {
 
     pub fn set_fail_issue_fetch(&self, fail: bool) {
         self.state.lock().unwrap().fail_issue_fetch = fail;
+    }
+
+    /// open Issue 一覧に一時的に現れない状態を再現する（GitHub の一覧の遅延用）。
+    pub fn set_issue_hidden_from_open_list(&self, repo: &str, issue_number: u64, hidden: bool) {
+        let mut state = self.state.lock().unwrap();
+        let key = (repo.to_string(), issue_number);
+        if hidden {
+            state.hidden_open_issues.insert(key);
+        } else {
+            state.hidden_open_issues.remove(&key);
+        }
     }
 
     pub fn set_fail_issue_label_removal(&self, fail: bool) {
@@ -533,11 +545,34 @@ impl Forge for FakeForge {
             .map(|issues| {
                 issues
                     .iter()
-                    .filter(|stored| !stored.is_pull_request && stored.issue.state == "open")
+                    .filter(|stored| {
+                        !stored.is_pull_request
+                            && stored.issue.state == "open"
+                            && !state
+                                .hidden_open_issues
+                                .contains(&(repo.to_string(), stored.issue.number))
+                    })
                     .map(|stored| stored.issue.clone())
                     .collect()
             })
             .unwrap_or_default())
+    }
+
+    fn fetch_issue(&self, repo: &str, issue_number: u64) -> Result<ForgeIssue, ForgeError> {
+        let state = self.state.lock().unwrap();
+        if state.fail_issue_fetch {
+            return Err(ForgeError("fake issue fetch failure".to_string()));
+        }
+        state
+            .issues
+            .get(repo)
+            .and_then(|issues| {
+                issues
+                    .iter()
+                    .find(|stored| !stored.is_pull_request && stored.issue.number == issue_number)
+            })
+            .map(|stored| stored.issue.clone())
+            .ok_or_else(|| ForgeError(format!("fake issue not found: {repo}#{issue_number}")))
     }
 
     fn fetch_open_issues_with_label(

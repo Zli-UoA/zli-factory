@@ -242,6 +242,14 @@ pub trait Forge: Send + Sync {
         ))
     }
 
+    /// Issue を番号で取得する。open / closed の状態を含む。
+    fn fetch_issue(&self, repo: &str, issue_number: u64) -> Result<ForgeIssue, ForgeError> {
+        let _ = (repo, issue_number);
+        Err(ForgeError(
+            "fetch_issue はこの Forge では利用できません".to_string(),
+        ))
+    }
+
     /// 指定ラベルが付いた open な Issue を取得する。pull request は含めない。
     fn fetch_open_issues_with_label(
         &self,
