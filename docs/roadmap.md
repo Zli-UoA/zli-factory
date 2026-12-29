@@ -29,6 +29,7 @@
 - Phase 2 強化 Wave 1 を実装した。コンフリクト時の base 追従 fix build タスク、評価・計測 API / CLI（`/api/admin/metrics`、`admin metrics`）、ハーネス非依存のタスク契約適合テストと 2 種類目ハーネス向け手順、脅威モデルと提出検証の Secret 検査強化を追加した
 - Phase 2 強化 Wave 2 を実装した。`checks.verify.required` による独立検証タスク（`verify`、builder とは別 worker 必須、check run `zli-factory/verify`、`changes_required` の fix 連携）、plan 契約 v2（受け入れ条件・テスト方針・リスク・タスク分割・確認点）と `request:consult` / `request:design` / `request:implement` の分離・`plan: rejected` / `plan: replan`、GitHub API の一時失敗リトライ、待機 / 長時間 running の滞留検知と周期ログ重複抑制を追加した
 - zli-factory 自身の `.agents/factory.json` で `agents.plan` を有効化した（人間判断）。`plan: approved` のない新しい Issue には plan タスクが自動投入され、要求種別ラベル（`request:consult` / `request:design` / `request:implement`）と計画内容に応じて自動承認または人間判断へ回る
+- 本番リポジトリ（zoo2 / zoo2-infra）で使うための先行整備として、フィードバック受付（CLI / API → GitHub Issue、Secret 検査・件数上限・重複抑止、人間のトリアージまで自動 build しない）とスナップショットの上限・除外設定（`snapshot.exclude_paths` / `snapshot.max_file_bytes` / `snapshot.max_total_bytes`）を Phase 3 の一部として前倒しする。理由: 本番運用では利用者フィードバックの集約と、大きなリポジトリでのタスク配布サイズ制御が必須で、欠けると運用できないため。影響: フィードバック Issue は通常の plan ポーリングに乗るが、人間の承認までは自動 build されない
 
 ## フェーズ計画
 
