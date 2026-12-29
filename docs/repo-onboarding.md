@@ -67,13 +67,30 @@
     "verify": {
       "required": false
     }
+  },
+  "snapshot": {
+    "exclude_paths": [
+      "docs/images/**",
+      "**/*.png",
+      "**/*.jpg",
+      "**/*.jpeg",
+      "**/*.gif",
+      "**/*.webp",
+      "frontend/public/emojibase-data/**",
+      "target/**",
+      "node_modules/**",
+      "dist/**",
+      "coverage/**"
+    ],
+    "max_file_bytes": 2097152,
+    "max_total_bytes": 67108864
   }
 }
 ```
 
 主な項目の意味:
 
-- `agents`: 現行実装が参照するのは `review` / `plan` / `build` の有効・無効だけ。`fix` と `sweep` はデシリアライズされるだけで、false にしても fix タスクの投入や sweep の実行は止まらない（sweep は制御盤の起動設定で制御する）。fix タスクは auto-merge 判定で `changes_required` や必須チェック失敗が起きたときに `limits.max_fix_rounds` の範囲で自動投入される。`triage` は未実装の機能を先回りして有効にしない
+- `agents`: 現行実装が参照するのは `review` / `plan` / `build` の有効・無効だけ。`fix` と `sweep` はデシリアライズされるだけで、false にしても fix タスクの投入や sweep の実行は止まらない（sweep は制御盤の起動設定で制御する）。fix タスクは auto-merge 判定で `changes_required` や必須チェック失敗が起きたときに `limits.max_fix_rounds` の範囲で自動投入される。`triage` は現行実装が参照しないため、先回りして有効にしない
 - `workers`: `allowed_owners` / `allowed_agents` / `allowed_tiers` は現行実装では読み込まれるだけで、タスク取得の許可判定には参照されない。タスク取得はワーカー登録時の `max_concurrent` / `max_tasks_per_day` / `paused` と、build を担当した `worker_id` の独立レビュー除外で制御される（[operations.md](operations.md)）
 - `protected_paths`: 組み込みの保護パスに追加して常に保護するリポジトリ固有の glob。ポリシーで外せない組み込み分は [product.md](product.md) を参照
 - `auto_merge.enabled`: 自律マージと、ポリシー内の計画自動承認の有効化。無効時は人間の承認に回る
@@ -82,7 +99,8 @@
 - `auto_merge.required_checks`: auto-merge に必要な必須チェック名。実在するチェック名と独立レビューの check を設定する
 - `limits`: 現行実装が参照するのは `max_changed_files`（1 タスクあたりの変更ファイル数上限）と `max_fix_rounds`（fix タスクの上限）だけ。`task_timeout_minutes` / `max_attempts` / `max_tasks_per_worker_per_day` / `max_concurrent_tasks_per_worker` は定義されているが参照されないため、設定しても上限にはならない。実際の日次・並列上限はワーカー登録時の `max_tasks_per_day` / `max_concurrent`（[operations.md](operations.md)）、タイムアウトは制御盤の起動設定 `task_timeout_secs` で決まる。有効に働く上限は小さく始める
 - `checks.verify.required`: true にすると独立検証タスクと `zli-factory/verify` が auto-merge 条件に加わる。`checks.review.require_strong_tier` は現行実装では読み込まれるだけで参照されず、ワーカーの tier 概念もないため、値を変えてもレビュー条件は変わらない
-- 現行の実装が受け付けるのは上記の項目だけであり、未知のフィールドを含むポリシーは設定不正として拒否され、review / plan / build / auto-merge が fail closed になる。`docs/product.md` と `docs/roadmap.md` にはスナップショット除外・上限設定（`snapshot.exclude_paths` / `snapshot.max_file_bytes` / `snapshot.max_total_bytes`）が記載されているが、現行の `FactoryConfig` には `snapshot` フィールドがなく、設定すると未知フィールドとして拒否される。実装が対応するまでは `.agents/factory.json` に `snapshot` を追加せず、この差分は導入前に実装と docs のどちらに従うか運用者・メンテナーで確認する
+- `snapshot`: タスクの `repo/` スナップショットから除外するパスの glob（`exclude_paths`）とサイズ上限（`max_file_bytes` / `max_total_bytes`）。既定値は `exclude_paths` が空、`max_file_bytes` が 2 MiB（2097152）、`max_total_bytes` が 64 MiB（67108864）。`exclude_paths` は安全な相対パスとして解釈できる glob（`*` は `/` 以外、`**` は `/` を含む）で、`**/*.lock` はルート直下の `Cargo.lock` に一致しないため必要なら `*.lock` も併記する。明示的に `0` を指定した場合は既定値に戻さず 0 バイト上限として扱う。除外したパスは事前ゲートや plan の自動承認で許可されず、変更する計画や PR は人間へエスカレーションされる。詳細は [operations.md の「スナップショットの上限と除外」](operations.md#スナップショットの上限と除外) を参照
+- 現行の実装が受け付けるのは上記の項目だけであり、未知のフィールドを含むポリシーは設定不正として拒否され、review / plan / build / auto-merge が fail closed になる
 
 ### 段階的な有効化
 
@@ -118,7 +136,7 @@
 
 ### zoo2（大きな公開モノレポ）
 
-- リポジトリが大きいため、`target/**`、`node_modules/**`、`dist/**`、ビルド生成物・カバレッジ・大きなバイナリをコミット・追跡しない状態を保ち、スナップショットと配布量を抑える。スナップショット除外・サイズ上限（`snapshot.exclude_paths` など）は `docs/product.md` / `docs/roadmap.md` に記載されているが現行実装では未対応で、`.agents/factory.json` に追加すると未知フィールドとして拒否される（上記「base ポリシー例」参照）。実装が対応するまではポリシー例に独自フィールドを追加しない
+- リポジトリが大きいため、`target/**`、`node_modules/**`、`dist/**`、ビルド生成物・カバレッジ・大きなバイナリをコミット・追跡しない状態を保ち、スナップショットと配布量を抑える。base ポリシーの `snapshot.exclude_paths` で画像・生成物など大きなアセットを除外し、`snapshot.max_file_bytes` / `snapshot.max_total_bytes` で上限を調整する（上記「base ポリシー例」および [operations.md の「スナップショットの上限と除外」](operations.md#スナップショットの上限と除外) 参照）。除外パスは事前ゲートや plan の自動承認で許可されないため、変更が必要なパスは除外せず、`protected_paths` や `auto_merge.allow_paths` と整合させる。除外設定の例は `drafts/zoo2/.agents/factory.json` も参考にできるが、同ファイルは草案であり変更対象外・正本ではない
 - 変更上限は最初に `limits.max_changed_files` を小さく（例: 10 前後）し、`auto_merge.allow_paths` は docs / tests など低リスク領域から始める
 - 認証・暗号・E2EE・SQL スキーマ・インフラ設定・署名・設計文書などは `protected_paths` に追加する（例: `backend/src/auth/**`、`backend/src/**/e2ee*`、`backend/sql/**`、`crates/zoo-crypto/**`、`infra/**`、`.sops.yaml`、`flake.nix`、`flake.lock`）。実際の保護対象は最新のリポジトリ構成で確認する
 - 公開リポジトリなので、Issue / PR / ログ / 評価データに private 情報や Secret を持ち込まない。既存の必須チェック名（例: CI のジョブ名）とブランチ保護を確認してから `required_checks` に設定する
