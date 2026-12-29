@@ -822,6 +822,107 @@ fn cli_release_and_fail_unblock_worker_after_validation_error() {
 }
 
 #[test]
+fn cli_feedback_submit_uses_login_config_and_reports_duplicate() {
+    let forge = Arc::new(FakeForge::new());
+    let plane = Arc::new(ControlPlane::new(
+        forge.clone(),
+        ControlPlaneConfig::default(),
+    ));
+    plane
+        .register_worker("alice", TOKEN, Default::default())
+        .unwrap();
+    let server = start_plane_server(plane, forge.clone());
+    let temp = tempfile::tempdir().unwrap();
+    let config_dir = temp.path().join("config");
+    let body_path = temp.path().join("feedback.txt");
+    std::fs::write(&body_path, "再現手順: ログイン後に画面が閉じる").unwrap();
+    let server_url = format!("http://{}", server.addr);
+    assert_success(&run_cli(
+        &config_dir,
+        &["login", "--server", &server_url, "--token", TOKEN, "--json"],
+    ));
+
+    let submitted = run_cli(
+        &config_dir,
+        &[
+            "feedback",
+            "submit",
+            "--repo",
+            REPO,
+            "--category",
+            "bug",
+            "--title",
+            "ログインできない",
+            "--body-file",
+            body_path.to_str().unwrap(),
+            "--harness",
+            "opencode",
+            "--model",
+            "deepseek-v4.1-flash",
+            "--json",
+        ],
+    );
+    let response = assert_success(&submitted);
+    assert_eq!(response["repo"], REPO);
+    assert_eq!(response["category"], "bug");
+    assert_eq!(response["duplicate"], false);
+    let issue_number = response["issue_number"].as_u64().unwrap();
+    assert_eq!(forge.created_issues().len(), 1);
+    assert_eq!(
+        forge.created_issues()[0].title,
+        "[feedback] ログインできない"
+    );
+    assert!(forge.created_issues()[0]
+        .body
+        .contains("再現手順: ログイン後に画面が閉じる"));
+
+    let duplicate = run_cli(
+        &config_dir,
+        &[
+            "feedback",
+            "submit",
+            "--repo",
+            REPO,
+            "--category",
+            "bug",
+            "--title",
+            "ログインできない",
+            "--body",
+            "再現手順: ログイン後に画面が閉じる",
+        ],
+    );
+    assert!(duplicate.status.success());
+    let stdout = String::from_utf8_lossy(&duplicate.stdout);
+    assert!(stdout.contains(&format!("#{issue_number}")), "{stdout}");
+    assert!(stdout.contains("既存 Issue"), "{stdout}");
+    assert!(stdout.contains("duplicate: true"), "{stdout}");
+    assert_eq!(forge.created_issues().len(), 1);
+
+    // --body と --body-file の両方指定はエラー
+    let invalid = run_cli(
+        &config_dir,
+        &[
+            "feedback",
+            "submit",
+            "--repo",
+            REPO,
+            "--category",
+            "bug",
+            "--title",
+            "title",
+            "--body",
+            "body",
+            "--body-file",
+            body_path.to_str().unwrap(),
+        ],
+    );
+    assert!(!invalid.status.success());
+    assert_eq!(forge.created_issues().len(), 1);
+
+    server.runtime.shutdown_background();
+}
+
+#[test]
 fn cli_admin_task_cancel_cancels_running_task_and_rejects_submit() {
     const ADMIN_TOKEN: &str = "admin-token-value";
     let forge = Arc::new(FakeForge::new());

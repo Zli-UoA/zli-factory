@@ -10,10 +10,11 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, Instant};
+use zli_factory_worker::fs_safe::read_regular_file;
 use zli_factory_worker::{
     create_temp_task_dir, prepare_review_task, submit_local_review, AgentInfo, BuildSubmitResponse,
-    MetricsReport, PlanSubmitResponse, PreparedTask, ReviewOutcome, SubmitResponse,
-    TaskActionResponse, WorkerError, WorkerStatus,
+    FeedbackSubmitRequest, FeedbackSubmitResponse, MetricsReport, PlanSubmitResponse, PreparedTask,
+    ReviewOutcome, SubmitResponse, TaskActionResponse, WorkerError, WorkerStatus,
 };
 
 #[derive(Debug, Parser)]
@@ -52,6 +53,64 @@ enum Command {
         #[command(subcommand)]
         command: AdminCommand,
     },
+    /// バグ報告・改善要望・質問などのフィードバックを送信する
+    Feedback {
+        #[command(subcommand)]
+        command: FeedbackCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum FeedbackCommand {
+    /// フィードバックを対象リポジトリへ送信する
+    Submit(FeedbackSubmitArgs),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum FeedbackCategoryArg {
+    Bug,
+    Improvement,
+    Question,
+    Other,
+}
+
+impl FeedbackCategoryArg {
+    fn as_str(self) -> &'static str {
+        match self {
+            FeedbackCategoryArg::Bug => "bug",
+            FeedbackCategoryArg::Improvement => "improvement",
+            FeedbackCategoryArg::Question => "question",
+            FeedbackCategoryArg::Other => "other",
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+struct FeedbackSubmitArgs {
+    /// 対象リポジトリ（owner/name）
+    #[arg(long)]
+    repo: String,
+    /// フィードバックの種別
+    #[arg(long, value_enum)]
+    category: FeedbackCategoryArg,
+    /// フィードバックのタイトル
+    #[arg(long)]
+    title: String,
+    /// フィードバックの本文（--body-file とどちらか一方を指定する）
+    #[arg(long)]
+    body: Option<String>,
+    /// 本文を書いたファイル（--body とどちらか一方を指定する）
+    #[arg(long)]
+    body_file: Option<PathBuf>,
+    /// ハーネス ID（任意の自己申告）
+    #[arg(long)]
+    harness: Option<String>,
+    /// モデル（任意の自己申告）
+    #[arg(long)]
+    model: Option<String>,
+    /// 機械可読な JSON で出力する
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -497,6 +556,65 @@ fn print_plan_submit(response: &PlanSubmitResponse, json: bool) -> Result<(), Wo
     Ok(())
 }
 
+fn print_feedback_submit(response: &FeedbackSubmitResponse, json: bool) -> Result<(), WorkerError> {
+    if json {
+        return print_json(response);
+    }
+    println!("repo: {}", response.repo);
+    println!("issue_number: #{}", response.issue_number);
+    println!("category: {}", response.category);
+    println!("duplicate: {}", response.duplicate);
+    if response.duplicate {
+        println!("note: 同じ内容の既存 Issue を返しました");
+    }
+    Ok(())
+}
+
+const MAX_FEEDBACK_BODY_FILE_BYTES: usize = 64 * 1024;
+
+fn resolve_feedback_body(
+    body: Option<String>,
+    body_file: Option<PathBuf>,
+) -> Result<String, WorkerError> {
+    match (body, body_file) {
+        (Some(body), None) => Ok(body),
+        (None, Some(path)) => {
+            let bytes = read_regular_file(&path, MAX_FEEDBACK_BODY_FILE_BYTES)
+                .map_err(|err| WorkerError::config(format!("cannot read body file: {err}")))?;
+            String::from_utf8(bytes)
+                .map_err(|_| WorkerError::config("body file is not valid UTF-8"))
+        }
+        _ => Err(WorkerError::config(
+            "provide exactly one of --body or --body-file",
+        )),
+    }
+}
+
+fn run_feedback_submit(args: FeedbackSubmitArgs) -> Result<(), WorkerError> {
+    let FeedbackSubmitArgs {
+        repo,
+        category,
+        title,
+        body,
+        body_file,
+        harness,
+        model,
+        json,
+    } = args;
+    let body = resolve_feedback_body(body, body_file)?;
+    let request = FeedbackSubmitRequest {
+        repo,
+        category: category.as_str().to_string(),
+        title,
+        body,
+        harness,
+        model,
+    };
+    let client = load_client()?;
+    let response = client.submit_feedback(&request)?;
+    print_feedback_submit(&response, json)
+}
+
 fn load_client() -> Result<ApiClient, WorkerError> {
     let cfg = config::load_config()?;
     ApiClient::new(&cfg.server_url, &cfg.token)
@@ -887,6 +1005,9 @@ fn run(args: Cli) -> Result<(), WorkerError> {
                 AdminTaskCommand::Cancel(args) => run_admin_task_cancel(args),
             },
             AdminCommand::Metrics(args) => run_admin_metrics(args),
+        },
+        Command::Feedback { command } => match command {
+            FeedbackCommand::Submit(args) => run_feedback_submit(args),
         },
     }
 }
@@ -1314,6 +1435,160 @@ mod tests {
             }
             _ => panic!("unexpected command"),
         }
+    }
+
+    #[test]
+    fn parses_feedback_submit_command() {
+        let cli = Cli::try_parse_from([
+            "zli-factory",
+            "feedback",
+            "submit",
+            "--repo",
+            "Zli-UoA/zoo2",
+            "--category",
+            "bug",
+            "--title",
+            "ログインできない",
+            "--body",
+            "再現手順です",
+            "--harness",
+            "opencode",
+            "--model",
+            "deepseek-v4.1-flash",
+            "--json",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Feedback {
+                command: FeedbackCommand::Submit(args),
+            } => {
+                assert_eq!(args.repo, "Zli-UoA/zoo2");
+                assert_eq!(args.category, FeedbackCategoryArg::Bug);
+                assert_eq!(args.category.as_str(), "bug");
+                assert_eq!(args.title, "ログインできない");
+                assert_eq!(args.body.as_deref(), Some("再現手順です"));
+                assert_eq!(args.body_file, None);
+                assert_eq!(args.harness.as_deref(), Some("opencode"));
+                assert_eq!(args.model.as_deref(), Some("deepseek-v4.1-flash"));
+                assert!(args.json);
+            }
+            _ => panic!("unexpected command"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "zli-factory",
+            "feedback",
+            "submit",
+            "--repo",
+            "Zli-UoA/zoo2",
+            "--category",
+            "improvement",
+            "--title",
+            "改善要望",
+            "--body-file",
+            "/tmp/feedback.txt",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Feedback {
+                command: FeedbackCommand::Submit(args),
+            } => {
+                assert_eq!(args.category, FeedbackCategoryArg::Improvement);
+                assert_eq!(args.category.as_str(), "improvement");
+                assert_eq!(args.body, None);
+                assert_eq!(args.body_file, Some(PathBuf::from("/tmp/feedback.txt")));
+                assert_eq!(args.harness, None);
+                assert_eq!(args.model, None);
+                assert!(!args.json);
+            }
+            _ => panic!("unexpected command"),
+        }
+
+        for (name, expected) in [
+            ("bug", FeedbackCategoryArg::Bug),
+            ("improvement", FeedbackCategoryArg::Improvement),
+            ("question", FeedbackCategoryArg::Question),
+            ("other", FeedbackCategoryArg::Other),
+        ] {
+            let cli = Cli::try_parse_from([
+                "zli-factory",
+                "feedback",
+                "submit",
+                "--repo",
+                "Zli-UoA/zoo2",
+                "--category",
+                name,
+                "--title",
+                "title",
+                "--body",
+                "body",
+            ])
+            .unwrap();
+            match cli.command {
+                Command::Feedback {
+                    command: FeedbackCommand::Submit(args),
+                } => {
+                    assert_eq!(args.category, expected);
+                    assert_eq!(args.category.as_str(), name);
+                }
+                _ => panic!("unexpected command"),
+            }
+        }
+
+        assert!(Cli::try_parse_from([
+            "zli-factory",
+            "feedback",
+            "submit",
+            "--repo",
+            "Zli-UoA/zoo2",
+            "--category",
+            "invalid",
+            "--title",
+            "title",
+            "--body",
+            "body",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn resolves_feedback_body_from_argument_or_file() {
+        assert_eq!(
+            resolve_feedback_body(Some("本文".to_string()), None).unwrap(),
+            "本文"
+        );
+        assert_eq!(
+            resolve_feedback_body(None, Some(PathBuf::from("/tmp/a")))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Config
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("body.txt");
+        std::fs::write(&path, "ファイルの本文").unwrap();
+        assert_eq!(
+            resolve_feedback_body(None, Some(path.clone())).unwrap(),
+            "ファイルの本文"
+        );
+        assert_eq!(
+            resolve_feedback_body(Some("arg".to_string()), Some(path))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Config
+        );
+        assert_eq!(
+            resolve_feedback_body(None, None).unwrap_err().kind(),
+            ErrorKind::Config
+        );
+        let invalid_utf8 = dir.path().join("invalid.txt");
+        std::fs::write(&invalid_utf8, [0xff, 0xfe]).unwrap();
+        assert_eq!(
+            resolve_feedback_body(None, Some(invalid_utf8))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Config
+        );
     }
 
     #[test]
