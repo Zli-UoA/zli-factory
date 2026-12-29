@@ -693,29 +693,16 @@ fn run_login(args: LoginArgs) -> Result<(), WorkerError> {
     print_status(&status, json)
 }
 
-fn print_metric_map(label: &str, counts: &std::collections::BTreeMap<String, usize>) {
-    if counts.is_empty() {
-        println!("{label}: none");
-    } else {
-        let joined = counts
-            .iter()
-            .map(|(key, count)| format!("{key}={count}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        println!("{label}: {joined}");
-    }
-}
-
-fn print_metrics(report: &MetricsReport, json: bool) -> Result<(), WorkerError> {
-    if json {
-        return print_json(report);
-    }
+fn format_metrics(report: &MetricsReport) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
     match &report.repo {
-        Some(repo) => println!("repo: {repo}"),
-        None => println!("repo: all"),
+        Some(repo) => writeln!(out, "repo: {repo}").unwrap(),
+        None => writeln!(out, "repo: all").unwrap(),
     }
-    println!("generated_at: {}", report.generated_at);
-    println!(
+    writeln!(out, "generated_at: {}", report.generated_at).unwrap();
+    writeln!(
+        out,
         "builds: total={} merged={} escalated={} pr_created={} pr_updated={} queued={} running={} failed={} cancelled={}",
         report.builds.total,
         report.builds.merged,
@@ -726,13 +713,17 @@ fn print_metrics(report: &MetricsReport, json: bool) -> Result<(), WorkerError> 
         report.builds.running,
         report.builds.failed,
         report.builds.cancelled,
-    );
-    print_metric_map("builds_by_status", &report.builds.by_status);
-    println!(
+    )
+    .unwrap();
+    write_metric_map(&mut out, "builds_by_status", &report.builds.by_status);
+    writeln!(
+        out,
         "fix_rounds: total={} fix_tasks={}",
         report.builds.fix_rounds_total, report.builds.fix_tasks
-    );
-    println!(
+    )
+    .unwrap();
+    writeln!(
+        out,
         "plans: total={} auto_approved={} awaiting_human={} running={} queued={} failed={} cancelled={}",
         report.plans.total,
         report.plans.auto_approved,
@@ -741,55 +732,105 @@ fn print_metrics(report: &MetricsReport, json: bool) -> Result<(), WorkerError> 
         report.plans.queued,
         report.plans.failed,
         report.plans.cancelled,
-    );
-    print_metric_map("plans_by_status", &report.plans.by_status);
-    println!(
+    )
+    .unwrap();
+    write_metric_map(&mut out, "plans_by_status", &report.plans.by_status);
+    writeln!(
+        out,
         "reviews: total={} pass={} changes_required={} needs_human={} abstain={}",
         report.reviews.total,
         report.reviews.pass,
         report.reviews.changes_required,
         report.reviews.needs_human,
         report.reviews.abstain,
-    );
-    print_metric_map("reviews_by_verdict", &report.reviews.by_verdict);
+    )
+    .unwrap();
+    write_metric_map(&mut out, "reviews_by_verdict", &report.reviews.by_verdict);
     match (
         report.reviews.first_posted_at,
         report.reviews.last_posted_at,
     ) {
-        (Some(first), Some(last)) => println!("reviews_posted_at: first={first} last={last}"),
-        _ => println!("reviews_posted_at: none"),
+        (Some(first), Some(last)) => {
+            writeln!(out, "reviews_posted_at: first={first} last={last}").unwrap()
+        }
+        _ => writeln!(out, "reviews_posted_at: none").unwrap(),
     }
-    println!(
+    writeln!(
+        out,
         "verify: total={} pass={} changes_required={} needs_human={} abstain={}",
         report.verify.total,
         report.verify.pass,
         report.verify.changes_required,
         report.verify.needs_human,
         report.verify.abstain,
-    );
-    print_metric_map("verify_by_verdict", &report.verify.by_verdict);
+    )
+    .unwrap();
+    write_metric_map(&mut out, "verify_by_verdict", &report.verify.by_verdict);
     match (report.verify.first_posted_at, report.verify.last_posted_at) {
-        (Some(first), Some(last)) => println!("verify_posted_at: first={first} last={last}"),
-        _ => println!("verify_posted_at: none"),
+        (Some(first), Some(last)) => {
+            writeln!(out, "verify_posted_at: first={first} last={last}").unwrap()
+        }
+        _ => writeln!(out, "verify_posted_at: none").unwrap(),
     }
-    println!(
+    writeln!(
+        out,
         "auto_merge: merged={} escalated={} pending={} other={}",
         report.auto_merge.merged,
         report.auto_merge.escalated,
         report.auto_merge.pending,
         report.auto_merge.other,
-    );
-    println!(
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "ci_failures: total={} evaluated={} success={} failure={} pending={} unknown={} none={} failure_rate_bps={}",
+        report.ci_failures.total,
+        report.ci_failures.evaluated,
+        report.ci_failures.success,
+        report.ci_failures.failure,
+        report.ci_failures.pending,
+        report.ci_failures.unknown,
+        report.ci_failures.none,
+        report.ci_failures.failure_rate_bps,
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "reverts: merged={} reverted={} revert_rate_bps={}",
+        report.reverts.merged, report.reverts.reverted, report.reverts.revert_rate_bps,
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "human_intervention: completed_samples={} total_wait_secs={} average_wait_secs={} max_wait_secs={} unresolved={} longest_unresolved_wait_secs={}",
+        report.human_intervention.completed_samples,
+        report.human_intervention.total_wait_secs,
+        report.human_intervention.average_wait_secs,
+        report.human_intervention.max_wait_secs,
+        report.human_intervention.unresolved,
+        report.human_intervention.longest_unresolved_wait_secs,
+    )
+    .unwrap();
+    writeln!(
+        out,
         "queue: queued={} running={} waiting_for_worker_limit={}",
         report.queue.queued, report.queue.running, report.queue.waiting_for_worker_limit,
-    );
-    println!(
+    )
+    .unwrap();
+    writeln!(
+        out,
         "queue_stalled: total={} queued={} running={}",
         report.queue.stalled, report.queue.stalled_queued, report.queue.stalled_running,
+    )
+    .unwrap();
+    write_metric_map(
+        &mut out,
+        "queue_waiting_reasons",
+        &report.queue.waiting_reasons,
     );
-    print_metric_map("queue_waiting_reasons", &report.queue.waiting_reasons);
     for task in &report.queue.stalled_tasks {
-        println!(
+        writeln!(
+            out,
             "queue_stalled_task: task_id={} state={} kind={} repo={} pull_request={} elapsed_secs={} waiting_reason={} worker_id={} lease_expires_at={} lease_expired_count={}",
             task.task_id,
             task.state,
@@ -801,9 +842,11 @@ fn print_metrics(report: &MetricsReport, json: bool) -> Result<(), WorkerError> 
             task.worker_id.as_deref().unwrap_or("-"),
             task.lease_expires_at.map_or("-".to_string(), |at| at.to_string()),
             task.lease_expired_count,
-        );
+        )
+        .unwrap();
     }
-    println!(
+    writeln!(
+        out,
         "workers: total={} active_workers={} active_tasks={} paused={} limit_blocked={} daily_limit_reached={} concurrent_limit_reached={}",
         report.workers.total,
         report.workers.active_workers,
@@ -812,13 +855,42 @@ fn print_metrics(report: &MetricsReport, json: bool) -> Result<(), WorkerError> 
         report.workers.limit_blocked,
         report.workers.daily_limit_reached,
         report.workers.concurrent_limit_reached,
-    );
-    println!("audit_events: {}", report.audit_events);
-    print_metric_map("audit_event_kinds", &report.audit_event_kinds);
+    )
+    .unwrap();
+    writeln!(out, "audit_events: {}", report.audit_events).unwrap();
+    write_metric_map(&mut out, "audit_event_kinds", &report.audit_event_kinds);
     match (report.first_event_at, report.last_event_at) {
-        (Some(first), Some(last)) => println!("event_range: first={first} last={last}"),
-        _ => println!("event_range: none"),
+        (Some(first), Some(last)) => {
+            writeln!(out, "event_range: first={first} last={last}").unwrap()
+        }
+        _ => writeln!(out, "event_range: none").unwrap(),
     }
+    out
+}
+
+fn write_metric_map(
+    out: &mut String,
+    label: &str,
+    counts: &std::collections::BTreeMap<String, usize>,
+) {
+    use std::fmt::Write as _;
+    if counts.is_empty() {
+        writeln!(out, "{label}: none").unwrap();
+    } else {
+        let joined = counts
+            .iter()
+            .map(|(key, count)| format!("{key}={count}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        writeln!(out, "{label}: {joined}").unwrap();
+    }
+}
+
+fn print_metrics(report: &MetricsReport, json: bool) -> Result<(), WorkerError> {
+    if json {
+        return print_json(report);
+    }
+    print!("{}", format_metrics(report));
     Ok(())
 }
 
@@ -1589,6 +1661,59 @@ mod tests {
                 .kind(),
             ErrorKind::Config
         );
+    }
+
+    #[test]
+    fn metrics_text_and_json_include_ci_revert_and_human_intervention_breakdown() {
+        let mut report = MetricsReport::default();
+        report.repo = Some("Zli-UoA/zoo2".to_string());
+        report.generated_at = 1_234;
+        report.ci_failures = zli_factory_worker::CiFailureMetrics {
+            total: 4,
+            evaluated: 2,
+            success: 1,
+            failure: 1,
+            pending: 1,
+            unknown: 0,
+            none: 1,
+            failure_rate_bps: 5_000,
+        };
+        report.reverts = zli_factory_worker::RevertMetrics {
+            merged: 3,
+            reverted: 2,
+            revert_rate_bps: 6_666,
+        };
+        report.human_intervention = zli_factory_worker::HumanInterventionMetrics {
+            completed_samples: 2,
+            total_wait_secs: 90,
+            average_wait_secs: 45,
+            max_wait_secs: 60,
+            unresolved: 1,
+            longest_unresolved_wait_secs: 25,
+        };
+
+        let text = format_metrics(&report);
+        assert!(text.contains(
+            "ci_failures: total=4 evaluated=2 success=1 failure=1 pending=1 unknown=0 none=1 failure_rate_bps=5000"
+        ));
+        assert!(text.contains("reverts: merged=3 reverted=2 revert_rate_bps=6666"));
+        assert!(text.contains(
+            "human_intervention: completed_samples=2 total_wait_secs=90 average_wait_secs=45 max_wait_secs=60 unresolved=1 longest_unresolved_wait_secs=25"
+        ));
+        // 既存の行も維持される
+        assert!(text.contains("repo: Zli-UoA/zoo2"));
+        assert!(text.contains("builds: total=0"));
+        assert!(text.contains("auto_merge: merged=0"));
+        assert!(text.contains("workers: total=0"));
+
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["ci_failures"]["failure_rate_bps"], 5_000);
+        assert_eq!(json["ci_failures"]["evaluated"], 2);
+        assert_eq!(json["ci_failures"]["none"], 1);
+        assert_eq!(json["reverts"]["revert_rate_bps"], 6_666);
+        assert_eq!(json["reverts"]["reverted"], 2);
+        assert_eq!(json["human_intervention"]["average_wait_secs"], 45);
+        assert_eq!(json["human_intervention"]["unresolved"], 1);
     }
 
     #[test]

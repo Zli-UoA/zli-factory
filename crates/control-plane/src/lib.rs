@@ -16,24 +16,24 @@ mod sweep;
 pub use auto_merge_log::AutoMergeLogTracker;
 pub use clock::{Clock, SystemClock};
 pub use control_plane::{
-    AuditEvent, AutoMergeMetrics, AutoMergeReport, BuildMetrics, BuildRecord, ControlPlane,
-    ControlPlaneConfig, FeedbackRecord, FeedbackSubmitRequest, FeedbackSubmitResponse,
-    MetricsReport, PlanMetrics, PlanRecord, QueueMetrics, QueueStatus, QueuedTaskInfo,
-    ReviewMetrics, ReviewRecord, RunningTaskInfo, StalledTaskMetrics, SweepConfig, SweepReport,
-    VerifyMetrics, VerifyRecord, WorkerLimits, WorkerMetrics, WorkerUpdate,
-    DEFAULT_BUILD_BASE_BRANCH, FEEDBACK_MARKER_PREFIX, PLAN_APPROVED_LABEL, PLAN_REJECTED_LABEL,
-    PLAN_REPLAN_LABEL, QUEUED_STALL_THRESHOLD_SECS, REQUEST_CONSULT_LABEL, REQUEST_DESIGN_LABEL,
-    REQUEST_IMPLEMENT_LABEL,
+    AuditEvent, AutoMergeMetrics, AutoMergeReport, BuildMetrics, BuildRecord, CiFailureMetrics,
+    ControlPlane, ControlPlaneConfig, FeedbackRecord, FeedbackSubmitRequest,
+    FeedbackSubmitResponse, HumanInterventionMetrics, MetricsReport, PlanMetrics, PlanRecord,
+    QueueMetrics, QueueStatus, QueuedTaskInfo, RevertMetrics, ReviewMetrics, ReviewRecord,
+    RunningTaskInfo, StalledTaskMetrics, SweepConfig, SweepReport, VerifyMetrics, VerifyRecord,
+    WorkerLimits, WorkerMetrics, WorkerUpdate, DEFAULT_BUILD_BASE_BRANCH, FEEDBACK_MARKER_PREFIX,
+    PLAN_APPROVED_LABEL, PLAN_REJECTED_LABEL, PLAN_REPLAN_LABEL, QUEUED_STALL_THRESHOLD_SECS,
+    REQUEST_CONSULT_LABEL, REQUEST_DESIGN_LABEL, REQUEST_IMPLEMENT_LABEL,
 };
 pub use error::ControlPlaneError;
 pub use fake::{
     FakeCreatedIssue, FakeForge, FakeIssueComment, FakeRemovedIssueLabel, FakeUpdatedPullRequest,
 };
 pub use forge::{
-    BuildBase, CreatedPullRequest, CreatedSweepComment, CreatedSweepIssue, Forge, ForgeError,
-    ForgeFileChange, ForgeIssue, ForgeReview, MergeOutcome, NewPullRequest, NewSweepIssue,
-    PostedReview, SweepCheck, SweepIssue, SweepIssueComment, SweepPullRequest, SweepSnapshot,
-    UpdatePullRequest,
+    BuildBase, ClosedPullRequest, CreatedPullRequest, CreatedSweepComment, CreatedSweepIssue,
+    Forge, ForgeError, ForgeFileChange, ForgeIssue, ForgeReview, MergeOutcome, NewPullRequest,
+    NewSweepIssue, PostedReview, SweepCheck, SweepIssue, SweepIssueComment, SweepPullRequest,
+    SweepSnapshot, UpdatePullRequest,
 };
 pub use github::{GitHubAppConfig, GitHubForge};
 pub use http::{router, router_with_options, serve, serve_with_options, HttpOptions};

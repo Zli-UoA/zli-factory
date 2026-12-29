@@ -1,7 +1,7 @@
 use crate::forge::{
-    BuildBase, CreatedPullRequest, CreatedSweepComment, CreatedSweepIssue, Forge, ForgeError,
-    ForgeFileChange, ForgeIssue, ForgeReview, MergeOutcome, NewPullRequest, NewSweepIssue,
-    PostedReview, SweepIssue, SweepIssueComment, SweepSnapshot, UpdatePullRequest,
+    BuildBase, ClosedPullRequest, CreatedPullRequest, CreatedSweepComment, CreatedSweepIssue,
+    Forge, ForgeError, ForgeFileChange, ForgeIssue, ForgeReview, MergeOutcome, NewPullRequest,
+    NewSweepIssue, PostedReview, SweepIssue, SweepIssueComment, SweepSnapshot, UpdatePullRequest,
 };
 use crate::publication::ReviewPublication;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -82,6 +82,8 @@ struct FakeState {
     fail_issue_label_removal: bool,
     removed_issue_labels: Vec<FakeRemovedIssueLabel>,
     sweeps: HashMap<String, SweepSnapshot>,
+    closed_pull_requests: HashMap<String, Vec<ClosedPullRequest>>,
+    fail_closed_pr_fetches: bool,
     created_issues: Vec<FakeCreatedIssue>,
     issue_comments: Vec<FakeIssueComment>,
     next_sweep_issue_number: u64,
@@ -227,6 +229,35 @@ impl FakeForge {
 
     pub fn sweep_snapshot(&self, repo: &str) -> Option<SweepSnapshot> {
         self.state.lock().unwrap().sweeps.get(repo).cloned()
+    }
+
+    /// スイープの revert 検出用に closed / merged PR を登録する。
+    pub fn put_closed_pull_request(&self, repo: &str, pull_request: ClosedPullRequest) {
+        self.state
+            .lock()
+            .unwrap()
+            .closed_pull_requests
+            .entry(repo.to_string())
+            .or_default()
+            .push(pull_request);
+    }
+
+    /// マージ済みの revert PR を登録する簡易ヘルパー。
+    pub fn put_revert_pull_request(&self, repo: &str, number: u64, title: &str, body: &str) {
+        self.put_closed_pull_request(
+            repo,
+            ClosedPullRequest {
+                number,
+                title: title.to_string(),
+                body: body.to_string(),
+                merged: true,
+                merge_commit_sha: None,
+            },
+        );
+    }
+
+    pub fn set_fail_closed_pr_fetches(&self, fail: bool) {
+        self.state.lock().unwrap().fail_closed_pr_fetches = fail;
     }
 
     pub fn created_issues(&self) -> Vec<FakeCreatedIssue> {
@@ -418,6 +449,22 @@ impl Forge for FakeForge {
             .get(repo)
             .cloned()
             .ok_or_else(|| ForgeError(format!("sweep snapshot not found: {repo}")))
+    }
+
+    fn fetch_closed_pull_requests(&self, repo: &str) -> Result<Vec<ClosedPullRequest>, ForgeError> {
+        let state = self.state.lock().unwrap();
+        if state.fail_closed_pr_fetches {
+            return Err(ForgeError(
+                "fake closed pull request fetch failure".to_string(),
+            ));
+        }
+        let mut items = state
+            .closed_pull_requests
+            .get(repo)
+            .cloned()
+            .unwrap_or_default();
+        items.sort_by_key(|pull_request| pull_request.number);
+        Ok(items)
     }
 
     fn create_issue(

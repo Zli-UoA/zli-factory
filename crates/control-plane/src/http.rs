@@ -2704,6 +2704,19 @@ mod tests {
         assert_eq!(all.status(), StatusCode::OK);
         let all: crate::control_plane::MetricsReport = response_json(all).await;
         assert_eq!(all.repo, None);
+        assert_eq!(
+            all.ci_failures,
+            crate::control_plane::CiFailureMetrics::default()
+        );
+        assert_eq!(all.reverts, crate::control_plane::RevertMetrics::default());
+        assert_eq!(
+            all.human_intervention,
+            crate::control_plane::HumanInterventionMetrics::default()
+        );
+        let all_json = serde_json::to_value(&all).unwrap();
+        assert!(all_json.get("ci_failures").is_some());
+        assert!(all_json.get("reverts").is_some());
+        assert!(all_json.get("human_intervention").is_some());
         assert_eq!(all.queue.queued, 2);
         assert_eq!(
             all.queue.waiting_reasons.get("no_eligible_worker"),
@@ -2725,6 +2738,18 @@ mod tests {
         assert_eq!(filtered.status(), StatusCode::OK);
         let filtered: crate::control_plane::MetricsReport = response_json(filtered).await;
         assert_eq!(filtered.repo.as_deref(), Some("Zli-UoA/zoo2"));
+        assert_eq!(
+            filtered.ci_failures,
+            crate::control_plane::CiFailureMetrics::default()
+        );
+        assert_eq!(
+            filtered.reverts,
+            crate::control_plane::RevertMetrics::default()
+        );
+        assert_eq!(
+            filtered.human_intervention,
+            crate::control_plane::HumanInterventionMetrics::default()
+        );
         assert_eq!(filtered.queue.queued, 1);
         assert_eq!(
             filtered.queue.waiting_reasons.get("no_eligible_worker"),
