@@ -5608,6 +5608,9 @@ impl ControlPlane {
                 human.total_wait_secs = human.total_wait_secs.saturating_add(wait);
                 human.max_wait_secs = human.max_wait_secs.max(wait);
             }
+            // 同じ Issue に複数の awaiting_human plan がある場合（plan: replan 後など）は、
+            // 最新の plan だけを現在の計画として扱う。古い plan を完了・未解決に二重計上しない。
+            let mut latest_awaiting_plan: HashMap<(String, u64), (u64, String)> = HashMap::new();
             for task in state.tasks.values() {
                 if repo.is_some_and(|repo| task.repo != repo) || task.task_kind != TaskKind::Plan {
                     continue;
@@ -5618,7 +5621,43 @@ impl ControlPlane {
                 let Some(outcome) = plan.outcome.as_ref() else {
                     continue;
                 };
-                if outcome.status != "awaiting_human" || state.human_waits.contains_key(&task.id) {
+                let Some(issue_number) = plan.issue_number else {
+                    continue;
+                };
+                if outcome.status != "awaiting_human" {
+                    continue;
+                }
+                let key = (task.repo.clone(), issue_number);
+                let candidate = (outcome.posted_at, task.id.clone());
+                let replace = latest_awaiting_plan
+                    .get(&key)
+                    .is_none_or(|current| candidate > *current);
+                if replace {
+                    latest_awaiting_plan.insert(key, candidate);
+                }
+            }
+            for task in state.tasks.values() {
+                if repo.is_some_and(|repo| task.repo != repo) || task.task_kind != TaskKind::Plan {
+                    continue;
+                }
+                let Some(plan) = task.plan.as_ref() else {
+                    continue;
+                };
+                let Some(outcome) = plan.outcome.as_ref() else {
+                    continue;
+                };
+                if outcome.status != "awaiting_human" {
+                    continue;
+                }
+                if let Some(issue_number) = plan.issue_number {
+                    if latest_awaiting_plan
+                        .get(&(task.repo.clone(), issue_number))
+                        .is_none_or(|(_, latest_task_id)| latest_task_id != &task.id)
+                    {
+                        continue;
+                    }
+                }
+                if state.human_waits.contains_key(&task.id) {
                     continue;
                 }
                 // 旧状態では human_waits がなく、awaiting_human の plan と既存 build の
@@ -12937,6 +12976,101 @@ mod tests {
         assert_eq!(metrics.human_intervention.average_wait_secs, 40);
         assert_eq!(metrics.human_intervention.max_wait_secs, 40);
         assert_eq!(metrics.human_intervention.unresolved, 0);
+    }
+
+    #[test]
+    fn metrics_human_intervention_does_not_double_count_replanned_plans() {
+        let forge = Arc::new(FakeForge::new());
+        forge.put_build_base(build_base_with_policy(plan_policy()));
+        let clock = Arc::new(TestClock::new(10_000));
+        let plane = ControlPlane::with_clock(
+            forge.clone(),
+            ControlPlaneConfig {
+                task_timeout_secs: 1000,
+                shadow: false,
+                sweep: SweepConfig::default(),
+            },
+            clock.clone(),
+        );
+        plane
+            .register_worker(
+                "builder",
+                "builder-token-123",
+                WorkerLimits {
+                    max_concurrent: 1,
+                    max_tasks_per_day: 20,
+                },
+            )
+            .unwrap();
+
+        forge.put_issue(
+            "Zli-UoA/zoo2",
+            approved_issue(1, "Replanned issue", "body", &["task:code"]),
+        );
+        assert_eq!(plane.poll_issues("Zli-UoA/zoo2").unwrap().len(), 1);
+        let old_plan = plane
+            .next_task_with_kind("builder-token-123", Some("plan"))
+            .unwrap()
+            .unwrap();
+        let old_response = plane
+            .submit_plan_result(
+                "builder-token-123",
+                plan_result_request(
+                    &old_plan.task_id,
+                    old_plan.fencing_token,
+                    r#"{"summary":"old","paths":["elsewhere/file.txt"]}"#,
+                ),
+            )
+            .unwrap();
+        assert_eq!(old_response.status, "awaiting_human");
+
+        clock.advance(10);
+        forge.set_issue_labels(
+            "Zli-UoA/zoo2",
+            1,
+            vec!["task:code".to_string(), PLAN_REPLAN_LABEL.to_string()],
+        );
+        assert_eq!(plane.poll_issues("Zli-UoA/zoo2").unwrap().len(), 1);
+        let new_plan = plane
+            .next_task_with_kind("builder-token-123", Some("plan"))
+            .unwrap()
+            .unwrap();
+        let new_response = plane
+            .submit_plan_result(
+                "builder-token-123",
+                plan_result_request(
+                    &new_plan.task_id,
+                    new_plan.fencing_token,
+                    r#"{"summary":"new","paths":["elsewhere/file.txt"]}"#,
+                ),
+            )
+            .unwrap();
+        assert_eq!(new_response.status, "awaiting_human");
+
+        clock.advance(30);
+        forge.set_issue_labels(
+            "Zli-UoA/zoo2",
+            1,
+            vec!["task:code".to_string(), PLAN_APPROVED_LABEL.to_string()],
+        );
+        assert_eq!(plane.poll_issues("Zli-UoA/zoo2").unwrap().len(), 1);
+
+        let metrics = plane.metrics(Some("Zli-UoA/zoo2"));
+        assert_eq!(metrics.human_intervention.completed_samples, 1);
+        assert_eq!(metrics.human_intervention.total_wait_secs, 30);
+        assert_eq!(metrics.human_intervention.average_wait_secs, 30);
+        assert_eq!(metrics.human_intervention.max_wait_secs, 30);
+        assert_eq!(metrics.human_intervention.unresolved, 0);
+
+        // human_waits がない旧状態でも最新の plan だけを 1 サンプルとして再構成する。
+        {
+            let mut state = plane.state.lock().unwrap();
+            state.human_waits.clear();
+        }
+        let legacy = plane.metrics(Some("Zli-UoA/zoo2"));
+        assert_eq!(legacy.human_intervention.completed_samples, 1);
+        assert_eq!(legacy.human_intervention.total_wait_secs, 30);
+        assert_eq!(legacy.human_intervention.unresolved, 0);
     }
 
     #[test]

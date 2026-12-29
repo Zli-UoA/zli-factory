@@ -835,7 +835,6 @@ impl Forge for GitHubForge {
         let token = self.installation_token()?;
         let api_base = &self.config.api_base_url;
         let mut closed = Vec::new();
-        let mut done = false;
         for page in 1..=MAX_SWEEP_CLOSED_PR_PAGES {
             let url = format!(
                 "{api_base}/repos/{repo}/pulls?state=closed&per_page=100&sort=updated&direction=desc&page={page}"
@@ -863,15 +862,11 @@ impl Forge for GitHubForge {
                 });
             }
             if count < 100 {
-                done = true;
                 break;
             }
         }
-        if !done {
-            return Err(ForgeError(
-                "GitHub closed PRs のページ数が上限を超えました".to_string(),
-            ));
-        }
+        // ページ上限に達した場合は、更新日時の新しい順で取得できた範囲だけを返す。
+        // 大きなリポジトリでも revert 観測が毎回エラーで止まらないようにする。
         closed.sort_by_key(|pull_request| pull_request.number);
         Ok(closed)
     }
@@ -6119,11 +6114,10 @@ mod tests {
         });
         let limit_forge =
             GitHubForge::new(test_config(&limit_server, pkcs8_pem.clone())).expect("forge");
-        let error = limit_forge
+        let closed = limit_forge
             .fetch_closed_pull_requests("octo/demo")
-            .expect_err("page limit must error");
-        assert!(error.to_string().contains("ページ数が上限"));
-        assert!(!error.to_string().contains(TOKEN));
+            .expect("page cap must return partial closed PRs");
+        assert_eq!(closed.len(), 500);
         for page in 1..=5 {
             assert_eq!(
                 limit_server.request_count(
