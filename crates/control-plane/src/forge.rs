@@ -81,7 +81,6 @@ pub struct SweepIssue {
     pub comments: Vec<SweepIssueComment>,
 }
 
-/// スイープ 1 回分の判定材料。LLM や制御盤の推測を含めず、GitHub から取得した事実だけを持つ。
 /// クローズ済み PR のうち revert 検出に使う最小限の情報。
 /// 取得直後に解析し、タイトルや本文は状態へ保存しない。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,6 +177,7 @@ fn parse_reverts_pr(repo: &str, body: &str) -> Option<u64> {
     None
 }
 
+/// スイープ 1 回分の判定材料。LLM や制御盤の推測を含めず、GitHub から取得した事実だけを持つ。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SweepSnapshot {
     pub repo: String,
