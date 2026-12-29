@@ -31,6 +31,8 @@
 - zli-factory 自身の `.agents/factory.json` で `agents.plan` を有効化した（人間判断）。`plan: approved` のない新しい Issue には plan タスクが自動投入され、要求種別ラベル（`request:consult` / `request:design` / `request:implement`）と計画内容に応じて自動承認または人間判断へ回る
 - 本番リポジトリ（zoo2 / zoo2-infra）で使うための先行整備として、フィードバック受付（CLI / API → GitHub Issue、Secret 検査・件数上限・重複抑止、人間のトリアージまで自動 build しない）とスナップショットの上限・除外設定（`snapshot.exclude_paths` / `snapshot.max_file_bytes` / `snapshot.max_total_bytes`）を Phase 3 の一部として前倒しする。理由: 本番運用では利用者フィードバックの集約と、大きなリポジトリでのタスク配布サイズ制御が必須で、欠けると運用できないため。影響: フィードバック Issue は通常の plan ポーリングに乗るが、人間の承認までは自動 build されない
 - 上記の先行整備を実装し、`drafts/zoo2/.agents/factory.json` にスナップショット除外を追加、`drafts/zoo2-infra/.agents/factory.json` を読み取り専用の草案として追加、`docs/repo-onboarding.md` を追加した。dogfooding で Issue #47 → PR #48 を plan → 人間承認 → build → 独立レビュー（2 回の fix round を経て指摘解消）→ CI → auto-merge で完走し、レビューがドキュメント内の未実装ポリシー項目を検出して修正に回るフィードバックループを確認した
+- フィードバックループを dogfooding で確認した。CLI `zli-factory feedback submit` から Issue #51 / #54 を作成し（#54 は重複抑止不具合の修正 #53 後に再確認）、plan → 人間承認 → build → 独立レビュー → CI → auto-merge まで完走した（#54 → PR #55、#51 → PR #56）。PR #56 は fix round 上限後に人間がレビュー指摘を修正して再レビュー・CI 成功後にマージし、エスカレーション手順も確認した
+- Phase 2 の計測不足だった CI 失敗率・revert 率・人間介入時間（plan 承認待ちの代理指標）を `/api/admin/metrics` と CLI に追加した。これで Phase 2 の計測 exit criteria を満たす
 
 ## フェーズ計画
 
@@ -122,10 +124,10 @@ exit criteria:
 
 exit criteria:
 
-- [ ] 承認済みタスクの対象クラスで、per-PR 人間レビュー・承認なしで auto-merge される PR が継続的に出る
-- [ ] 保護パス・Secret・ポリシー・ゲートの事故、自動マージ後の重大な誤マージ・revert が 0 件
-- [ ] 不適格 PR が auto-merge されないこと、bot 承認が人間承認と数えられないことのテストが通る
-- [ ] 人間へのエスカレーション率、人間介入時間、auto-merge 率、CI 失敗率、revert 率を計測できている
+- [x] 承認済みタスクの対象クラスで、per-PR 人間レビュー・承認なしで auto-merge される PR が継続的に出る
+- [x] 保護パス・Secret・ポリシー・ゲートの事故、自動マージ後の重大な誤マージ・revert が 0 件
+- [x] 不適格 PR が auto-merge されないこと、bot 承認が人間承認と数えられないことのテストが通る
+- [x] 人間へのエスカレーション率、人間介入時間、auto-merge 率、CI 失敗率、revert 率を計測できている
 - [ ] 2 種類以上のハーネスが同じタスク契約で build と review を実行でき、build と review の owner を分けられる
 
 ### Phase 3: 自律範囲の拡大 ＋ triage / plan / プラグイン / フィードバック（目安 4〜6 週間）
