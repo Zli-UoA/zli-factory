@@ -13,8 +13,8 @@ use serde::Deserialize;
 use sha2::Sha256;
 use std::sync::Arc;
 use zli_factory_worker::{
-    ApiError, BuildSubmitRequest, NextTaskResponse, SubmitRequest, TaskActionRequest,
-    TaskActionResponse, WorkerStatus,
+    ApiError, BuildSubmitRequest, FeedbackSubmitRequest, FeedbackSubmitResponse, NextTaskResponse,
+    SubmitRequest, TaskActionRequest, TaskActionResponse, WorkerStatus,
 };
 
 type HmacSha256 = Hmac<Sha256>;
@@ -344,6 +344,17 @@ async fn submit_verify_handler(
     let token = bearer_token(&headers)?;
     let plane = state.plane.clone();
     let response = run_blocking(move || plane.submit_verify_result(&token, request)).await?;
+    Ok(Json(response))
+}
+
+async fn submit_feedback_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<FeedbackSubmitRequest>,
+) -> Result<Json<FeedbackSubmitResponse>, ApiFailure> {
+    let token = bearer_token(&headers)?;
+    let plane = state.plane.clone();
+    let response = run_blocking(move || plane.submit_feedback(&token, request)).await?;
     Ok(Json(response))
 }
 
@@ -830,7 +841,8 @@ pub fn router_with_options(plane: Arc<ControlPlane>, options: HttpOptions) -> Ro
         .route("/api/tasks/release", post(release_task_handler))
         .route("/api/tasks/fail", post(fail_task_handler))
         .route("/api/tasks/submit-plan", post(submit_plan_handler))
-        .route("/api/tasks/submit-verify", post(submit_verify_handler));
+        .route("/api/tasks/submit-verify", post(submit_verify_handler))
+        .route("/api/feedback", post(submit_feedback_handler));
     if admin_enabled {
         router = router
             .route(
@@ -2720,5 +2732,179 @@ mod tests {
         );
         assert!(filtered.audit_events > 0);
         assert!(filtered.audit_events < all_audit);
+    }
+
+    #[tokio::test]
+    async fn http_feedback_endpoint_works_without_admin_and_returns_issue() {
+        let forge = Arc::new(FakeForge::new());
+        let plane = Arc::new(ControlPlane::new(
+            forge.clone(),
+            ControlPlaneConfig::default(),
+        ));
+        plane
+            .register_worker("alice", "alice-token-123", WorkerLimits::default())
+            .unwrap();
+        // admin 無効のデフォルト router でも利用できる
+        let app = router(plane);
+        let request_body = r#"{
+            "repo":"Zli-UoA/zoo2",
+            "category":"question",
+            "title":"使い方を教えてください",
+            "body":"フィードバックの送り方は？",
+            "harness":"opencode",
+            "model":"deepseek-v4.1-flash"
+        }"#;
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/feedback")
+                    .header(header::AUTHORIZATION, "Bearer alice-token-123")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(request_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let response: zli_factory_worker::FeedbackSubmitResponse = response_json(response).await;
+        assert_eq!(response.repo, "Zli-UoA/zoo2");
+        assert_eq!(response.category, "question");
+        assert!(!response.duplicate);
+        let issues = forge.created_issues();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].number, response.issue_number);
+        assert_eq!(issues[0].title, "[feedback] 使い方を教えてください");
+        assert!(issues[0].body.contains("<!-- zli-factory-feedback:"));
+        assert!(issues[0].body.contains("`question`"));
+        assert!(issues[0].body.contains("`opencode`"));
+        assert!(issues[0].body.contains("`deepseek-v4.1-flash`"));
+        assert!(!issues[0].body.contains("alice-token-123"));
+        assert!(!issues[0].body.contains("worker-1"));
+
+        let duplicate = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/feedback")
+                    .header(header::AUTHORIZATION, "Bearer alice-token-123")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(request_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(duplicate.status(), StatusCode::OK);
+        let duplicate: zli_factory_worker::FeedbackSubmitResponse = response_json(duplicate).await;
+        assert!(duplicate.duplicate);
+        assert_eq!(duplicate.issue_number, response.issue_number);
+        assert_eq!(forge.created_issues().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn http_feedback_endpoint_rejects_bad_token_and_hides_secret_values() {
+        let forge = Arc::new(FakeForge::new());
+        let plane = Arc::new(ControlPlane::new(
+            forge.clone(),
+            ControlPlaneConfig::default(),
+        ));
+        plane
+            .register_worker("alice", "alice-token-123", WorkerLimits::default())
+            .unwrap();
+        let app = router(plane);
+        let body = r#"{
+            "repo":"Zli-UoA/zoo2",
+            "category":"bug",
+            "title":"バグ",
+            "body":"本文"
+        }"#;
+
+        let unauthorized = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/feedback")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+        let wrong_token = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/feedback")
+                    .header(header::AUTHORIZATION, "Bearer wrong-token-123")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong_token.status(), StatusCode::UNAUTHORIZED);
+
+        let secret = format!("ghp_{}", "A".repeat(36));
+        let secret_body = serde_json::json!({
+            "repo": "Zli-UoA/zoo2",
+            "category": "bug",
+            "title": "バグ",
+            "body": format!("秘密 {secret} を含む")
+        });
+        let rejected = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/feedback")
+                    .header(header::AUTHORIZATION, "Bearer alice-token-123")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(secret_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let bytes = axum::body::to_bytes(rejected.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("secret detected"));
+        assert!(text.contains("github-token"));
+        assert!(!text.contains(&secret));
+        assert!(forge.created_issues().is_empty());
+
+        let worker_token_body = serde_json::json!({
+            "repo": "Zli-UoA/zoo2",
+            "category": "bug",
+            "title": "バグ",
+            "body": "alice-token-123 を本文に含む"
+        });
+        let rejected = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/feedback")
+                    .header(header::AUTHORIZATION, "Bearer alice-token-123")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(worker_token_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let bytes = axum::body::to_bytes(rejected.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("known-auth-secret"));
+        assert!(!text.contains("alice-token-123"));
+        assert!(forge.created_issues().is_empty());
     }
 }

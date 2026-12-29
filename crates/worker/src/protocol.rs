@@ -110,6 +110,30 @@ pub struct SubmitResponse {
     pub posted: PostedSummary,
 }
 
+/// フィードバック送信のリクエスト。CLI と制御盤 HTTP API で共有する。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedbackSubmitRequest {
+    pub repo: String,
+    /// `bug` / `improvement` / `question` / `other`
+    pub category: String,
+    pub title: String,
+    pub body: String,
+    #[serde(default)]
+    pub harness: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+/// フィードバック送信の結果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedbackSubmitResponse {
+    pub repo: String,
+    pub issue_number: u64,
+    pub category: String,
+    /// 同じ内容の open な Issue が既にあり、新規作成しなかった場合に true。
+    pub duplicate: bool,
+}
+
 /// ワーカーが実行中タスクの lease を明示的に解放・失敗させるリクエスト。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskActionRequest {

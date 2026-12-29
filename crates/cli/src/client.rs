@@ -4,9 +4,10 @@ use reqwest::Method;
 use serde::de::DeserializeOwned;
 use std::time::Duration;
 use zli_factory_worker::{
-    ApiError, BuildSubmitResponse, CancelTaskResponse, ErrorKind, MetricsReport, NextTaskResponse,
-    PlanSubmitResponse, Result, SubmitBuildRequest, SubmitRequest, SubmitResponse,
-    TaskActionRequest, TaskActionResponse, WorkerError, WorkerStatus,
+    ApiError, BuildSubmitResponse, CancelTaskResponse, ErrorKind, FeedbackSubmitRequest,
+    FeedbackSubmitResponse, MetricsReport, NextTaskResponse, PlanSubmitResponse, Result,
+    SubmitBuildRequest, SubmitRequest, SubmitResponse, TaskActionRequest, TaskActionResponse,
+    WorkerError, WorkerStatus,
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -126,6 +127,15 @@ impl ApiClient {
         let body = serde_json::to_value(request)
             .map_err(|_| WorkerError::internal("cannot encode plan submit request"))?;
         self.request(Method::POST, "/api/tasks/submit-plan", Some(body))
+    }
+
+    pub fn submit_feedback(
+        &self,
+        request: &FeedbackSubmitRequest,
+    ) -> Result<FeedbackSubmitResponse> {
+        let body = serde_json::to_value(request)
+            .map_err(|_| WorkerError::internal("cannot encode feedback request"))?;
+        self.request(Method::POST, "/api/feedback", Some(body))
     }
 
     pub fn metrics(&self, repo: Option<&str>) -> Result<MetricsReport> {
@@ -463,6 +473,42 @@ mod tests {
         assert_eq!(sent["task_id"], "task-1");
         assert_eq!(sent["fencing_token"], 8);
         assert_eq!(sent["result_json"], request.result_json);
+    }
+
+    #[test]
+    fn submit_feedback_posts_to_feedback_endpoint_with_bearer_and_json_body() {
+        let body =
+            r#"{"repo":"Zli-UoA/zoo2","issue_number":1001,"category":"bug","duplicate":false}"#;
+        let (url, handle) = mock_server("200 OK", body);
+        let client = ApiClient::new(&url, "secret-token").unwrap();
+        let request = FeedbackSubmitRequest {
+            repo: "Zli-UoA/zoo2".to_string(),
+            category: "bug".to_string(),
+            title: "ログインできない".to_string(),
+            body: "手順を書きます".to_string(),
+            harness: Some("opencode".to_string()),
+            model: None,
+        };
+        let response = client.submit_feedback(&request).unwrap();
+        let raw = handle.join().unwrap();
+
+        assert_eq!(response.repo, "Zli-UoA/zoo2");
+        assert_eq!(response.issue_number, 1001);
+        assert_eq!(response.category, "bug");
+        assert!(!response.duplicate);
+
+        let (head, request_body) = raw.split_once("\r\n\r\n").unwrap();
+        assert_eq!(head.lines().next().unwrap(), "POST /api/feedback HTTP/1.1");
+        let lower = head.to_ascii_lowercase();
+        assert!(lower.contains("authorization: bearer secret-token"));
+        assert!(lower.contains("content-type: application/json"));
+        let sent: serde_json::Value = serde_json::from_str(request_body).unwrap();
+        assert_eq!(sent["repo"], "Zli-UoA/zoo2");
+        assert_eq!(sent["category"], "bug");
+        assert_eq!(sent["title"], "ログインできない");
+        assert_eq!(sent["body"], "手順を書きます");
+        assert_eq!(sent["harness"], "opencode");
+        assert!(sent["model"].is_null());
     }
 
     #[test]

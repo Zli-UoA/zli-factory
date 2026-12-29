@@ -45,6 +45,40 @@
     - 滞留検知はキュー状態取得（管理 API / メトリクス経由を含む）と auto-merge の周期処理で行い、同じタスクが同じ状態（`queued` / `running`）で滞留している間は監査イベント `task_stalled` を繰り返し記録しない。滞留が解消した後に再び滞留した場合や、待機中から実行中へ状態が変わった場合は改めて記録する
     - 旧状態のタスクで `queued_at` / `started_at` がない場合は経過時間 0 として扱い、誤って滞留扱いにしない
 
+## フィードバック受付
+
+メンバーは CLI または制御盤 API から、バグ報告・改善要望・質問などのフィードバックを対象リポジトリへ送信できる。
+
+- CLI: `zli-factory feedback submit`
+  - 例: `zli-factory feedback submit --repo Zli-UoA/zoo2 --category bug --title "ログインできない" --body "再現手順..." --harness opencode --model deepseek-v4.1-flash --json`
+  - `--category` は `bug` / `improvement` / `question` / `other`
+  - 本文は `--body`、またはファイルから読む `--body-file` のどちらか一方を指定する（両方または両方なしはエラー）
+  - `--harness` / `--model` は任意の自己申告
+  - 接続先と認証トークンは `login` で保存した設定を使う。`--json` を付けると応答 JSON をそのまま出力する
+- API: `POST /api/feedback`
+  - 認証は通常のワーカートークン（`Authorization: Bearer <worker token>`）。admin API が無効な構成でも利用できる
+  - 入力例: `{"repo":"Zli-UoA/zoo2","category":"bug","title":"ログインできない","body":"再現手順...","harness":"opencode","model":"deepseek-v4.1-flash"}`
+  - 応答例: `{"repo":"Zli-UoA/zoo2","issue_number":123,"category":"bug","duplicate":false}`
+  - `harness` / `model` は省略可能。空文字は未指定として扱う
+- 入力の検証と Secret:
+  - タイトルは trim 後 1〜240 文字（Issue タイトルは `[feedback] ` を付けて 256 文字以内）、改行・制御文字を含めない
+  - 本文は trim 後 1〜16,000 文字で、改行とタブ以外の制御文字を含めない
+  - ハーネス / モデルは 256 文字以内で制御文字を含めない
+  - タイトル・本文・ハーネス / モデルに Secret やワーカートークン自体が含まれている場合は拒否し、Secret の値は保存・Issue 投稿・エラー表示に含めない
+- Issue の作成と重複:
+  - 対象リポジトリに `[feedback] <title>` の Issue を作成する。本文にはフィードバック種別、任意のハーネス / モデル自己申告、重複判定用マーカー、本文を記録する。ワーカートークンやワーカー ID は記録しない
+  - 同じリポジトリで同じ内容（カテゴリ・タイトル・本文）の open な Issue が既にある場合は新規作成せず、既存 Issue 番号を `duplicate: true` で返す
+  - 同じ内容の Issue が閉じられている場合は再報告できる
+  - 重複として既存 Issue を返した送信は件数上限に数えない
+- 送信数の上限:
+  - ワーカー 1 人あたり 1 日（UTC）5 件
+  - リポジトリ 1 件あたり 1 日（UTC）10 件
+  - UTC 日付が変わるとリセットされる。上限を超えた送信は拒否される
+- トリアージ:
+  - 作成されたフィードバック Issue は通常の Issue ポーリング対象になり、base ポリシーで plan が有効なら plan タスクが作成される
+  - ただしフィードバック Issue は人間が内容を確認するまで自動承認・自動 build の対象にしない。plan の結果は `awaiting_human` になる
+  - 人間が内容を確認し、実装へ進める場合は Issue に `plan: approved` ラベルを付けると build タスクが作成される。要求種別ラベル（`request:consult` / `request:design` / `request:implement`）を付けて `plan: replan` で再計画することもできる
+
 ## 評価・計測（メトリクス）
 
 常駐運用の評価のため、build・plan・review・auto-merge・fix round・キュー・ワーカーの状態を集計したレポートを取得できる。

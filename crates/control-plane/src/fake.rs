@@ -428,6 +428,20 @@ impl Forge for FakeForge {
             title: issue.title.clone(),
             body: issue.body.clone(),
         });
+        state
+            .issues
+            .entry(repo.to_string())
+            .or_default()
+            .push(StoredIssue {
+                issue: ForgeIssue {
+                    number,
+                    title: issue.title.clone(),
+                    body: issue.body.clone(),
+                    state: "open".to_string(),
+                    labels: Vec::new(),
+                },
+                is_pull_request: false,
+            });
         if let Some(snapshot) = state.sweeps.get_mut(repo) {
             snapshot.issues.push(SweepIssue {
                 number,

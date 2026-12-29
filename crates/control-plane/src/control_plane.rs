@@ -1,8 +1,8 @@
 use crate::clock::{Clock, SystemClock};
 use crate::error::ControlPlaneError;
 use crate::forge::{
-    BuildBase, Forge, ForgeFileChange, ForgeReview, NewPullRequest, NewSweepIssue, SweepIssue,
-    UpdatePullRequest,
+    BuildBase, Forge, ForgeFileChange, ForgeIssue, ForgeReview, NewPullRequest, NewSweepIssue,
+    SweepIssue, UpdatePullRequest,
 };
 use crate::gate::{
     evaluate_auto_merge, validate_candidate, CandidateFile, ReviewEvidence, VerifyEvidence,
@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use zli_factory_core::{
-    is_allowed_path, is_protected_path, is_snapshot_excluded, validate_build_config,
+    is_allowed_path, is_protected_path, is_snapshot_excluded, scan_text, validate_build_config,
     validate_plan_config, validate_review_result, FactoryConfig,
 };
 use zli_factory_worker::fs_safe::sha256_hex;
@@ -30,8 +30,8 @@ use zli_factory_worker::{
     TaskFile, TaskPackageFile, TaskPackageInput, WorkerStatus,
 };
 pub use zli_factory_worker::{
-    AutoMergeMetrics, BuildMetrics, MetricsReport, PlanMetrics, QueueMetrics, ReviewMetrics,
-    StalledTaskMetrics, VerifyMetrics, WorkerMetrics,
+    AutoMergeMetrics, BuildMetrics, FeedbackSubmitRequest, FeedbackSubmitResponse, MetricsReport,
+    PlanMetrics, QueueMetrics, ReviewMetrics, StalledTaskMetrics, VerifyMetrics, WorkerMetrics,
 };
 
 /// PR 作成・更新直後は GitHub API が古い head を返すことがあるため、
@@ -53,6 +53,20 @@ pub const REQUEST_IMPLEMENT_LABEL: &str = "request:implement";
 pub const DEFAULT_BUILD_BASE_BRANCH: &str = "main";
 /// 計画コメントに付けるマーカー。
 const PLAN_COMMENT_MARKER: &str = "<!-- zli-factory-plan -->";
+/// フィードバック Issue の本文に含める重複判定用マーカーの接頭辞。
+pub const FEEDBACK_MARKER_PREFIX: &str = "<!-- zli-factory-feedback:";
+/// フィードバック 1 件あたりのタイトル文字数上限（`[feedback] ` を除く）。
+const MAX_FEEDBACK_TITLE_CHARS: usize = 240;
+/// フィードバック Issue 全体のタイトル文字数上限。
+const MAX_FEEDBACK_ISSUE_TITLE_CHARS: usize = 256;
+/// フィードバック 1 件あたりの本文文字数上限。
+const MAX_FEEDBACK_BODY_CHARS: usize = 16_000;
+/// ハーネス / モデルの自己申告の文字数上限。
+const MAX_FEEDBACK_AGENT_FIELD_CHARS: usize = 256;
+/// ワーカー 1 人・1 日（UTC）あたりのフィードバック送信上限。
+const MAX_FEEDBACK_PER_WORKER_PER_DAY: usize = 5;
+/// リポジトリ 1 件・1 日（UTC）あたりのフィードバック送信上限。
+const MAX_FEEDBACK_PER_REPO_PER_DAY: usize = 10;
 /// 待機中タスクが滞留とみなされるまでの待機秒数（30 分）。
 pub const QUEUED_STALL_THRESHOLD_SECS: u64 = 30 * 60;
 
@@ -242,6 +256,18 @@ pub struct AuditEvent {
     pub kind: String,
     pub worker_id: Option<String>,
     pub task_id: Option<String>,
+}
+
+/// 受理したフィードバックの重複判定・件数上限用の記録。
+/// タイトル・本文・Secret は保存しない。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedbackRecord {
+    pub at: u64,
+    pub worker_id: String,
+    pub repo: String,
+    pub issue_number: u64,
+    pub category: String,
+    pub fingerprint: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -666,6 +692,8 @@ struct State {
     audit: Vec<AuditEvent>,
     #[serde(default)]
     sweep: HashMap<String, SweepRepoState>,
+    #[serde(default)]
+    feedback: Vec<FeedbackRecord>,
 }
 
 /// 周期処理・ログの重複を抑えるための実行時状態（永続化しない）。
@@ -684,6 +712,7 @@ pub struct ControlPlane {
     config: ControlPlaneConfig,
     persistence: Option<Arc<dyn Persistence>>,
     sweep_lock: Mutex<()>,
+    feedback_lock: Mutex<()>,
     dedupe: Mutex<RuntimeDedupe>,
 }
 
@@ -704,6 +733,7 @@ impl ControlPlane {
             config,
             persistence: None,
             sweep_lock: Mutex::new(()),
+            feedback_lock: Mutex::new(()),
             dedupe: Mutex::new(RuntimeDedupe::default()),
         }
     }
@@ -733,6 +763,7 @@ impl ControlPlane {
             config,
             persistence: Some(persistence),
             sweep_lock: Mutex::new(()),
+            feedback_lock: Mutex::new(()),
             dedupe: Mutex::new(RuntimeDedupe::default()),
         })
     }
@@ -1828,6 +1859,188 @@ impl ControlPlane {
         });
         self.persist_state(&state)?;
         Ok((task_id, true))
+    }
+
+    /// フィードバックを検証して対象リポジトリに Issue を作成する。
+    ///
+    /// Secret は値を含めずに拒否し、同じ内容の open な Issue があれば新規作成せず
+    /// 既存 Issue 番号を返す。閉じた Issue と同じ内容は再報告できる。
+    pub fn submit_feedback(
+        &self,
+        token: &str,
+        request: FeedbackSubmitRequest,
+    ) -> Result<FeedbackSubmitResponse, ControlPlaneError> {
+        let _feedback_guard = self.feedback_lock.lock().unwrap();
+        let worker_id = {
+            let state = self.state.lock().unwrap();
+            Self::auth_locked(&state, token)?
+        };
+
+        let repo = request.repo.trim();
+        validate_feedback_repo(repo)?;
+
+        let category = request.category.trim();
+        let category = match category {
+            "bug" | "improvement" | "question" | "other" => category.to_string(),
+            _ => {
+                return Err(ControlPlaneError::InvalidRequest(
+                    "invalid feedback category".to_string(),
+                ))
+            }
+        };
+
+        if request.title.chars().any(char::is_control) {
+            return Err(ControlPlaneError::InvalidRequest(
+                "invalid feedback title".to_string(),
+            ));
+        }
+        let title = request.title.trim();
+        if title.is_empty()
+            || title.chars().count() > MAX_FEEDBACK_TITLE_CHARS
+            || format!("[feedback] {title}").chars().count() > MAX_FEEDBACK_ISSUE_TITLE_CHARS
+        {
+            return Err(ControlPlaneError::InvalidRequest(
+                "invalid feedback title".to_string(),
+            ));
+        }
+
+        if request
+            .body
+            .chars()
+            .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+        {
+            return Err(ControlPlaneError::InvalidRequest(
+                "invalid feedback body".to_string(),
+            ));
+        }
+        let body = normalize_feedback_text(&request.body);
+        if body.is_empty() || body.chars().count() > MAX_FEEDBACK_BODY_CHARS {
+            return Err(ControlPlaneError::InvalidRequest(
+                "invalid feedback body".to_string(),
+            ));
+        }
+
+        let harness = normalize_feedback_agent_field("harness", request.harness.as_deref())?;
+        let model = normalize_feedback_agent_field("model", request.model.as_deref())?;
+
+        let secrets = [token.to_string()];
+        let mut secret_hits = BTreeSet::new();
+        for text in [
+            Some(request.title.as_str()),
+            Some(request.body.as_str()),
+            request.harness.as_deref(),
+            request.model.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            secret_hits.extend(scan_text(text, &secrets));
+        }
+        if !secret_hits.is_empty() {
+            return Err(ControlPlaneError::Validation(format!(
+                "secret detected in feedback: {}",
+                secret_hits.into_iter().collect::<Vec<_>>().join(", ")
+            )));
+        }
+
+        let fingerprint = feedback_fingerprint(&category, title, &body);
+        let marker = feedback_marker(&fingerprint);
+        let now = self.now();
+        let open_issues = self
+            .forge
+            .fetch_open_issues(repo)
+            .map_err(|err| ControlPlaneError::Forge(err.to_string()))?;
+        if let Some(issue_number) = find_existing_feedback_issue(&open_issues, &marker) {
+            return Ok(FeedbackSubmitResponse {
+                repo: repo.to_string(),
+                issue_number,
+                category,
+                duplicate: true,
+            });
+        }
+        {
+            let state = self.state.lock().unwrap();
+            if let Some(record) = state
+                .feedback
+                .iter()
+                .find(|record| record.repo == repo && record.fingerprint == fingerprint)
+            {
+                if open_issues
+                    .iter()
+                    .any(|issue| issue.state == "open" && issue.number == record.issue_number)
+                {
+                    return Ok(FeedbackSubmitResponse {
+                        repo: repo.to_string(),
+                        issue_number: record.issue_number,
+                        category,
+                        duplicate: true,
+                    });
+                }
+            }
+            let day = now / 86_400;
+            let worker_count = state
+                .feedback
+                .iter()
+                .filter(|record| record.at / 86_400 == day && record.worker_id == worker_id)
+                .count();
+            if worker_count >= MAX_FEEDBACK_PER_WORKER_PER_DAY {
+                return Err(ControlPlaneError::Validation(
+                    "feedback daily limit exceeded for worker".to_string(),
+                ));
+            }
+            let repo_count = state
+                .feedback
+                .iter()
+                .filter(|record| record.at / 86_400 == day && record.repo == repo)
+                .count();
+            if repo_count >= MAX_FEEDBACK_PER_REPO_PER_DAY {
+                return Err(ControlPlaneError::Validation(
+                    "feedback daily limit exceeded for repo".to_string(),
+                ));
+            }
+        }
+
+        let issue_title = format!("[feedback] {title}");
+        let issue_body = feedback_issue_body(
+            &category,
+            &body,
+            harness.as_deref(),
+            model.as_deref(),
+            &marker,
+        );
+        let created = self
+            .forge
+            .create_issue(
+                repo,
+                &NewSweepIssue {
+                    title: issue_title,
+                    body: issue_body,
+                },
+            )
+            .map_err(|err| ControlPlaneError::Forge(err.to_string()))?;
+
+        let mut state = self.state.lock().unwrap();
+        state.feedback.push(FeedbackRecord {
+            at: now,
+            worker_id: worker_id.clone(),
+            repo: repo.to_string(),
+            issue_number: created.number,
+            category: category.clone(),
+            fingerprint,
+        });
+        state.audit.push(AuditEvent {
+            at: now,
+            kind: "feedback_submitted".to_string(),
+            worker_id: Some(worker_id),
+            task_id: None,
+        });
+        self.persist_state(&state)?;
+        Ok(FeedbackSubmitResponse {
+            repo: repo.to_string(),
+            issue_number: created.number,
+            category,
+            duplicate: false,
+        })
     }
 
     /// open な Issue をポーリングし、必要な plan / build タスクを投入する。
@@ -3558,11 +3771,11 @@ impl ControlPlane {
             .forge
             .fetch_open_issues(&repo)
             .map_err(|err| ControlPlaneError::Forge(err.to_string()))?;
-        if !open_issues.iter().any(|issue| issue.number == issue_number) {
-            return Err(ControlPlaneError::Validation(
-                "issue is not open".to_string(),
-            ));
-        }
+        let issue = open_issues
+            .iter()
+            .find(|issue| issue.number == issue_number)
+            .ok_or_else(|| ControlPlaneError::Validation("issue is not open".to_string()))?;
+        let feedback_issue = is_feedback_issue_body(&issue.body);
         // ラベルの取得に失敗した場合や Issue が未登録の場合はラベルなしとして扱う。
         let issue_rejected = self
             .forge
@@ -3573,6 +3786,11 @@ impl ControlPlane {
             plan_auto_approval_reasons(&config, &plan.request_kind, &plan.task_type, &result);
         if issue_rejected {
             reasons.push(format!("issue has `{PLAN_REJECTED_LABEL}` label"));
+            reasons.sort();
+            reasons.dedup();
+        }
+        if feedback_issue {
+            reasons.push("feedback issue requires human triage before auto approval".to_string());
             reasons.sort();
             reasons.dedup();
         }
@@ -5622,6 +5840,106 @@ fn task_active_for_issue(task: &TaskRecord, repo: &str, issue_number: u64) -> bo
     matches!(task.state, TaskState::Queued | TaskState::Running)
         && (task_matches_issue(task, repo, issue_number)
             || task_matches_plan_issue(task, repo, issue_number))
+}
+
+fn validate_feedback_repo(repo: &str) -> Result<(), ControlPlaneError> {
+    validate_repo_arg(repo)?;
+    let mut parts = repo.split('/');
+    let owner = parts.next().unwrap_or("");
+    let name = parts.next().unwrap_or("");
+    if parts.next().is_some() || owner.is_empty() || name.is_empty() {
+        return Err(ControlPlaneError::InvalidRequest(
+            "invalid repo".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn normalize_feedback_agent_field(
+    label: &str,
+    value: Option<&str>,
+) -> Result<Option<String>, ControlPlaneError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if value.chars().any(char::is_control) {
+        return Err(ControlPlaneError::InvalidRequest(format!(
+            "invalid feedback {label}"
+        )));
+    }
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > MAX_FEEDBACK_AGENT_FIELD_CHARS {
+        return Err(ControlPlaneError::InvalidRequest(format!(
+            "invalid feedback {label}"
+        )));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+fn normalize_feedback_text(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .trim()
+        .to_string()
+}
+
+fn feedback_fingerprint(category: &str, title: &str, body: &str) -> String {
+    let title = normalize_feedback_text(title);
+    let body = normalize_feedback_text(body);
+    let material = format!("category:{category}\ntitle:{title}\nbody:{body}");
+    sha256_hex(material.as_bytes())
+}
+
+fn feedback_marker(fingerprint: &str) -> String {
+    format!("{FEEDBACK_MARKER_PREFIX} {fingerprint} -->")
+}
+
+fn is_feedback_issue_body(body: &str) -> bool {
+    body.contains(FEEDBACK_MARKER_PREFIX)
+}
+
+fn find_existing_feedback_issue(issues: &[ForgeIssue], marker: &str) -> Option<u64> {
+    issues
+        .iter()
+        .filter(|issue| issue.state == "open" && issue.body.contains(marker))
+        .map(|issue| issue.number)
+        .min()
+}
+
+fn feedback_issue_body(
+    category: &str,
+    body: &str,
+    harness: Option<&str>,
+    model: Option<&str>,
+    marker: &str,
+) -> String {
+    let mut lines = vec![
+        marker.to_string(),
+        String::new(),
+        "## フィードバック".to_string(),
+        String::new(),
+        format!("- 種別: `{category}`"),
+    ];
+    if let Some(harness) = harness {
+        lines.push(format!("- ハーネス（自己申告）: `{harness}`"));
+    }
+    if let Some(model) = model {
+        lines.push(format!("- モデル（自己申告）: `{model}`"));
+    }
+    lines.push(String::new());
+    lines.push("### 本文".to_string());
+    lines.push(String::new());
+    lines.push(body.to_string());
+    lines.push(String::new());
+    lines.push("---".to_string());
+    lines.push(
+        "この Issue は zli-factory のフィードバック受付から作成されました。人間が内容を確認するまで自動承認・自動 build されません。"
+            .to_string(),
+    );
+    lines.join("\n")
 }
 
 fn validate_repo_arg(repo: &str) -> Result<(), ControlPlaneError> {
@@ -11941,5 +12259,570 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    const FEEDBACK_REPO: &str = "Zli-UoA/zoo2";
+    const FEEDBACK_TOKEN: &str = "alice-token-123";
+    const FEEDBACK_BOB_TOKEN: &str = "bob-token-456";
+    const FEEDBACK_CAROL_TOKEN: &str = "carol-token-789";
+
+    fn feedback_request(repo: &str, title: &str, body: &str) -> FeedbackSubmitRequest {
+        FeedbackSubmitRequest {
+            repo: repo.to_string(),
+            category: "bug".to_string(),
+            title: title.to_string(),
+            body: body.to_string(),
+            harness: None,
+            model: None,
+        }
+    }
+
+    fn setup_feedback() -> (Arc<FakeForge>, Arc<TestClock>, ControlPlane) {
+        let forge = Arc::new(FakeForge::new());
+        let clock = Arc::new(TestClock::new(100 * 86_400 + 3_600));
+        let plane =
+            ControlPlane::with_clock(forge.clone(), ControlPlaneConfig::default(), clock.clone());
+        plane
+            .register_worker("alice", FEEDBACK_TOKEN, WorkerLimits::default())
+            .unwrap();
+        plane
+            .register_worker("bob", FEEDBACK_BOB_TOKEN, WorkerLimits::default())
+            .unwrap();
+        plane
+            .register_worker("carol", FEEDBACK_CAROL_TOKEN, WorkerLimits::default())
+            .unwrap();
+        (forge, clock, plane)
+    }
+
+    #[test]
+    fn feedback_submit_creates_issue_with_marker_metadata_and_no_private_data() {
+        let (forge, _clock, plane) = setup_feedback();
+        let mut request = feedback_request(
+            FEEDBACK_REPO,
+            "  ログインできない  ",
+            "\r\n手順1\r\n手順2\r\n",
+        );
+        request.category = "improvement".to_string();
+        request.harness = Some(" opencode ".to_string());
+        request.model = Some("deepseek-v4.1-flash".to_string());
+        let response = plane.submit_feedback(FEEDBACK_TOKEN, request).unwrap();
+        assert_eq!(response.repo, FEEDBACK_REPO);
+        assert_eq!(response.category, "improvement");
+        assert!(!response.duplicate);
+        assert!(response.issue_number > 0);
+
+        let created = forge.created_issues();
+        assert_eq!(created.len(), 1);
+        assert_eq!(created[0].repo, FEEDBACK_REPO);
+        assert_eq!(created[0].number, response.issue_number);
+        assert_eq!(created[0].title, "[feedback] ログインできない");
+        let fingerprint = feedback_fingerprint("improvement", "ログインできない", "手順1\n手順2");
+        let marker = feedback_marker(&fingerprint);
+        assert!(created[0].body.contains(&marker));
+        assert!(created[0].body.contains("`improvement`"));
+        assert!(created[0].body.contains("`opencode`"));
+        assert!(created[0].body.contains("`deepseek-v4.1-flash`"));
+        assert!(created[0].body.contains("手順1\n手順2"));
+        assert!(!created[0].body.contains(FEEDBACK_TOKEN));
+        assert!(!created[0].body.contains("worker-1"));
+
+        let events = plane.audit_events();
+        let event = events
+            .iter()
+            .find(|event| event.kind == "feedback_submitted")
+            .expect("feedback audit event");
+        assert_eq!(event.worker_id.as_deref(), Some("worker-1"));
+        assert!(event.task_id.is_none());
+
+        // 状態にはタイトル・本文・Secret の生値を保存しない
+        let state_json = {
+            let state = plane.state.lock().unwrap();
+            assert_eq!(state.feedback.len(), 1);
+            assert_eq!(state.feedback[0].fingerprint, fingerprint);
+            assert_eq!(state.feedback[0].issue_number, response.issue_number);
+            serde_json::to_string(&*state).unwrap()
+        };
+        assert!(!state_json.contains("ログインできない"));
+        assert!(!state_json.contains("手順1"));
+        assert!(!state_json.contains(FEEDBACK_TOKEN));
+
+        // 空のハーネス / モデルは未指定として扱う
+        let mut empty_metadata = feedback_request(FEEDBACK_REPO, "空の自己申告", "本文");
+        empty_metadata.harness = Some("   ".to_string());
+        empty_metadata.model = Some(String::new());
+        let second = plane
+            .submit_feedback(FEEDBACK_TOKEN, empty_metadata)
+            .unwrap();
+        let created = forge.created_issues();
+        let issue = created
+            .iter()
+            .find(|issue| issue.number == second.issue_number)
+            .unwrap();
+        assert!(!issue.body.contains("ハーネス"));
+        assert!(!issue.body.contains("モデル"));
+    }
+
+    #[test]
+    fn feedback_submit_dedups_open_issues_and_allows_rereport_after_close() {
+        let (forge, _clock, plane) = setup_feedback();
+        let request = feedback_request(FEEDBACK_REPO, "重複テスト", "同じ本文");
+        let first = plane
+            .submit_feedback(FEEDBACK_TOKEN, request.clone())
+            .unwrap();
+        assert!(!first.duplicate);
+
+        // ハーネス / モデルが違っても同じカテゴリ・タイトル・本文なら重複とみなす
+        let mut different_metadata = request.clone();
+        different_metadata.harness = Some("codex".to_string());
+        different_metadata.model = Some("other-model".to_string());
+        let second = plane
+            .submit_feedback(FEEDBACK_TOKEN, different_metadata)
+            .unwrap();
+        assert!(second.duplicate);
+        assert_eq!(second.issue_number, first.issue_number);
+        assert_eq!(forge.created_issues().len(), 1);
+
+        // 既存の open Issue マーカーでも重複を検出し、若い番号を返す
+        let fingerprint = feedback_fingerprint("bug", "重複テスト", "同じ本文");
+        forge.put_issue(
+            FEEDBACK_REPO,
+            ForgeIssue {
+                number: 77,
+                title: "[feedback] 重複テスト".to_string(),
+                body: format!("手動で作られた Issue\n{}\n", feedback_marker(&fingerprint)),
+                state: "open".to_string(),
+                labels: Vec::new(),
+            },
+        );
+        let third = plane
+            .submit_feedback(FEEDBACK_TOKEN, request.clone())
+            .unwrap();
+        assert!(third.duplicate);
+        assert_eq!(third.issue_number, 77);
+        assert_eq!(forge.created_issues().len(), 1);
+
+        // close された Issue と同じ内容は再報告できる
+        let created = forge
+            .created_issues()
+            .into_iter()
+            .find(|issue| issue.number == first.issue_number)
+            .unwrap();
+        forge.put_issue(
+            FEEDBACK_REPO,
+            ForgeIssue {
+                number: created.number,
+                title: created.title,
+                body: created.body,
+                state: "closed".to_string(),
+                labels: Vec::new(),
+            },
+        );
+        // 手動 issue 77 も閉じておき、同じ内容の open Issue をなくす
+        forge.put_issue(
+            FEEDBACK_REPO,
+            ForgeIssue {
+                number: 77,
+                title: "[feedback] 重複テスト".to_string(),
+                body: format!("手動で作られた Issue\n{}\n", feedback_marker(&fingerprint)),
+                state: "closed".to_string(),
+                labels: Vec::new(),
+            },
+        );
+        let reopened = plane.submit_feedback(FEEDBACK_TOKEN, request).unwrap();
+        assert!(!reopened.duplicate);
+        assert_ne!(reopened.issue_number, first.issue_number);
+        assert_eq!(forge.created_issues().len(), 2);
+    }
+
+    #[test]
+    fn feedback_submit_enforces_worker_and_repo_daily_limits_with_utc_reset() {
+        let (forge, clock, plane) = setup_feedback();
+        for i in 0..5 {
+            let response = plane
+                .submit_feedback(
+                    FEEDBACK_TOKEN,
+                    feedback_request(FEEDBACK_REPO, &format!("alice {i}"), "body"),
+                )
+                .unwrap();
+            assert!(!response.duplicate);
+        }
+        let worker_limit = plane
+            .submit_feedback(
+                FEEDBACK_TOKEN,
+                feedback_request(FEEDBACK_REPO, "alice extra", "body"),
+            )
+            .unwrap_err();
+        assert!(matches!(worker_limit, ControlPlaneError::Validation(_)));
+        assert!(worker_limit.to_string().contains("worker"));
+        assert_eq!(forge.created_issues().len(), 5);
+
+        for i in 0..5 {
+            let response = plane
+                .submit_feedback(
+                    FEEDBACK_BOB_TOKEN,
+                    feedback_request(FEEDBACK_REPO, &format!("bob {i}"), "body"),
+                )
+                .unwrap();
+            assert!(!response.duplicate);
+        }
+        assert_eq!(forge.created_issues().len(), 10);
+
+        let repo_limit = plane
+            .submit_feedback(
+                FEEDBACK_CAROL_TOKEN,
+                feedback_request(FEEDBACK_REPO, "carol over repo limit", "body"),
+            )
+            .unwrap_err();
+        assert!(matches!(repo_limit, ControlPlaneError::Validation(_)));
+        assert!(repo_limit.to_string().contains("repo"));
+        assert_eq!(forge.created_issues().len(), 10);
+
+        // UTC 日付が変わり、同じワーカー・リポジトリでも再び送信できる
+        clock.advance(86_400);
+        let next_day = plane
+            .submit_feedback(
+                FEEDBACK_CAROL_TOKEN,
+                feedback_request(FEEDBACK_REPO, "carol next day", "body"),
+            )
+            .unwrap();
+        assert!(!next_day.duplicate);
+        assert_eq!(forge.created_issues().len(), 11);
+    }
+
+    #[test]
+    fn feedback_submit_duplicates_do_not_consume_daily_limit() {
+        let (forge, _clock, plane) = setup_feedback();
+        let request = feedback_request(FEEDBACK_REPO, "重複は数えない", "本文");
+        let first = plane
+            .submit_feedback(FEEDBACK_TOKEN, request.clone())
+            .unwrap();
+        for _ in 0..6 {
+            let duplicate = plane
+                .submit_feedback(FEEDBACK_TOKEN, request.clone())
+                .unwrap();
+            assert!(duplicate.duplicate);
+            assert_eq!(duplicate.issue_number, first.issue_number);
+        }
+        assert_eq!(forge.created_issues().len(), 1);
+
+        for i in 0..4 {
+            let response = plane
+                .submit_feedback(
+                    FEEDBACK_TOKEN,
+                    feedback_request(FEEDBACK_REPO, &format!("unique {i}"), "body"),
+                )
+                .unwrap();
+            assert!(!response.duplicate);
+        }
+        assert_eq!(forge.created_issues().len(), 5);
+        assert!(plane
+            .submit_feedback(
+                FEEDBACK_TOKEN,
+                feedback_request(FEEDBACK_REPO, "unique over", "body"),
+            )
+            .is_err());
+        assert_eq!(forge.created_issues().len(), 5);
+    }
+
+    #[test]
+    fn feedback_submit_validates_input_fields_and_sizes() {
+        let (forge, _clock, plane) = setup_feedback();
+        let valid = || feedback_request(FEEDBACK_REPO, "title", "body");
+        let mut invalid: Vec<(&str, FeedbackSubmitRequest)> = Vec::new();
+
+        for (name, repo) in [
+            ("empty repo", ""),
+            ("space repo", "bad repo"),
+            ("single segment repo", "owner"),
+            ("extra segment repo", "owner/repo/extra"),
+            ("empty owner", "/repo"),
+            ("empty name", "owner/"),
+            ("long repo", &"a".repeat(257)),
+        ] {
+            let mut request = valid();
+            request.repo = repo.to_string();
+            invalid.push((name, request));
+        }
+        for (name, category) in [
+            ("empty category", ""),
+            ("unknown category", "feature"),
+            ("uppercase category", "BUG"),
+        ] {
+            let mut request = valid();
+            request.category = category.to_string();
+            invalid.push((name, request));
+        }
+        for (name, title) in [
+            ("empty title", String::new()),
+            ("blank title", "   ".to_string()),
+            ("long title", "a".repeat(241)),
+            ("newline title", "bad\ntitle".to_string()),
+            ("tab title", "bad\ttitle".to_string()),
+            ("control title", "bad\u{0001}title".to_string()),
+        ] {
+            let mut request = valid();
+            request.title = title;
+            invalid.push((name, request));
+        }
+        for (name, body) in [
+            ("empty body", String::new()),
+            ("blank body", " \n\t ".to_string()),
+            ("long body", "a".repeat(16_001)),
+            ("control body", "bad\u{0001}body".to_string()),
+            ("vertical tab body", "bad\u{000b}body".to_string()),
+        ] {
+            let mut request = valid();
+            request.body = body;
+            invalid.push((name, request));
+        }
+        for (name, harness, model) in [
+            ("long harness", Some("h".repeat(257)), None),
+            ("harness newline", Some("bad\nharness".to_string()), None),
+            ("long model", None, Some("m".repeat(257))),
+            ("model control", None, Some("bad\u{0001}model".to_string())),
+        ] {
+            let mut request = valid();
+            request.harness = harness;
+            request.model = model;
+            invalid.push((name, request));
+        }
+
+        for (name, request) in invalid {
+            let result = plane.submit_feedback(FEEDBACK_TOKEN, request);
+            assert!(result.is_err(), "{name} should be rejected");
+            assert!(
+                matches!(result.unwrap_err(), ControlPlaneError::InvalidRequest(_)),
+                "{name} should be invalid request"
+            );
+        }
+        assert!(forge.created_issues().is_empty());
+
+        // 上限ちょうどのサイズは受理する
+        let mut boundary = valid();
+        boundary.title = "t".repeat(240);
+        boundary.body = "b".repeat(16_000);
+        boundary.harness = Some("h".repeat(256));
+        boundary.model = Some("m".repeat(256));
+        let response = plane.submit_feedback(FEEDBACK_TOKEN, boundary).unwrap();
+        assert!(!response.duplicate);
+        let created = forge.created_issues();
+        assert_eq!(created.len(), 1);
+        assert_eq!(created[0].title.chars().count(), "[feedback] ".len() + 240);
+    }
+
+    #[test]
+    fn feedback_submit_rejects_secrets_without_echoing_values_or_creating_issues() {
+        let (forge, _clock, plane) = setup_feedback();
+        let github_token = format!("ghp_{}", "A".repeat(36));
+        let api_key = format!("sk-{}", "b".repeat(24));
+        let bearer = format!("Bearer {}", "c".repeat(24));
+
+        let mut cases = vec![
+            ("title", "github-token", github_token.clone()),
+            ("body", "api-key", api_key.clone()),
+            ("body", "bearer-token", bearer.clone()),
+            ("body", "known-auth-secret", FEEDBACK_TOKEN.to_string()),
+        ];
+        for (field, label, secret) in cases.drain(..) {
+            let mut request = feedback_request(FEEDBACK_REPO, "secret test", "safe body");
+            match field {
+                "title" => request.title = format!("title {secret}"),
+                "body" => request.body = format!("body {secret}"),
+                "harness" => request.harness = Some(format!("harness {secret}")),
+                _ => {}
+            }
+            let err = plane.submit_feedback(FEEDBACK_TOKEN, request).unwrap_err();
+            assert!(matches!(err, ControlPlaneError::Validation(_)));
+            let message = err.to_string();
+            assert!(message.contains("secret detected"), "{message}");
+            assert!(message.contains(label), "{message}");
+            assert!(!message.contains(&secret), "{message}");
+        }
+
+        let mut harness_case = feedback_request(FEEDBACK_REPO, "secret harness", "safe");
+        harness_case.harness = Some(format!("harness {github_token}"));
+        let err = plane
+            .submit_feedback(FEEDBACK_TOKEN, harness_case)
+            .unwrap_err();
+        assert!(err.to_string().contains("secret detected"));
+        assert!(!err.to_string().contains(&github_token));
+
+        let mut model_case = feedback_request(FEEDBACK_REPO, "secret model", "safe");
+        model_case.model = Some(format!("model {api_key}"));
+        let err = plane
+            .submit_feedback(FEEDBACK_TOKEN, model_case)
+            .unwrap_err();
+        assert!(err.to_string().contains("secret detected"));
+        assert!(!err.to_string().contains(&api_key));
+
+        // 認証前に不正トークンは拒否される
+        let err = plane
+            .submit_feedback("wrong-token-123", feedback_request(FEEDBACK_REPO, "t", "b"))
+            .unwrap_err();
+        assert!(matches!(err, ControlPlaneError::Unauthorized));
+
+        assert!(forge.created_issues().is_empty());
+        let state_json = {
+            let state = plane.state.lock().unwrap();
+            serde_json::to_string(&*state).unwrap()
+        };
+        assert!(!state_json.contains(&github_token));
+        assert!(!state_json.contains(&api_key));
+        assert!(!state_json.contains(&bearer));
+        assert!(!state_json.contains(FEEDBACK_TOKEN));
+    }
+
+    #[test]
+    fn feedback_state_persists_and_legacy_state_without_feedback_loads() {
+        let legacy: State = serde_json::from_value(serde_json::json!({
+            "workers": {},
+            "token_index": {},
+            "tasks": {},
+            "queue": [],
+            "next_worker": 0,
+            "next_task": 0,
+            "audit": []
+        }))
+        .unwrap();
+        assert!(legacy.feedback.is_empty());
+
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("state.db");
+        let forge = Arc::new(FakeForge::new());
+        let clock = Arc::new(TestClock::new(100 * 86_400 + 100));
+        let config = ControlPlaneConfig::default();
+        let store = Arc::new(SqlitePersistence::open(&db_path).unwrap());
+        let plane =
+            ControlPlane::with_persistence(forge.clone(), config.clone(), clock.clone(), store)
+                .unwrap();
+        plane
+            .register_worker("alice", FEEDBACK_TOKEN, WorkerLimits::default())
+            .unwrap();
+        for i in 0..5 {
+            plane
+                .submit_feedback(
+                    FEEDBACK_TOKEN,
+                    feedback_request(FEEDBACK_REPO, &format!("persist {i}"), "body"),
+                )
+                .unwrap();
+        }
+        let first_issue_number = forge.created_issues()[0].number;
+        drop(plane);
+
+        let store = Arc::new(SqlitePersistence::open(&db_path).unwrap());
+        let plane = ControlPlane::with_persistence(forge.clone(), config, clock, store).unwrap();
+        let duplicate = plane
+            .submit_feedback(
+                FEEDBACK_TOKEN,
+                feedback_request(FEEDBACK_REPO, "persist 0", "body"),
+            )
+            .unwrap();
+        assert!(duplicate.duplicate);
+        assert_eq!(duplicate.issue_number, first_issue_number);
+        assert_eq!(forge.created_issues().len(), 5);
+
+        // 永続化した件数で日次上限も維持される
+        let limit = plane
+            .submit_feedback(
+                FEEDBACK_TOKEN,
+                feedback_request(FEEDBACK_REPO, "persist extra", "body"),
+            )
+            .unwrap_err();
+        assert!(matches!(limit, ControlPlaneError::Validation(_)));
+        assert_eq!(forge.created_issues().len(), 5);
+    }
+
+    #[test]
+    fn feedback_issue_requires_human_approval_and_human_label_builds() {
+        let (forge, _clock, plane) = setup_build_with_policy(plan_policy());
+        let feedback = plane
+            .submit_feedback(
+                "builder-token-123",
+                feedback_request(FEEDBACK_REPO, "改善してほしい", "フィードバック本文"),
+            )
+            .unwrap();
+        let issue_number = feedback.issue_number;
+
+        // 通常の Issue ポーリング対象として plan タスクは作成される
+        let created = plane.poll_issues(FEEDBACK_REPO).unwrap();
+        assert_eq!(created.len(), 1);
+        let plan_task = plane.next_task("builder-token-123").unwrap().unwrap();
+        assert_eq!(plan_task.task_kind, "plan");
+        let task_md = task_file_text(&plan_task, "task.md");
+        assert!(task_md.contains("[feedback] 改善してほしい"));
+        assert!(task_md.contains("フィードバック本文"));
+
+        let result = r#"{
+            "summary":"改善する計画です",
+            "paths":["crates/app/src/lib.rs"],
+            "acceptance_criteria":["改善される"],
+            "test_plan":["テストする"],
+            "risks":[],
+            "open_questions":[]
+        }"#;
+        let response = plane
+            .submit_plan_result(
+                "builder-token-123",
+                plan_result_request(&plan_task.task_id, plan_task.fencing_token, result),
+            )
+            .unwrap();
+        assert_eq!(response.status, "awaiting_human");
+        assert!(response.build_task_id.is_none());
+        assert!(response
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("feedback issue")));
+        let comments = forge.issue_comments();
+        assert_eq!(comments.len(), 1);
+        assert!(comments[0].body.contains("plan: approved"));
+        assert!(comments[0].body.contains("feedback issue"));
+        assert!(plane.build_records(Some(FEEDBACK_REPO)).is_empty());
+
+        // 人間が plan: approved を付けると従来どおり build される
+        forge.set_issue_labels(
+            FEEDBACK_REPO,
+            issue_number,
+            vec!["plan: approved".to_string(), "task:code".to_string()],
+        );
+        let created_build = plane.poll_issues(FEEDBACK_REPO).unwrap();
+        assert_eq!(created_build.len(), 1);
+        let builds = plane.build_records(Some(FEEDBACK_REPO));
+        assert_eq!(builds.len(), 1);
+        assert_eq!(builds[0].issue_number, Some(issue_number));
+        let build_task = plane.next_task("builder-token-123").unwrap().unwrap();
+        assert_eq!(build_task.task_kind, "build");
+
+        // 既存の request:consult の分岐は壊さない
+        forge.put_issue(
+            FEEDBACK_REPO,
+            approved_issue(
+                55,
+                "相談したい",
+                "相談の本文",
+                &[REQUEST_CONSULT_LABEL, "task:code"],
+            ),
+        );
+        let created_consult = plane.poll_issues(FEEDBACK_REPO).unwrap();
+        assert_eq!(created_consult.len(), 1);
+        let consult_task = plane
+            .next_task_with_kind("reviewer-token-123", Some("plan"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(consult_task.task_id, created_consult[0]);
+        let consult_response = plane
+            .submit_plan_result(
+                "reviewer-token-123",
+                plan_result_request(&consult_task.task_id, consult_task.fencing_token, result),
+            )
+            .unwrap();
+        assert_eq!(consult_response.status, "awaiting_human");
+        assert!(consult_response
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("consult")));
+        assert!(plane
+            .build_records(Some(FEEDBACK_REPO))
+            .iter()
+            .all(|record| record.issue_number != Some(55)));
     }
 }
