@@ -1,5 +1,7 @@
 use crate::forge::ForgeReview;
-use zli_factory_core::{is_allowed_path, is_protected_path, scan_text, FactoryConfig};
+use zli_factory_core::{
+    is_allowed_path, is_protected_path, is_snapshot_excluded, scan_text, FactoryConfig,
+};
 use zli_factory_worker::BuildResult;
 
 pub(crate) const MAX_BUILD_FILE_BYTES: usize = 2 * 1024 * 1024;
@@ -101,10 +103,25 @@ pub(crate) fn validate_candidate(
         if !is_allowed_path(&file.path, &config.auto_merge.allow_paths) {
             reasons.push(format!("path is outside allowed paths: {}", file.path));
         }
+        if is_snapshot_excluded(&file.path, &config.snapshot.exclude_paths) {
+            reasons.push(format!(
+                "path is excluded by snapshot policy: {}",
+                file.path
+            ));
+        }
         if let Some(content) = &file.content {
             total_bytes = total_bytes.saturating_add(content.len());
-            if content.len() > MAX_BUILD_FILE_BYTES {
+            let exceeds_build_limit = content.len() > MAX_BUILD_FILE_BYTES;
+            if exceeds_build_limit {
                 reasons.push(format!("file is too large: {}", file.path));
+            }
+            if content.len() as u64 > config.snapshot.max_file_bytes {
+                reasons.push(format!(
+                    "file exceeds snapshot max_file_bytes: {}",
+                    file.path
+                ));
+            }
+            if exceeds_build_limit {
                 continue;
             }
             if let Ok(text) = std::str::from_utf8(content) {
@@ -201,6 +218,9 @@ pub(crate) fn evaluate_auto_merge(
             }
             if !is_allowed_path(path, &config.auto_merge.allow_paths) {
                 reasons.push(format!("path is outside allowed paths: {path}"));
+            }
+            if is_snapshot_excluded(path, &config.snapshot.exclude_paths) {
+                reasons.push(format!("path is excluded by snapshot policy: {path}"));
             }
         }
     }
@@ -475,6 +495,82 @@ mod tests {
             .iter()
             .any(|reason| reason.contains("secret detected")));
         assert!(!known.join(";").contains(worker_token));
+    }
+
+    #[test]
+    fn candidate_gate_rejects_snapshot_excluded_paths_and_oversized_files() {
+        let cfg = FactoryConfig::from_slice(
+            br#"{
+                "version": 1,
+                "agents": {"review": true, "build": true},
+                "auto_merge": {
+                    "enabled": true,
+                    "allow_paths": ["crates/**", "docs/**"],
+                    "allowed_task_types": ["code"],
+                    "required_checks": ["ci"]
+                },
+                "limits": {"max_changed_files": 2},
+                "snapshot": {
+                    "exclude_paths": ["docs/images/**"],
+                    "max_file_bytes": 16
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let excluded = validate_candidate(
+            &cfg,
+            "code",
+            &result(),
+            &[candidate("docs/images/photo.png", "x")],
+            &[],
+        );
+        assert!(excluded
+            .iter()
+            .any(|reason| reason.contains("excluded by snapshot policy")
+                && reason.contains("docs/images/photo.png")));
+
+        let oversized = validate_candidate(
+            &cfg,
+            "code",
+            &result(),
+            &[candidate("crates/foo.rs", &"x".repeat(17))],
+            &[],
+        );
+        assert!(oversized
+            .iter()
+            .any(|reason| reason.contains("max_file_bytes")));
+
+        let within = validate_candidate(
+            &cfg,
+            "code",
+            &result(),
+            &[candidate("crates/foo.rs", &"x".repeat(16))],
+            &[],
+        );
+        assert!(within.is_empty(), "{within:?}");
+
+        let mut snap = snapshot();
+        snap.changed_files = vec![ChangedFile {
+            status: "M".to_string(),
+            path: "docs/images/photo.png".to_string(),
+            old_path: None,
+        }];
+        let reasons = evaluate_auto_merge(
+            &cfg,
+            "code",
+            true,
+            "builder",
+            Some(ReviewEvidence {
+                worker_id: "reviewer",
+                verdict: "pass",
+            }),
+            None,
+            &snap,
+        );
+        assert!(reasons
+            .iter()
+            .any(|reason| reason.contains("excluded by snapshot policy")));
     }
 
     #[test]
