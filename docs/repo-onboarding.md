@@ -74,16 +74,6 @@
     "verify": {
       "required": false
     }
-  },
-  "snapshot": {
-    "exclude_paths": [
-      "target/**",
-      "node_modules/**",
-      "dist/**",
-      "coverage/**"
-    ],
-    "max_file_bytes": 2097152,
-    "max_total_bytes": 67108864
   }
 }
 ```
@@ -94,13 +84,12 @@
 - `workers`: タスクを取得できるメンバー（owner）、ハーネス種別、tier の許可リスト。空の許可リストの扱いは実装・検証結果に従う
 - `protected_paths`: 組み込みの保護パスに追加して常に保護するリポジトリ固有の glob。ポリシーで外せない組み込み分は [product.md](product.md) を参照
 - `auto_merge.enabled`: 自律マージと、ポリシー内の計画自動承認の有効化。無効時は人間の承認に回る
-- `auto_merge.allow_paths`: 自動マージを許可するパスの glob。保護パスと `snapshot.exclude_paths` に含まれるパスは許可しない
+- `auto_merge.allow_paths`: 自動マージを許可するパスの glob。保護パスに一致するパスは許可しない
 - `auto_merge.allowed_task_types`: 自動マージ対象のタスク種別（例: `docs` / `tests` / `code`）。対象は Issue の `task:*` ラベルで決まる
 - `auto_merge.required_checks`: auto-merge に必要な必須チェック名。実在するチェック名と独立レビューの check を設定する
 - `limits`: タイムアウト、試行回数、fix round、ワーカーあたりの日次件数・並列数、1 タスクあたりの変更ファイル数上限。小さく始める
 - `checks.review`: レビュー条件（例: 強い tier を必須にするか）。`checks.verify.required` を true にすると独立検証タスクと `zli-factory/verify` が auto-merge 条件に加わる
-- `snapshot.exclude_paths`: タスクの repo スナップショットから除外する glob（生成物・依存・大きな成果物など）。除外パスは事前ゲートと計画の自動承認で許可されない
-- `snapshot.max_file_bytes` / `snapshot.max_total_bytes`: スナップショットに含めるファイル・総量の上限。既定は 2 MiB / 64 MiB。上限超過は fail closed で、推測して続行しない
+- 現行の実装が受け付けるのは上記の項目だけであり、未知のフィールドを含むポリシーは設定不正として拒否される。スナップショット除外やファイルサイズ上限などの未実装の設定項目を追加しない
 
 ### 段階的な有効化
 
@@ -136,7 +125,7 @@
 
 ### zoo2（大きな公開モノレポ）
 
-- リポジトリが大きいため、`snapshot.exclude_paths` に `target/**`、`node_modules/**`、`dist/**`、ビルド生成物・カバレッジ・大きなバイナリなどを設定し、`snapshot.max_file_bytes` / `snapshot.max_total_bytes` で配布量を抑える。ソースや設定を広く除外しすぎない
+- リポジトリが大きいため、`target/**`、`node_modules/**`、`dist/**`、ビルド生成物・カバレッジ・大きなバイナリをコミット・追跡しない状態を保ち、スナップショットと配布量を抑える。現行の `.agents/factory.json` にはスナップショット除外やサイズ上限の設定項目がないため、ポリシー例に独自フィールドを追加しない
 - 変更上限は最初に `limits.max_changed_files` を小さく（例: 10 前後）し、`auto_merge.allow_paths` は docs / tests など低リスク領域から始める
 - 認証・暗号・E2EE・SQL スキーマ・インフラ設定・署名・設計文書などは `protected_paths` に追加する（例: `backend/src/auth/**`、`backend/src/**/e2ee*`、`backend/sql/**`、`crates/zoo-crypto/**`、`infra/**`、`.sops.yaml`、`flake.nix`、`flake.lock`）。実際の保護対象は最新のリポジトリ構成で確認する
 - 公開リポジトリなので、Issue / PR / ログ / 評価データに private 情報や Secret を持ち込まない。既存の必須チェック名（例: CI のジョブ名）とブランチ保護を確認してから `required_checks` に設定する
