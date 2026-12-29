@@ -5597,7 +5597,13 @@ impl ControlPlane {
                 if repo.is_some_and(|repo| record.repo != repo) {
                     continue;
                 }
-                let wait = record.build_queued_at.saturating_sub(record.awaiting_since);
+                // 旧状態では posted_at が欠損して awaiting_since が 0 になる。
+                // 未解決側と同様に待ち時間 0 として扱い、epoch 秒規模の値を集計しない。
+                let wait = if record.awaiting_since == 0 {
+                    0
+                } else {
+                    record.build_queued_at.saturating_sub(record.awaiting_since)
+                };
                 human.completed_samples += 1;
                 human.total_wait_secs = human.total_wait_secs.saturating_add(wait);
                 human.max_wait_secs = human.max_wait_secs.max(wait);
@@ -12747,6 +12753,82 @@ mod tests {
             other.human_intervention,
             HumanInterventionMetrics::default()
         );
+    }
+
+    #[test]
+    fn metrics_human_intervention_treats_legacy_missing_posted_at_as_zero_wait() {
+        let forge = Arc::new(FakeForge::new());
+        forge.put_build_base(build_base_with_policy(plan_policy()));
+        let clock = Arc::new(TestClock::new(10_000));
+        let plane = ControlPlane::with_clock(
+            forge.clone(),
+            ControlPlaneConfig {
+                task_timeout_secs: 1000,
+                shadow: false,
+                sweep: SweepConfig::default(),
+            },
+            clock.clone(),
+        );
+        plane
+            .register_worker(
+                "builder",
+                "builder-token-123",
+                WorkerLimits {
+                    max_concurrent: 1,
+                    max_tasks_per_day: 20,
+                },
+            )
+            .unwrap();
+
+        forge.put_issue(
+            "Zli-UoA/zoo2",
+            approved_issue(1, "Legacy plan", "body", &["task:code"]),
+        );
+        assert_eq!(plane.poll_issues("Zli-UoA/zoo2").unwrap().len(), 1);
+        let plan = plane
+            .next_task_with_kind("builder-token-123", Some("plan"))
+            .unwrap()
+            .unwrap();
+        let response = plane
+            .submit_plan_result(
+                "builder-token-123",
+                plan_result_request(
+                    &plan.task_id,
+                    plan.fencing_token,
+                    r#"{"summary":"out","paths":["elsewhere/file.txt"]}"#,
+                ),
+            )
+            .unwrap();
+        assert_eq!(response.status, "awaiting_human");
+
+        // posted_at を持たない旧状態を再現する（serde(default) で 0 になる）。
+        {
+            let mut state = plane.state.lock().unwrap();
+            let task = state.tasks.get_mut(&plan.task_id).unwrap();
+            task.plan.as_mut().unwrap().outcome.as_mut().unwrap().posted_at = 0;
+        }
+
+        clock.advance(40);
+        forge.set_issue_labels(
+            "Zli-UoA/zoo2",
+            1,
+            vec!["plan: approved".to_string(), "task:code".to_string()],
+        );
+        assert_eq!(plane.poll_issues("Zli-UoA/zoo2").unwrap().len(), 1);
+        {
+            let state = plane.state.lock().unwrap();
+            assert_eq!(state.human_waits.len(), 1);
+            let record = state.human_waits.values().next().unwrap();
+            assert_eq!(record.awaiting_since, 0);
+            assert_eq!(record.build_queued_at, 10_040);
+        }
+
+        let metrics = plane.metrics(Some("Zli-UoA/zoo2"));
+        assert_eq!(metrics.human_intervention.completed_samples, 1);
+        assert_eq!(metrics.human_intervention.total_wait_secs, 0);
+        assert_eq!(metrics.human_intervention.average_wait_secs, 0);
+        assert_eq!(metrics.human_intervention.max_wait_secs, 0);
+        assert_eq!(metrics.human_intervention.unresolved, 0);
     }
 
     #[test]
